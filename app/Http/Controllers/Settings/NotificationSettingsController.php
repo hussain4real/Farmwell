@@ -21,13 +21,15 @@ class NotificationSettingsController extends Controller
     public function edit(Request $request): InertiaResponse
     {
         $user = $request->user();
+        $deviceHash = PushSubscription::where('user_id', $user->id)->whereKey((int) $request->cookie(self::DeviceCookie))->value('endpoint_hash');
 
         return Inertia::render('settings/Notifications', [
             'financeEmailEnabled' => (bool) $user->finance_email_enabled,
             'operationsEmailEnabled' => (bool) $user->operations_email_enabled,
             'hasVerifiedEmail' => $user->email !== null && $user->hasVerifiedEmail(),
             'vapidPublicKey' => config('notifications.vapid.private_key') ? config('notifications.vapid.public_key') : null,
-            'deviceSubscribed' => PushSubscription::where('user_id', $user->id)->whereKey((int) $request->cookie(self::DeviceCookie))->exists(),
+            'deviceSubscribed' => $deviceHash !== null,
+            'deviceEndpointHash' => $deviceHash,
         ]);
     }
 

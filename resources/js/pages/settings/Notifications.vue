@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { Head, useForm } from '@inertiajs/vue3';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Heading from '@/components/Heading.vue';
 import InputError from '@/components/InputError.vue';
 import { Button } from '@/components/ui/button';
-import { hasCurrentPushSubscription } from '@/lib/deviceNotifications';
+import {
+    bindDevicePush,
+    DeviceBindingError,
+    devicePushErrorMessage,
+    hasCurrentPushSubscription,
+    pushEndpointHash,
+    readyPushManager,
+} from '@/lib/deviceNotifications';
 import { isStandaloneApp } from '@/lib/installApp';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
 import {
@@ -22,13 +29,14 @@ const props = defineProps<{
     operationsEmailEnabled: boolean;
     hasVerifiedEmail: boolean;
     vapidPublicKey: string | null;
-    deviceSubscribed: boolean;
+    deviceEndpointHash: string | null;
 }>();
 const email = useForm({
     finance_email_enabled: props.financeEmailEnabled,
     operations_email_enabled: props.operationsEmailEnabled,
 });
-const deviceBound = ref(props.deviceSubscribed);
+const deviceHash = ref(props.deviceEndpointHash);
+const deviceBound = computed(() => Boolean(deviceHash.value));
 const hasSubscription = ref(false);
 const checking = ref(true);
 const supported = ref(false);
@@ -36,6 +44,7 @@ const installFirst = ref(false);
 const busy = ref(false);
 const feedback = ref('');
 const denied = ref(false);
+const pushManager = shallowRef<PushManager>();
 const available = computed(
     () =>
         supported.value &&
@@ -58,9 +67,9 @@ onMounted(() => {
 });
 onUnmounted(() => window.removeEventListener('focus', refreshDevice));
 watch(
-    () => props.deviceSubscribed,
+    () => props.deviceEndpointHash,
     (value) => {
-        deviceBound.value = value;
+        deviceHash.value = value;
         void refreshDevice();
     },
 );
@@ -74,11 +83,18 @@ async function refreshDevice() {
     denied.value = supported.value && Notification.permission === 'denied';
 
     try {
+        if (available.value) {
+            pushManager.value = await readyPushManager(navigator.serviceWorker);
+        }
+
         hasSubscription.value =
             supported.value &&
-            deviceBound.value &&
+            deviceHash.value !== null &&
             Notification.permission === 'granted' &&
-            (await hasCurrentPushSubscription(navigator.serviceWorker));
+            (await hasCurrentPushSubscription(
+                navigator.serviceWorker,
+                deviceHash.value,
+            ));
     } catch {
         hasSubscription.value = false;
     } finally {
@@ -103,10 +119,12 @@ async function updateBinding(
             },
             body: body ? JSON.stringify(body) : undefined,
         },
-    );
+    ).catch(() => {
+        throw new DeviceBindingError(0);
+    });
 
     if (response.status !== 204) {
-        throw new Error('Could not save the device preference.');
+        throw new DeviceBindingError(response.status);
     }
 }
 
@@ -117,12 +135,16 @@ async function setDeviceEnabled(enable: boolean) {
 
     busy.value = true;
     feedback.value = '';
+    let failureMessage =
+        'Could not update notification permission. Check your browser’s notification settings.';
 
     try {
         if (!enable) {
             await updateBinding('DELETE');
-            deviceBound.value = false;
+            deviceHash.value = null;
             hasSubscription.value = false;
+            failureMessage =
+                'Farmwell turned off push alerts. Reopen the app to refresh the browser subscription.';
 
             if (supported.value) {
                 const registration =
@@ -137,43 +159,24 @@ async function setDeviceEnabled(enable: boolean) {
             return;
         }
 
-        if (!available.value || !props.vapidPublicKey) {
+        if (!available.value || !props.vapidPublicKey || !pushManager.value) {
             return;
         }
 
-        const permission = await Notification.requestPermission();
-        denied.value = permission === 'denied';
+        failureMessage =
+            'Your browser could not register this device for push. Check its notification settings and try again.';
+        const subscription = await bindDevicePush(
+            pushManager.value,
+            props.vapidPublicKey,
+            (body) => updateBinding('POST', body),
+        );
 
-        if (permission !== 'granted') {
-            feedback.value =
-                'Allow notifications in your browser settings to receive device alerts.';
-
-            return;
-        }
-
-        await navigator.serviceWorker.register('/sw.js');
-        const registration = await navigator.serviceWorker.ready;
-        const previous = await registration.pushManager.getSubscription();
-        await previous?.unsubscribe();
-        const subscription = await registration.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: props.vapidPublicKey,
-        });
-
-        try {
-            await updateBinding('POST', subscription.toJSON());
-        } catch (error) {
-            await subscription.unsubscribe();
-
-            throw error;
-        }
-
-        deviceBound.value = true;
+        deviceHash.value = await pushEndpointHash(subscription.endpoint);
         hasSubscription.value = true;
         feedback.value = 'Push notifications turned on for this device.';
-    } catch {
-        feedback.value =
-            'Could not finish updating this device. Check your connection and try again.';
+    } catch (error) {
+        denied.value = supported.value && Notification.permission === 'denied';
+        feedback.value = devicePushErrorMessage(error, failureMessage);
     } finally {
         busy.value = false;
     }
@@ -258,13 +261,27 @@ async function setDeviceEnabled(enable: boolean) {
             >
                 Push notifications are unavailable on this device.
             </p>
+            <p
+                v-else-if="!checking && !pushManager"
+                class="text-sm text-muted-foreground"
+            >
+                Farmwell could not start notifications on this device. Retry
+                setup or reload the app.
+            </p>
             <p v-else class="text-sm text-muted-foreground">
                 Get finance and task alerts on this device when Farmwell is
                 closed.
             </p>
             <div v-if="!checking" class="flex flex-wrap gap-2">
                 <Button
-                    v-if="available && !hasSubscription"
+                    v-if="available && !pushManager"
+                    type="button"
+                    variant="outline"
+                    @click="refreshDevice"
+                    >Retry setup</Button
+                >
+                <Button
+                    v-else-if="available && !hasSubscription"
                     type="button"
                     variant="outline"
                     :disabled="busy"
