@@ -87,8 +87,10 @@ test('email preferences and encrypted push registration belong to one account an
     $device = PushSubscription::firstOrFail();
     expect($device->getRawOriginal('endpoint'))->not->toBe($data['endpoint']);
     $cookie = NotificationSettingsController::DeviceCookie;
-    $this->withCookie($cookie, (string) $device->id)->get(route('settings.notifications.edit'))->assertInertia(fn (Assert $page) => $page->where('deviceSubscribed', true));
-    $this->actingAs(User::factory()->create())->postJson($post, $data)->assertConflict();
+    $this->withCookie($cookie, (string) $device->id)->get(route('settings.notifications.edit'))->assertInertia(fn (Assert $page) => $page->where('deviceSubscribed', true)
+        ->where('deviceEndpointHash', hash('sha256', $data['endpoint'])));
+    $this->actingAs(User::factory()->create())->get(route('settings.notifications.edit'))->assertInertia(fn (Assert $page) => $page->where('deviceEndpointHash', null));
+    $this->postJson($post, $data)->assertConflict();
     $this->actingAs($user)->withCredentials()->postJson($post, [...$data, 'endpoint' => $data['endpoint'].'-renewed'])->assertNoContent();
     expect(PushSubscription::count())->toBe(1)->and(PushSubscription::find($device->id))->toBeNull();
     $renewed = PushSubscription::firstOrFail();
