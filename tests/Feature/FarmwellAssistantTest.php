@@ -18,6 +18,7 @@ use App\Ai\Tools\ReplyToClarificationTool;
 use App\Ai\Tools\UpdateAgreementFundingTool;
 use App\Ai\Tools\UpdateFundingRequestTool;
 use App\Enums\ApprovalRequestStatus;
+use App\Enums\ApprovalRequestType;
 use App\Enums\FarmTaskStatus;
 use App\Enums\FarmType;
 use App\Enums\FundingPhaseStatus;
@@ -789,3 +790,80 @@ test('impersonating a same-team member scopes conversations and allows switching
         ->assertNoContent();
     expect(Conversation::query()->find($adminConversationId))->toBeNull();
 });
+
+test('a paused assistant turn waits for both cards and records the confirmed decisions', function (
+    array $planChoice,
+    ApprovalRequestStatus $expectedPlanStatus,
+) {
+    $team = Team::factory()->pro()->create();
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create();
+    $phase = FundingPhase::factory()->for($team)->for($farm)->for($agreement)->create([
+        'status' => FundingPhaseStatus::Requested,
+        'requested_amount_minor' => 245_000_00,
+        'approved_amount_minor' => 0,
+        'externally_released_amount_minor' => 0,
+    ]);
+    $funding = ApprovalRequest::factory()->for($team)->for($agreement)->for($phase, 'subject')->create([
+        'request_type' => ApprovalRequestType::FundingRelease,
+        'status' => ApprovalRequestStatus::ClarificationRequested,
+        'requested_amount_minor' => 245_000_00,
+    ]);
+    $plan = ApprovalRequest::factory()->for($team)->for($agreement)->create([
+        'request_type' => ApprovalRequestType::PlanChange,
+        'status' => ApprovalRequestStatus::ClarificationRequested,
+    ]);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('call_funding', 'DecideApprovalRequestTool', [
+                'approval_request_id' => $funding->id,
+                'decision' => 'approved',
+                'approved_amount' => '245000.00',
+            ], 'Submit decision for funding request'),
+            new PendingApproval('call_plan', 'DecideApprovalRequestTool', [
+                'approval_request_id' => $plan->id,
+                'decision' => 'approved',
+            ], 'Submit decision for plan change'),
+        ]),
+        'The selected decision has been recorded.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($investor)->postJson(
+        route('assistant.messages.store', $team),
+        ['message' => 'Prepare approval for both requests.'],
+    )->assertOk()));
+    expect(array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'id'))
+        ->toBe(['call_funding', 'call_plan']);
+
+    $conversationId = $events->firstWhere('type', 'conversation')['conversation_id'];
+    $url = route('assistant.approvals.store', [$team, $conversationId]);
+
+    $this->postJson($url, [
+        'decisions' => ['call_funding' => ['action' => 'approve']],
+    ])->assertConflict()
+        ->assertJsonPath('approvals.0.id', 'call_funding')
+        ->assertJsonPath('approvals.1.id', 'call_plan');
+
+    expect($funding->fresh()->status)->toBe(ApprovalRequestStatus::ClarificationRequested)
+        ->and($plan->fresh()->status)->toBe(ApprovalRequestStatus::ClarificationRequested);
+
+    $submitted = collect(parseSsePayloads($this->postJson($url, [
+        'decisions' => [
+            'call_funding' => ['action' => 'approve'],
+            'call_plan' => $planChoice,
+        ],
+    ])->assertOk()));
+
+    expect($submitted->pluck('type')->all())->not->toContain('approval_mismatch', 'error')
+        ->and($funding->fresh()->status)->toBe(ApprovalRequestStatus::Approved)
+        ->and($phase->fresh()->approved_amount_minor)->toBe(245_000_00)
+        ->and($plan->fresh()->status)->toBe($expectedPlanStatus);
+})->with([
+    'approve both requests' => [['action' => 'approve'], ApprovalRequestStatus::Approved],
+    'approve funding and decline the other action' => [
+        ['action' => 'reject', 'reason' => 'Declined by user.'],
+        ApprovalRequestStatus::ClarificationRequested,
+    ],
+]);
