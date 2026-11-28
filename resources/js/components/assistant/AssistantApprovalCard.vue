@@ -13,9 +13,15 @@ export type PendingApprovalItem = {
     reason?: string | null;
 };
 
+export type AssistantApprovalDecision =
+    | { action: 'approve' }
+    | { action: 'edit'; arguments: Record<string, unknown> }
+    | { action: 'reject'; reason: string };
+
 type Props = {
     approval: PendingApprovalItem;
     disabled?: boolean;
+    selected?: AssistantApprovalDecision;
 };
 
 const props = withDefaults(defineProps<Props>(), {
@@ -23,14 +29,8 @@ const props = withDefaults(defineProps<Props>(), {
 });
 
 const emit = defineEmits<{
-    resolve: [
-        payload: {
-            id: string;
-            action: 'approve' | 'edit' | 'reject';
-            arguments?: Record<string, unknown>;
-            reason?: string;
-        },
-    ];
+    resolve: [id: string, decision: AssistantApprovalDecision];
+    clear: [id: string];
 }>();
 
 const TOOL_LABELS: Record<string, string> = {
@@ -82,8 +82,18 @@ const toolTitle = computed(() => {
         .trim();
 });
 
+const selectionLabels = {
+    approve: 'Selected to approve',
+    edit: 'Selected to approve with edits',
+    reject: 'Selected to decline',
+};
+
 const argumentEntries = computed(() =>
-    Object.entries(props.approval.arguments ?? {}).map(([key, value]) => ({
+    Object.entries(
+        props.selected?.action === 'edit'
+            ? props.selected.arguments
+            : props.approval.arguments,
+    ).map(([key, value]) => ({
         key,
         label: key.replace(/_/g, ' '),
         display:
@@ -137,12 +147,11 @@ function coerceEditedArguments(): Record<string, unknown> {
 }
 
 function submitApprove(): void {
-    emit('resolve', { id: props.approval.id, action: 'approve' });
+    emit('resolve', props.approval.id, { action: 'approve' });
 }
 
 function submitEdit(): void {
-    emit('resolve', {
-        id: props.approval.id,
+    emit('resolve', props.approval.id, {
         action: 'edit',
         arguments: coerceEditedArguments(),
     });
@@ -150,8 +159,7 @@ function submitEdit(): void {
 }
 
 function submitReject(): void {
-    emit('resolve', {
-        id: props.approval.id,
+    emit('resolve', props.approval.id, {
         action: 'reject',
         reason: 'Declined by user.',
     });
@@ -176,7 +184,11 @@ function submitReject(): void {
                 variant="outline"
                 class="border-amber-400/70 bg-amber-100/70 text-[11px] text-amber-900 dark:border-amber-700 dark:bg-amber-900/40 dark:text-amber-200"
             >
-                Approval required
+                {{
+                    selected
+                        ? selectionLabels[selected.action]
+                        : 'Approval required'
+                }}
             </Badge>
         </div>
 
@@ -231,7 +243,19 @@ function submitReject(): void {
             </div>
         </div>
 
-        <div class="mt-3 flex flex-wrap items-center gap-2">
+        <Button
+            v-if="selected"
+            type="button"
+            variant="outline"
+            size="sm"
+            class="mt-3 min-h-12"
+            :disabled="disabled"
+            @click="emit('clear', approval.id)"
+        >
+            Change choice
+        </Button>
+
+        <div v-else class="mt-3 flex flex-wrap items-center gap-2">
             <Button
                 v-if="!editing"
                 type="button"
