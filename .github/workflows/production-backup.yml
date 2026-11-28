@@ -27,8 +27,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-          # CI-verified revision with the Supabase backup and restore profile.
-          ref: ffd97a6ee83afb483a8597bc85fec40e2f81c1b9
+          # Includes the full-visibility check for row-secured notification tables.
+          ref: b9f7afcdd787d294a0b48be6e382447d81f4ea78
       - uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc
         with:
           php-version: '8.5'
