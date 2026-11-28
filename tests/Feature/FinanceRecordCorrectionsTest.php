@@ -421,3 +421,49 @@ test('clearing a budget overrun restores the related expense visibility from its
     'expense clarification remains open' => [InvestorVisibilityStatus::Approved, ApprovalRequestStatus::ClarificationRequested, InvestorVisibilityStatus::ClarificationRequested],
     'expense was rejected' => [InvestorVisibilityStatus::Approved, ApprovalRequestStatus::Rejected, InvestorVisibilityStatus::Rejected],
 ]);
+
+test('the assistant reads saved replies for each open clarification without exposing unrelated comments', function () {
+    $funding = fundingRequestForCorrection($this->agreement);
+    $planChange = ApprovalRequest::factory()->for($this->team)->for($this->agreement)->create([
+        'request_type' => ApprovalRequestType::PlanChange,
+        'status' => ApprovalRequestStatus::ClarificationRequested,
+        'decision_comment' => 'Does this affect the timeline?',
+        'decided_at' => now(),
+    ]);
+    $unanswered = fundingRequestForCorrection($this->agreement);
+
+    $this->actingAs($this->owner);
+    foreach ([
+        [$funding, 'The previous transfer is already included.'],
+        [$planChange, 'The timeline stays the same.'],
+    ] as [$approval, $body]) {
+        $this->post(route('investors.approvals.replies.store', [$this->team, $approval]), ['body' => $body])
+            ->assertRedirect()->assertSessionHasNoErrors();
+    }
+
+    $otherAgreement = InvestorAgreement::factory()->for($this->team)->for($this->farm)->create();
+    $otherRequest = fundingRequestForCorrection($otherAgreement);
+    InvestorComment::factory()->for($this->team)->for($otherAgreement)->for($otherRequest, 'subject')
+        ->create(['body' => 'Reply on a different investor’s request.']);
+    InvestorComment::factory()->for($this->team)->for($otherAgreement)->for($funding, 'subject')
+        ->create(['body' => 'A comment tied to the wrong agreement.']);
+    InvestorComment::factory()->for($this->agreement)->for($planChange, 'subject')
+        ->create(['body' => 'A comment tied to the wrong workspace.']);
+    InvestorComment::factory()->for($this->team)->for($this->agreement)->create(['body' => 'General agreement Q&A.']);
+
+    $tool = new ListPendingApprovalsTool($this->team, $this->investor);
+    $payload = json_decode($tool->handle(new ToolRequest), true, flags: JSON_THROW_ON_ERROR);
+    $requests = collect($payload['approval_requests'])->keyBy('id');
+
+    expect($requests)->toHaveCount(3)
+        ->and($requests->has($otherRequest->id))->toBeFalse()
+        ->and($requests[$funding->id]['status'])->toBe(ApprovalRequestStatus::ClarificationRequested->value)
+        ->and($requests[$planChange->id]['status'])->toBe(ApprovalRequestStatus::ClarificationRequested->value)
+        ->and($requests[$funding->id]['decision_comment'])->toBe('What does the amount cover?')
+        ->and($requests[$funding->id]['clarification_replies'])->toHaveCount(1)
+        ->and($requests[$funding->id]['clarification_replies'][0]['author_name'])->toBe($this->owner->name)
+        ->and($requests[$funding->id]['clarification_replies'][0]['body'])->toBe('The previous transfer is already included.')
+        ->and($requests[$planChange->id]['clarification_replies'])->toHaveCount(1)
+        ->and($requests[$planChange->id]['clarification_replies'][0]['body'])->toBe('The timeline stays the same.')
+        ->and($requests[$unanswered->id]['clarification_replies'])->toBe([]);
+});

@@ -8,6 +8,7 @@ use App\Enums\TeamRole;
 use App\Models\ApprovalRequest;
 use App\Models\Expense;
 use App\Models\FundingPhase;
+use App\Models\InvestorComment;
 use App\Support\Money;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\JsonSchema\Types\Type;
@@ -20,7 +21,7 @@ class ListPendingApprovalsTool implements Tool
 
     public function description(): string
     {
-        return 'List open investor approval requests (pending or clarification requested) with IDs, requested amounts, record details, and investor clarification notes.';
+        return 'List open investor approval requests (pending or clarification requested) with IDs, requested amounts, record details, investor clarification notes, and replies posted on each request.';
     }
 
     public function handle(Request $request): string
@@ -46,7 +47,12 @@ class ListPendingApprovalsTool implements Tool
             )
             ->when($request->integer('agreement_id') > 0, fn ($query) => $query->where('investor_agreement_id', $request->integer('agreement_id')))
             ->when($request->integer('approval_request_id') > 0, fn ($query) => $query->whereKey($request->integer('approval_request_id')))
-            ->with(['investorAgreement:id,title', 'subject'])
+            ->with([
+                'investorAgreement:id,title',
+                'subject',
+                'clarificationReplies' => fn ($query) => $query->where('team_id', $this->team->id)->oldest('id'),
+                'clarificationReplies.author:id,name',
+            ])
             ->latest('id')
             ->limit(15)
             ->get();
@@ -62,6 +68,14 @@ class ListPendingApprovalsTool implements Tool
                 'currency' => $item->currency,
                 'requester_comment' => $item->requester_comment,
                 'decision_comment' => $item->decision_comment,
+                'clarification_replies' => $item->clarificationReplies
+                    ->where('investor_agreement_id', $item->investor_agreement_id)
+                    ->values()
+                    ->map(fn (InvestorComment $reply): array => [
+                        'author_name' => $reply->author?->name,
+                        'body' => $reply->body,
+                        'posted_at' => $reply->created_at?->toISOString(),
+                    ])->all(),
                 'review_token' => $item->reviewToken(),
                 'subject_name' => $this->subjectName($item),
                 'requested_at' => $item->requested_at->toDateString(),
