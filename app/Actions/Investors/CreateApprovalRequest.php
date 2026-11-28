@@ -3,6 +3,7 @@
 namespace App\Actions\Investors;
 
 use App\Actions\Audit\RecordAuditEvent;
+use App\Actions\Notifications\NotifyApprovalParticipants;
 use App\Enums\ApprovalRequestStatus;
 use App\Enums\ApprovalRequestType;
 use App\Enums\ApprovalTriggerType;
@@ -18,10 +19,10 @@ use Illuminate\Support\Facades\DB;
 
 class CreateApprovalRequest
 {
-    public function __construct(private RecordAuditEvent $recordAuditEvent)
-    {
-        //
-    }
+    public function __construct(
+        private RecordAuditEvent $recordAuditEvent,
+        private NotifyApprovalParticipants $notify,
+    ) {}
 
     public function handle(
         Team $team,
@@ -81,6 +82,7 @@ class CreateApprovalRequest
                         'currency' => $currency,
                     ],
                 );
+                $this->notify->investor($team, $approvalRequest, 'approval.created', 'approval.created:'.$approvalRequest->id);
             }
 
             if ($subject->isFillable('investor_visibility_status')) {

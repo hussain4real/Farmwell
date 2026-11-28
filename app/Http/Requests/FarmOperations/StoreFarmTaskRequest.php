@@ -100,9 +100,8 @@ class StoreFarmTaskRequest extends FormRequest
                 }
 
                 if ($this->filled('assigned_to_id') && ! $team->members()
-                    ->whereKey($this->integer('assigned_to_id'))
-                    ->exists()) {
-                    $validator->errors()->add('assigned_to_id', __('The assigned user must belong to the current team.'));
+                    ->find($this->integer('assigned_to_id'))?->can('viewFieldWork', $team)) {
+                    $validator->errors()->add('assigned_to_id', __('The assigned user must belong to this team and be able to view farm tasks.'));
                 }
             },
         ];
@@ -124,7 +123,12 @@ class StoreFarmTaskRequest extends FormRequest
      */
     public function taskAttributes(): array
     {
-        return $this->validated();
+        $attributes = $this->validated();
+        if ($this->filled('reminder_at')) {
+            $attributes['reminder_at'] = $this->date('reminder_at')?->utc();
+        }
+
+        return $attributes;
     }
 
     private function submittedStatus(): ?FarmTaskStatus

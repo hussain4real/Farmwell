@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Settings\NotificationSettingsController;
 use App\Http\Controllers\Settings\ProfileController;
 use App\Http\Controllers\Settings\SecurityController;
 use App\Http\Controllers\Teams\TeamController;
@@ -28,6 +29,13 @@ Route::middleware(['auth', EnsureContactIsVerified::class])->group(function () {
     Route::put('settings/password', [SecurityController::class, 'update'])
         ->middleware('throttle:6,1')
         ->name('user-password.update');
+
+    Route::prefix('settings/notifications')->name('settings.notifications.')->controller(NotificationSettingsController::class)->group(function () {
+        Route::get('/', 'edit')->name('edit');
+        Route::patch('/', 'update')->name('update');
+        Route::post('device', 'subscribe')->middleware('throttle:10,1')->name('subscribe');
+        Route::delete('device', 'unsubscribe')->name('unsubscribe');
+    });
 
     Route::inertia('settings/appearance', 'settings/Appearance')->name('appearance.edit');
 

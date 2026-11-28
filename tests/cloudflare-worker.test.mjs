@@ -22,6 +22,24 @@ const FarmwellWeb = vm.runInNewContext(`${source}\nFarmwellWeb;`, {
     scheduler: { wait: async () => {} },
 });
 
+function queueStorage() {
+    const values = new Map();
+
+    return {
+        get: async (key) => Array.isArray(key) ? new Map(key.map((name) => [name, values.get(name)])) : values.get(key),
+        put: async (key, value) => values.set(key, value),
+        delete: async (key) => {
+            for (const name of [key].flat()) {
+                values.delete(name);
+            }
+        },
+    };
+}
+
+function queueOutput(next = '0\n') {
+    return { output: async () => ({ exitCode: 0, stdout: new TextEncoder().encode(next) }) };
+}
+
 async function startWeb(image, running = true, envOverrides = {}) {
     const events = [];
     const container = {
@@ -330,7 +348,7 @@ test('each deployed version processes reports with its own queue container', asy
             getByName(name, options) {
                 assert.equal(options.locationHint, 'weur');
 
-                return { run: async () => runs.push(name) };
+                return { tick: async () => runs.push(name) };
             },
         },
     };
@@ -386,9 +404,82 @@ test('only an internal queue signal schedules work and is removed before serving
     assert.deepEqual(wakeups, ['staging-queue-release']);
 });
 
+test('a response deadline updates the queue hint without launching a worker for a future task', async () => {
+    const worker = vm.runInNewContext(source + '\nworker;', { DurableObject: class {}, URL, Response });
+    const Queue = vm.runInNewContext(source + '\nFarmwellQueue;', { DurableObject: class {}, URL, TextDecoder });
+    const queue = new Queue();
+    const time = Date.UTC(2026, 10, 30, 9);
+    let starts = 0;
+    queue.env = { DB_URL: 'postgres://db.example/test', QUEUE_HOUSEKEEPING_UTC_HOURS: '' };
+    queue.ctx = {
+        storage: queueStorage(),
+        container: {
+            images: { base: 'image' },
+            start: () => {
+                starts++;
+            },
+            exec: async () => queueOutput(),
+            destroy: async () => {},
+        },
+    };
+    await queue.tick(time);
+    const deadline = time + 180000;
+    const env = {
+        CF_VERSION_METADATA: { id: 'release' },
+        FARMWELL_WEB: {
+            idFromName: (name) => name,
+            get: () => ({
+                ready: async () => {},
+                fetch: async () => new Response(null, { headers: { 'X-Farmwell-Wake-Queue': 'due:' + deadline / 1000 } }),
+            }),
+        },
+        FARMWELL_QUEUE: { getByName: () => queue },
+    };
+    const work = [];
+    const response = await worker.fetch(new Request('https://staging.example/tasks'), env, { waitUntil: (promise) => work.push(promise) });
+    await Promise.all(work);
+    assert.equal(response.headers.has('X-Farmwell-Wake-Queue'), false);
+    await queue.notifyAt(deadline + 60000);
+    await queue.tick(deadline - 60000);
+    assert.equal(starts, 1);
+    await queue.tick(deadline);
+    await queue.tick(deadline + 60000);
+    assert.equal(starts, 2);
+});
+
+test('a failed scheduled daily drain is retried with its due hour on the next cron tick', async () => {
+    const Queue = vm.runInNewContext(source + '\nFarmwellQueue;', { URL, TextDecoder, DurableObject: class {} });
+    const queue = new Queue();
+    queue.env = { DB_URL: 'postgres://db.example/test', QUEUE_HOUSEKEEPING_UTC_HOURS: '2,7,19' };
+    const argumentsSeen = [];
+    const digest = Date.UTC(2026, 10, 30, 7);
+    queue.ctx = {
+        storage: queueStorage(),
+        container: {
+            images: { base: 'image' },
+            start: () => {},
+            exec: async (command) => {
+                argumentsSeen.push(command.at(-1));
+
+                if (argumentsSeen.length === 1) {
+                    throw new Error('Startup failed');
+                }
+
+                return queueOutput();
+            },
+            destroy: async () => {},
+        },
+    };
+    await assert.rejects(queue.tick(digest), /Startup failed/);
+    await queue.tick(digest + 60000);
+    await queue.tick(digest + 120000);
+    assert.deepEqual(argumentsSeen, ['7', '7']);
+});
+
 test('queue wake-ups share an alarm and keep the worker alive for short Laravel retries', async () => {
     const Queue = vm.runInNewContext(`${source}\nFarmwellQueue;`, {
         URL,
+        TextDecoder,
         DurableObject: class {
             constructor(ctx, env) {
                 this.ctx = ctx;
@@ -401,13 +492,19 @@ test('queue wake-ups share an alarm and keep the worker alive for short Laravel 
     const queue = new Queue(
         {
             storage: {
+                ...queueStorage(),
                 getAlarm: async () => alarms[0] ?? null,
                 setAlarm: async (time) => alarms.push(time),
             },
             container: {
                 images: { base: 'test-image' },
-                start: (options) => runs.push(options.entrypoint),
-                monitor: async () => {},
+                start: () => {},
+                exec: async (command) => {
+                    runs.push(command);
+
+                    return queueOutput();
+                },
+                destroy: async () => {},
             },
         },
         { DB_URL: 'postgres://db.example/test' },
@@ -423,10 +520,122 @@ test('queue wake-ups share an alarm and keep the worker alive for short Laravel 
     assert.ok(runs[1].includes('--stop-when-empty'));
 });
 
+test('idle ticks skip the container, while a deadline, a release bootstrap and housekeeping wake it', async () => {
+    const Queue = vm.runInNewContext(source + '\nFarmwellQueue;', { URL, TextDecoder, DurableObject: class {} });
+    const midnight = Date.UTC(2026, 10, 30);
+
+    for (const [hours, expected] of [
+        ['', [0, 13 * 60]],
+        ['2,7,19', [0, 2 * 60, 7 * 60, 13 * 60, 19 * 60]],
+    ]) {
+        const queue = new Queue();
+        queue.env = { DB_URL: 'postgres://db.example/test', QUEUE_HOUSEKEEPING_UTC_HOURS: hours };
+        const starts = [];
+        let minute = 0;
+        let deadline = (midnight + 13 * 3600000) / 1000;
+        queue.ctx = {
+            storage: queueStorage(),
+            container: {
+                images: { base: 'image' },
+                start: () => starts.push(minute),
+                exec: async () => queueOutput(String(deadline)),
+                destroy: async () => {},
+            },
+        };
+
+        for (; minute < 1440; minute++) {
+            if (minute === 13 * 60) {
+                deadline = 0;
+            }
+
+            await queue.tick(midnight + minute * 60000);
+        }
+
+        assert.deepEqual(starts, expected);
+    }
+});
+
+test('a write committed during the drain schedules a fresh deadline lookup after that drain', async () => {
+    const Queue = vm.runInNewContext(source + '\nFarmwellQueue;', { URL, TextDecoder, DurableObject: class {} });
+    const queue = new Queue();
+    queue.env = { DB_URL: 'postgres://db.example/test' };
+    let finishFirst, startedFirst;
+    const started = new Promise((resolve) => {
+        startedFirst = resolve;
+    });
+    let scans = 0, alarm = null;
+    queue.ctx = {
+        storage: {
+            ...queueStorage(),
+            getAlarm: async () => alarm,
+            setAlarm: async (at) => {
+                alarm = at;
+            },
+        },
+        container: {
+            images: { base: 'image' },
+            start: () => {},
+            exec: async () => {
+                if (++scans === 1) {
+                    startedFirst();
+                    await new Promise((resolve) => {
+                        finishFirst = resolve;
+                    });
+
+                    return queueOutput();
+                }
+
+                return queueOutput('1234567890');
+            },
+            destroy: async () => {},
+        },
+    };
+    const first = queue.run();
+    await started;
+    await queue.wake();
+    assert.ok(alarm > 0);
+    const followup = queue.alarm();
+    finishFirst();
+    await Promise.all([first, followup]);
+    assert.equal(scans, 2);
+    assert.equal(await queue.ctx.storage.get('nextQueueWake'), 1234567890000);
+});
+
+test('assistant approval streams wake the queue after their final response bytes', async () => {
+    const worker = vm.runInNewContext(source + '\nworker;', { DurableObject: class {}, URL, Response, TransformStream });
+    const upstream = new TransformStream();
+    const writer = upstream.writable.getWriter();
+    let wakes = 0;
+    const env = {
+        CF_VERSION_METADATA: { id: 'stream' },
+        FARMWELL_WEB: {
+            idFromName: (name) => name,
+            get: () => ({
+                ready: async () => {},
+                fetch: async () => new Response(upstream.readable, { headers: { 'X-Farmwell-Wake-Queue': 'after-stream' } }),
+            }),
+        },
+        FARMWELL_QUEUE: { getByName: () => ({ notifyAt: async () => {
+            wakes++;
+        } }) },
+    };
+    const work = [];
+    const response = await worker.fetch(new Request('https://staging.example/test'), env, { waitUntil: (promise) => work.push(promise) });
+    assert.equal(response.headers.has('X-Farmwell-Wake-Queue'), false);
+    const body = response.text();
+    await writer.write(new TextEncoder().encode('data: saved\n\n'));
+    assert.equal(wakes, 0);
+    await writer.close();
+    assert.equal(await body, 'data: saved\n\n');
+    await Promise.all(work);
+    assert.equal(wakes, 1);
+});
+
 test('queue container retries exit code one once and surfaces a second failure', async () => {
     const delays = [];
     const Queue = vm.runInNewContext(source + '\nFarmwellQueue;', {
         URL,
+        TextDecoder,
         DurableObject: class {},
         scheduler: { wait: async (milliseconds) => delays.push(milliseconds) },
     });
@@ -436,16 +645,21 @@ test('queue container retries exit code one once and surfaces a second failure',
     const queue = new Queue();
     queue.env = { DB_URL: 'postgres://staging.example/test' };
     queue.ctx = {
+        storage: queueStorage(),
         container: {
             images: { base: 'test-image' },
             running: false,
-            start: (options) => starts.push(options.entrypoint),
-            monitor: async () => {
+            start: () => {},
+            destroy: async () => {},
+            exec: async (command) => {
+                starts.push(command);
                 const error = errors.shift();
 
                 if (error) {
                     throw error;
                 }
+
+                return queueOutput();
             },
         },
     };
@@ -684,16 +898,23 @@ test('the pilot hostname only forwards SMS, assets and farm paths', async () => 
 test('the queue container runs scheduled tasks before draining queued jobs', async () => {
     const Queue = vm.runInNewContext(`${source}\nFarmwellQueue;`, {
         URL,
+        TextDecoder,
         DurableObject: class {},
     });
     const started = [];
     const queue = new Queue();
     queue.ctx = {
+        storage: queueStorage(),
         container: {
             images: { base: 'farmwell:test' },
             running: false,
-            start: (opts) => started.push(opts),
-            monitor: async () => {},
+            start: () => {},
+            destroy: async () => {},
+            exec: async (command) => {
+                started.push(command);
+
+                return queueOutput();
+            },
         },
     };
     queue.env = {
@@ -703,10 +924,9 @@ test('the queue container runs scheduled tasks before draining queued jobs', asy
     await queue.run();
 
     assert.equal(started.length, 1);
-    assert.equal(started[0].entrypoint[0], 'sh');
-    assert.equal(started[0].entrypoint[1], '-c');
-    assert.match(started[0].entrypoint[2], /schedule:run/);
-    assert.match(started[0].entrypoint[2], /queue:work/);
+    assert.equal(started[0][0], 'sh');
+    assert.equal(started[0][1], '-c');
+    assert.match(started[0][2], /schedule:run.*\n.*queue:work.*\n.*ops:next-queue-wake/);
 });
 
 test('production rehearsal denies public access and mutations and strips its private credential', async () => {
@@ -975,7 +1195,7 @@ test('production verification stays private, restricts SMS recipients and expire
                 },
             }),
         },
-        FARMWELL_QUEUE: { getByName: () => ({ run: async () => runs++ }) },
+        FARMWELL_QUEUE: { getByName: () => ({ tick: async () => runs++ }) },
     };
     const request = (
         path = '/login/phone/code',

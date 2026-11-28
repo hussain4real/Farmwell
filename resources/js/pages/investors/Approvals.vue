@@ -9,7 +9,7 @@ import {
     ShieldCheck,
     XCircle,
 } from 'lucide-vue-next';
-import { computed, reactive, ref } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import ApprovalClarificationReplies from '@/components/ApprovalClarificationReplies.vue';
 import EmptyState from '@/components/farm/EmptyState.vue';
 import MetricCard from '@/components/farm/MetricCard.vue';
@@ -81,6 +81,29 @@ const currentTeam = computed(() => page.props.currentTeam as Team | null);
 const currentTeamSlug = computed(() => currentTeam.value?.slug ?? '');
 const filter = ref<'all' | 'pending' | 'clarification' | 'history'>('all');
 const selectedDecisions = reactive<Record<number, DecisionValue | ''>>({});
+
+watch(
+    () => page.url,
+    async (url) => {
+        if (typeof document === 'undefined') {
+            return;
+        }
+
+        const id = new URL(url, window.location.origin).searchParams.get(
+            'request',
+        );
+
+        if (
+            id &&
+            props.approvalRequests.some((request) => String(request.id) === id)
+        ) {
+            filter.value = 'all';
+            await nextTick();
+            document.getElementById('approval-request-' + id)?.focus();
+        }
+    },
+    { immediate: true },
+);
 
 const summaryCounts = computed(() => ({
     total: props.counts?.total ?? props.approvalRequests.length,
@@ -303,6 +326,8 @@ function decisionOptionsFor(request: InvestorApprovalRequest): Array<{
                 <article
                     v-for="request in visibleRequests"
                     :key="request.id"
+                    :id="`approval-request-${request.id}`"
+                    tabindex="-1"
                     class="space-y-4 rounded-2xl border bg-card p-4 text-sm shadow-xs sm:p-5"
                 >
                     <div

@@ -25,6 +25,7 @@ use App\Enums\FundingPhaseStatus;
 use App\Enums\PlatformRole;
 use App\Enums\ProductionCycleStatus;
 use App\Enums\TeamRole;
+use App\Http\Middleware\SignalQueuedWork;
 use App\Models\ApprovalRequest;
 use App\Models\AuditEvent;
 use App\Models\DistributionRecord;
@@ -40,6 +41,7 @@ use App\Models\ProductionCycle;
 use App\Models\ProductionLog;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\WorkspaceNotification;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
@@ -586,7 +588,7 @@ test('assistant streams messages, handles pending approvals, isolates conversati
     $this->actingAs($owner);
     $approveStream = $this->postJson(route('assistant.approvals.store', [$team, $conversationId]), [
         'decisions' => ['call_expense_1' => ['action' => 'approve']],
-    ])->assertOk();
+    ])->assertOk()->assertHeader(SignalQueuedWork::Header, 'after-stream');
     expect(collect(parseSsePayloads($approveStream))->pluck('type')->all())->toContain('text_delta', 'conversation');
 
     // Queue pending approval for edit flow (with explicit assistant_model configured)
@@ -792,11 +794,13 @@ test('impersonating a same-team member scopes conversations and allows switching
 });
 
 test('a paused assistant turn waits for both cards and records the confirmed decisions', function (
+    string $fundingChoice,
     array $planChoice,
     ApprovalRequestStatus $expectedPlanStatus,
 ) {
     $team = Team::factory()->pro()->create();
     $investor = attachTeamMember($team, TeamRole::Investor);
+    $requester = attachTeamMember($team, TeamRole::Admin);
     $farm = Farm::factory()->for($team)->create();
     $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create();
     $phase = FundingPhase::factory()->for($team)->for($farm)->for($agreement)->create([
@@ -808,11 +812,13 @@ test('a paused assistant turn waits for both cards and records the confirmed dec
     $funding = ApprovalRequest::factory()->for($team)->for($agreement)->for($phase, 'subject')->create([
         'request_type' => ApprovalRequestType::FundingRelease,
         'status' => ApprovalRequestStatus::ClarificationRequested,
+        'requested_by_id' => $requester->id,
         'requested_amount_minor' => 245_000_00,
     ]);
     $plan = ApprovalRequest::factory()->for($team)->for($agreement)->create([
         'request_type' => ApprovalRequestType::PlanChange,
         'status' => ApprovalRequestStatus::ClarificationRequested,
+        'requested_by_id' => $requester->id,
     ]);
 
     FarmwellAssistant::fake([
@@ -849,20 +855,28 @@ test('a paused assistant turn waits for both cards and records the confirmed dec
     expect($funding->fresh()->status)->toBe(ApprovalRequestStatus::ClarificationRequested)
         ->and($plan->fresh()->status)->toBe(ApprovalRequestStatus::ClarificationRequested);
 
+    $this->assertDatabaseCount('workspace_notifications', 0);
     $submitted = collect(parseSsePayloads($this->postJson($url, [
         'decisions' => [
-            'call_funding' => ['action' => 'approve'],
+            'call_funding' => ['action' => $fundingChoice],
             'call_plan' => $planChoice,
         ],
     ])->assertOk()));
 
     expect($submitted->pluck('type')->all())->not->toContain('approval_mismatch', 'error')
-        ->and($funding->fresh()->status)->toBe(ApprovalRequestStatus::Approved)
-        ->and($phase->fresh()->approved_amount_minor)->toBe(245_000_00)
+        ->and($funding->fresh()->status)->toBe($fundingChoice === 'approve' ? ApprovalRequestStatus::Approved : ApprovalRequestStatus::ClarificationRequested)
+        ->and($phase->fresh()->approved_amount_minor)->toBe($fundingChoice === 'approve' ? 245_000_00 : 0)
         ->and($plan->fresh()->status)->toBe($expectedPlanStatus);
+
+    $expectedIds = collect([$funding, $plan])->filter(fn ($request) => $request->fresh()->status === ApprovalRequestStatus::Approved)->pluck('id');
+    $this->assertDatabaseCount('workspace_notifications', $expectedIds->count());
+    expect(WorkspaceNotification::where('user_id', $requester->id)->where('kind', 'approval.approved')->pluck('subject_id')->all())
+        ->toEqualCanonicalizing($expectedIds->all());
 })->with([
-    'approve both requests' => [['action' => 'approve'], ApprovalRequestStatus::Approved],
+    'approve both requests' => ['approve', ['action' => 'approve'], ApprovalRequestStatus::Approved],
+    'decline both proposed actions' => ['reject', ['action' => 'reject'], ApprovalRequestStatus::ClarificationRequested],
     'approve funding and decline the other action' => [
+        'approve',
         ['action' => 'reject', 'reason' => 'Declined by user.'],
         ApprovalRequestStatus::ClarificationRequested,
     ],

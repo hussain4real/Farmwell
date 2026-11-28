@@ -2,6 +2,7 @@
 
 namespace App\Actions\Investors;
 
+use App\Actions\Notifications\NotifyApprovalParticipants;
 use App\Enums\ApprovalRequestStatus;
 use App\Models\InvestorComment;
 use App\Models\Team;
@@ -11,7 +12,10 @@ use Illuminate\Validation\ValidationException;
 
 class ReplyToClarification
 {
-    public function __construct(private RecordInvestorComment $comments) {}
+    public function __construct(
+        private RecordInvestorComment $comments,
+        private NotifyApprovalParticipants $notify,
+    ) {}
 
     public static function canReply(User $user, Team $team): bool
     {
@@ -46,7 +50,14 @@ class ReplyToClarification
                 ->latest('id')
                 ->first();
 
-            return $existingReply ?? $this->comments->handle($team, $agreement, $actor, $body, $request);
+            if ($existingReply !== null) {
+                return $existingReply;
+            }
+
+            $reply = $this->comments->handle($team, $agreement, $actor, $body, $request);
+            $this->notify->investor($team, $request, 'approval.replied', 'approval.replied:'.$reply->id);
+
+            return $reply;
         });
     }
 }
