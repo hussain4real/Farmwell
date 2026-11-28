@@ -144,21 +144,18 @@ test('investor role can be invited and receives portal-only navigation permissio
 
     $invitation = TeamInvitation::query()->where('email', 'new-investor@example.com')->firstOrFail();
 
-    $this
+    $response = $this
         ->actingAs($invitedInvestor)
-        ->get(route('invitations.accept', $invitation))
-        ->assertRedirect(route('dashboard'));
+        ->get(route('invitations.accept', $invitation));
+
+    $response->assertRedirectToRoute('investor-portal.index', ['current_team' => $team]);
 
     expect($invitedInvestor->fresh()->teamRole($team))->toBe(TeamRole::Investor)
         ->and($invitedInvestor->fresh()->toTeamPermissions($team)->canViewInvestorPortal)->toBeTrue()
         ->and($invitedInvestor->fresh()->toTeamPermissions($team)->canViewFinance)->toBeFalse()
         ->and($invitedInvestor->fresh()->toTeamPermissions($team)->canViewFarmOperations)->toBeFalse();
 
-    $invitedInvestor->fresh()->switchTeam($team);
-
-    $this
-        ->actingAs($invitedInvestor)
-        ->get(farmwellInvestorRoute('investor-portal.index', $team))
+    $this->followRedirects($response)
         ->assertOk()
         ->assertInertia(fn (Assert $page) => $page
             ->component('investor-portal/Index')
