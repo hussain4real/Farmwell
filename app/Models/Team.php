@@ -6,6 +6,8 @@ use App\Concerns\GeneratesUniqueTeamSlugs;
 use App\Enums\TeamRole;
 use Database\Factories\TeamFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Scope;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
@@ -42,6 +44,14 @@ class Team extends Model
                 $team->slug = static::generateUniqueTeamSlug($team->name, $team->id);
             }
         });
+    }
+
+    /** @param Builder<Team> $query */
+    #[Scope]
+    protected function receivingNotifications(Builder $query): void
+    {
+        $query->when(config('notifications.frozen_team_id'), fn ($teams, $id) => $teams->whereKeyNot($id))
+            ->when(config('notifications.frozen_team_slug'), fn ($teams, $slug) => $teams->where('slug', '!=', $slug));
     }
 
     /**

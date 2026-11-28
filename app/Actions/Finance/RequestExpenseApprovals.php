@@ -5,6 +5,7 @@ namespace App\Actions\Finance;
 use App\Actions\Audit\RecordAuditEvent;
 use App\Actions\Investors\CreateApprovalRequest;
 use App\Actions\Investors\DetermineInvestorApprovalRequirement;
+use App\Actions\Notifications\NotifyApprovalParticipants;
 use App\Enums\ApprovalRequestStatus;
 use App\Enums\ApprovalRequestType;
 use App\Enums\ExpenseStatus;
@@ -21,10 +22,12 @@ class RequestExpenseApprovals
         private CreateApprovalRequest $createApprovalRequest,
         private DetermineInvestorApprovalRequirement $determineInvestorApprovalRequirement,
         private RecordAuditEvent $audit,
+        private NotifyApprovalParticipants $notify,
     ) {}
 
-    public function handle(Team $team, User $actor, Expense $expense, bool $correcting = false): void
+    public function handle(Team $team, User $actor, Expense $expense, ?int $correctionEventId = null): void
     {
+        $correcting = $correctionEventId !== null;
         $agreement = $expense->investorAgreement;
         $refreshRelatedOverruns = $correcting && $expense->budget_line_id !== null && $expense->wasChanged('amount_minor');
         $overrunMinor = $agreement !== null || $refreshRelatedOverruns ? $this->budgetOverrunMinor($team, $expense) : 0;
@@ -65,7 +68,12 @@ class RequestExpenseApprovals
             }
 
             if ($open !== null) {
+                $materialChange = $open->requested_amount_minor !== $amountMinor
+                    || $expense->wasChanged(['description', 'incurred_on', 'vendor', 'amount_minor']);
                 $open->update(['requested_amount_minor' => $amountMinor]);
+                if ($materialChange) {
+                    $this->notify->investor($team, $open, 'approval.updated', 'expense.corrected:'.$correctionEventId.':'.$open->id);
+                }
 
                 continue;
             }
@@ -145,12 +153,13 @@ class RequestExpenseApprovals
 
                 $previousMinor = $request->requested_amount_minor;
                 $request->update(['requested_amount_minor' => $overrunMinor]);
-                $this->audit->handle(
+                $event = $this->audit->handle(
                     team: $team, actor: $actor, action: 'approval_request.revised', subject: $request,
                     oldValues: ['requested_amount_minor' => $previousMinor],
                     newValues: ['requested_amount_minor' => $overrunMinor],
                     metadata: ['corrected_expense_id' => $expense->id],
                 );
+                $this->notify->investor($team, $request, 'approval.updated', 'approval_request.revised:'.$event->id);
             }
 
             if ($overrunMinor === 0 && $overruns->isNotEmpty()) {

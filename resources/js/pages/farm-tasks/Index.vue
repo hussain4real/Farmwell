@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Form, Head, usePage } from '@inertiajs/vue3';
 import { ListTodo, Plus } from 'lucide-vue-next';
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import EmptyState from '@/components/farm/EmptyState.vue';
 import PageHero from '@/components/farm/PageHero.vue';
 import SlideOverForm from '@/components/farm/SlideOverForm.vue';
@@ -35,6 +35,7 @@ type Props = {
     permissions: FarmOperationPermissions;
     farms: Farm[];
     upcomingTasks: FarmTask[];
+    assignees: { id: number; name: string }[];
     options: Pick<FarmOperationOptions, 'taskStatuses'>;
 };
 
@@ -70,6 +71,37 @@ const taskUnitId = ref('');
 const taskCycleId = ref('');
 const taskStatus = ref('planned');
 const formKey = ref(0);
+const reminderLocal = ref('');
+const reminderUtc = computed(() => {
+    if (!reminderLocal.value) {
+        return '';
+    }
+
+    const date = new Date(reminderLocal.value);
+
+    return Number.isFinite(date.valueOf()) ? date.toISOString() : '';
+});
+
+watch(
+    () => page.url,
+    async (url) => {
+        if (typeof document === 'undefined') {
+            return;
+        }
+
+        const id = new URL(url, window.location.origin).searchParams.get(
+            'task',
+        );
+
+        if (id && props.upcomingTasks.some((task) => String(task.id) === id)) {
+            farmFilter.value = 'all';
+            statusFilter.value = 'all';
+            await nextTick();
+            document.getElementById('farm-task-' + id)?.focus();
+        }
+    },
+    { immediate: true },
+);
 
 const selectedTaskFarm = computed(() =>
     props.farms.find((farm) => String(farm.id) === taskFarmId.value),
@@ -115,6 +147,7 @@ const delayedTasksCount = computed(
 );
 
 const bumpFormKey = () => {
+    reminderLocal.value = '';
     formKey.value++;
     drawerOpen.value = false;
 };
@@ -223,6 +256,8 @@ watch(taskFarmId, () => {
             <article
                 v-for="task in filteredTasks"
                 :key="task.id"
+                :id="`farm-task-${task.id}`"
+                tabindex="-1"
                 class="space-y-3 rounded-2xl border bg-card p-4 text-sm shadow-xs"
                 :class="
                     isTaskOverdue(task)
@@ -249,6 +284,15 @@ watch(taskFarmId, () => {
                         }}</Badge>
                     </div>
                 </div>
+                <p v-if="task.assignedTo" class="text-xs text-muted-foreground">
+                    Assigned to {{ task.assignedTo }}
+                </p>
+                <p v-if="task.reminderAt" class="text-xs text-muted-foreground">
+                    Reminder
+                    <time :datetime="task.reminderAt">{{
+                        new Date(task.reminderAt).toLocaleString()
+                    }}</time>
+                </p>
                 <p v-if="task.description">{{ task.description }}</p>
                 <p
                     v-if="task.statusReason"
@@ -339,6 +383,38 @@ watch(taskFarmId, () => {
                     <Label for="task-due">Due date</Label>
                     <Input id="task-due" name="due_on" type="date" required />
                     <InputError :message="errors.due_on" />
+                </div>
+                <div class="grid gap-1.5">
+                    <Label for="task-assignee">Assignee</Label>
+                    <select
+                        id="task-assignee"
+                        class="h-9 rounded-md border bg-background px-3 text-sm"
+                        name="assigned_to_id"
+                    >
+                        <option value="">Unassigned</option>
+                        <option
+                            v-for="member in assignees"
+                            :key="member.id"
+                            :value="member.id"
+                        >
+                            {{ member.name }}
+                        </option>
+                    </select>
+                    <InputError :message="errors.assigned_to_id" />
+                </div>
+                <div class="grid gap-1.5">
+                    <Label for="task-reminder">Reminder (local time)</Label>
+                    <Input
+                        id="task-reminder"
+                        v-model="reminderLocal"
+                        type="datetime-local"
+                    />
+                    <input
+                        type="hidden"
+                        name="reminder_at"
+                        :value="reminderUtc"
+                    />
+                    <InputError :message="errors.reminder_at" />
                 </div>
                 <div class="grid gap-1.5">
                     <Label for="task-type">Activity type</Label>

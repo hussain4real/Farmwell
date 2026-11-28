@@ -149,7 +149,8 @@ test('production cutover configuration isolates live storage and freezes the sou
     assert.equal(app.vars.AWS_BUCKET, 'farmwell-production-live-private');
     assert.equal(app.vars.PHONE_PILOT_HOST, 'app.farmwell.app');
     assert.equal(app.vars.REDIRECT_HOST, 'pilot.farmwell.app');
-    assert.deepEqual(app.triggers.crons, ['0 7,19 * * *']);
+    assert.deepEqual(app.triggers.crons, ['* * * * *']);
+    assert.equal(app.vars.QUEUE_HOUSEKEEPING_UTC_HOURS, '2,7,19');
     assert.deepEqual(alerts.triggers.crons, ['0 */6 * * *']);
     assert.deepEqual(app.routes.map(route => route.pattern), ['app.farmwell.app', 'pilot.farmwell.app']);
     assert.deepEqual(app.tail_consumers, [{service: alerts.name}]);
@@ -159,8 +160,9 @@ test('production cutover configuration isolates live storage and freezes the sou
     assert.equal(alerts.r2_buckets[0].bucket_name, 'farmwell-production-live-backups');
     const staging = await parse('wrangler.jsonc');
     const stagingAlerts = await parse('wrangler.alerts.jsonc');
-    assert.deepEqual(staging.triggers.crons, []);
-    assert.deepEqual(stagingAlerts.triggers.crons, staging.triggers.crons);
+    assert.deepEqual(staging.triggers.crons, ['* * * * *']);
+    assert.equal(staging.vars.QUEUE_HOUSEKEEPING_UTC_HOURS, '');
+    assert.deepEqual(stagingAlerts.triggers.crons, []);
     assert.equal(staging.vars.FROZEN_TEAM_SLUG, 'mdsxclusive-farms');
     assert.equal(staging.vars.FROZEN_TEAM_ID, '4');
     assert.equal(staging.vars.MOVED_TEAM_ORIGIN, app.vars.APP_URL);

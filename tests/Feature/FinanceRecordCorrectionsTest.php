@@ -87,6 +87,9 @@ test('funding revisions update the same approval and stale investor decisions ar
         ->and($phase->fresh()->planned_amount_minor)->toBe(125_000_50)
         ->and($phase->approvalRequests()->count())->toBe(1);
 
+    $this->assertDatabaseCount('workspace_notifications', 1);
+    $this->assertDatabaseHas('workspace_notifications', ['kind' => 'approval.updated', 'user_id' => $this->investor->id, 'subject_id' => $approval->id]);
+
     $this->actingAs($this->investor)->post($decisionUrl, [
         'status' => 'approved', 'review_token' => $oldToken,
     ])->assertSessionHasErrors('status');
@@ -125,7 +128,13 @@ test('an expense correction keeps the original expense and reopens investor revi
         ->and($expense->fresh()->investor_visibility_status)->toBe(InvestorVisibilityStatus::PendingApproval)
         ->and($oldApproval->fresh()->status)->toBe(ApprovalRequestStatus::Cancelled)
         ->and($expense->approvalRequests()->where('status', ApprovalRequestStatus::Pending)->sole()->requested_amount_minor)->toBe(16_900_75);
-    $audit = AuditEvent::query()->where('action', 'expense.corrected')->sole();
+    $this->assertDatabaseCount('workspace_notifications', 1);
+    $this->assertDatabaseHas('workspace_notifications', ['user_id' => $this->investor->id, 'subject_id' => $expense->approvalRequests()->where('status', ApprovalRequestStatus::Pending)->sole()->id, 'kind' => 'approval.created']);
+
+    $this->patch($url, ['description' => 'Updated receipt description', 'reason' => 'Receipt clarification'])->assertSessionHasNoErrors();
+    $this->assertDatabaseCount('workspace_notifications', 2);
+    $this->assertDatabaseHas('workspace_notifications', ['user_id' => $this->investor->id, 'kind' => 'approval.updated']);
+    $audit = AuditEvent::query()->where('action', 'expense.corrected')->oldest('id')->firstOrFail();
     expect($audit->old_values['amount_minor'])->toBe(15_000_00)
         ->and($audit->new_values['amount_minor'])->toBe(16_900_75)
         ->and($audit->metadata['reason'])->toBe($change['reason']);
@@ -147,6 +156,8 @@ test('farm team clarification replies stay on the request and are visible to the
     $this->actingAs($this->owner)->post($url, $reply)->assertRedirect()->assertSessionHasNoErrors();
     $this->actingAs($this->owner)->post($url, $reply)->assertRedirect()->assertSessionHasNoErrors();
 
+    $this->assertDatabaseCount('workspace_notifications', 1);
+    $this->assertDatabaseHas('workspace_notifications', ['user_id' => $this->investor->id, 'subject_id' => $approval->id, 'kind' => 'approval.replied']);
     $this->assertDatabaseCount('investor_comments', 1);
     expect($approval->fresh()->status)->toBe(ApprovalRequestStatus::ClarificationRequested)
         ->and($approval->clarificationReplies()->sole()->body)->toBe($reply['body']);
@@ -155,6 +166,11 @@ test('farm team clarification replies stay on the request and are visible to the
         ->assertInertia(fn (Assert $page) => $page
             ->where('agreements.0.approvalRequests.0.decisionComment', 'What does the amount cover?')
             ->where('agreements.0.approvalRequests.0.clarificationReplies.0.body', $reply['body']));
+
+    $commentUrl = route('investor-comments.store', [$this->team, $this->agreement]);
+    $this->actingAs($this->owner)->post($commentUrl, ['subject_type' => 'approval_request', 'subject_id' => $approval->id, ...$reply])->assertSessionHasNoErrors();
+    $this->assertDatabaseCount('investor_comments', 1);
+    $this->assertDatabaseCount('workspace_notifications', 1);
 
     $approval->update(['status' => ApprovalRequestStatus::Approved]);
     $this->actingAs($this->owner)->post($url, $reply)->assertSessionHasErrors('body');

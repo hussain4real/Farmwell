@@ -3,6 +3,7 @@
 namespace App\Actions\Investors;
 
 use App\Actions\Audit\RecordAuditEvent;
+use App\Actions\Notifications\NotifyApprovalParticipants;
 use App\Enums\ApprovalRequestStatus;
 use App\Enums\ApprovalRequestType;
 use App\Enums\DistributionStatus;
@@ -20,10 +21,10 @@ use Illuminate\Validation\ValidationException;
 
 class DecideApprovalRequest
 {
-    public function __construct(private RecordAuditEvent $recordAuditEvent)
-    {
-        //
-    }
+    public function __construct(
+        private RecordAuditEvent $recordAuditEvent,
+        private NotifyApprovalParticipants $notify,
+    ) {}
 
     public function handle(Team $team, ApprovalRequest $approvalRequest, User $actor, ApprovalRequestStatus $status, ?int $approvedAmountMinor = null, ?string $comment = null, ?string $reviewToken = null): ApprovalRequest
     {
@@ -112,6 +113,8 @@ class DecideApprovalRequest
                     'decision_comment' => $comment,
                 ],
             );
+
+            $this->notify->decision($team, $approvalRequest);
 
             return $approvalRequest->refresh();
         });

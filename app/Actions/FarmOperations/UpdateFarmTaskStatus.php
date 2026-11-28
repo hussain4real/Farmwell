@@ -4,6 +4,7 @@ namespace App\Actions\FarmOperations;
 
 use App\Actions\Audit\RecordAuditEvent;
 use App\Enums\FarmTaskStatus;
+use App\Http\Middleware\SignalQueuedWork;
 use App\Models\FarmTask;
 use App\Models\Team;
 use App\Models\User;
@@ -30,6 +31,10 @@ class UpdateFarmTaskStatus
                 'completed_at' => $status === FarmTaskStatus::Completed ? now() : null,
                 'completed_by_id' => $status === FarmTaskStatus::Completed ? $actor->id : null,
             ])->save();
+
+            if ($task->reminder_at !== null && $task->reminder_sent_at === null) {
+                SignalQueuedWork::notifyAt($task->reminder_at);
+            }
 
             $this->recordAuditEvent->handle(
                 team: $team,

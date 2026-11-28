@@ -3,6 +3,7 @@
 namespace App\Actions\Finance;
 
 use App\Actions\Audit\RecordAuditEvent;
+use App\Actions\Notifications\NotifyApprovalParticipants;
 use App\Enums\ApprovalRequestStatus;
 use App\Enums\ApprovalRequestType;
 use App\Enums\FundingPhaseStatus;
@@ -17,7 +18,10 @@ use Illuminate\Validation\ValidationException;
 
 class UpdateFundingRequest
 {
-    public function __construct(private RecordAuditEvent $audit) {}
+    public function __construct(
+        private RecordAuditEvent $audit,
+        private NotifyApprovalParticipants $notify,
+    ) {}
 
     /** @return array<string, list<string>> */
     public static function rules(): array
@@ -81,11 +85,15 @@ class UpdateFundingRequest
                 $approval->update(['requested_amount_minor' => $phase->requested_amount_minor]);
             }
 
-            $this->audit->handle(
+            $event = $this->audit->handle(
                 team: $team, actor: $actor, action: 'funding_phase.updated', subject: $phase,
                 oldValues: $before, newValues: $updated,
                 metadata: ['approval_request_id' => $approval?->id],
             );
+
+            if ($approval !== null && $phase->wasChanged(['requested_amount_minor', 'name', 'milestone', 'expected_on'])) {
+                $this->notify->investor($team, $approval, 'approval.updated', 'funding_phase.updated:'.$event->id);
+            }
 
             return $phase;
         });
