@@ -1,24 +1,91 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createECDH, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import {
     bindDevicePush,
     DeviceBindingError,
+    diagnoseDevicePush,
     devicePushErrorMessage,
     hasCurrentPushSubscription,
     readyPushManager,
 } from '../resources/js/lib/deviceNotifications.ts';
 
-const keyBytes = Uint8Array.of(4, ...Array(64).fill(255));
+const keyBytes = Uint8Array.from(createECDH('prime256v1').generateKeys());
 const publicKey = Buffer.from(keyBytes).toString('base64url');
+
+test('the isolated push comparison uses separate credentials, keeps the real worker intact and cleans up', async () => {
+    for (const [errors, expected] of [
+        [[null], /push key worked/],
+        [['push service error', null], /temporary key worked/i],
+        [
+            ['push service error', 'storage error'],
+            /both keys failed.*push service error.*storage error/i,
+        ],
+    ]) {
+        const keys = [];
+        let unregistered = false;
+        let unsubscribed = 0;
+        const worker = {
+            async register(path) {
+                assert.equal(path, '/push-check/worker.js');
+
+                return {
+                    active: { state: 'activated' },
+                    pushManager: {
+                        getSubscription: async () => null,
+                        subscribe: async ({ applicationServerKey }) => {
+                            const reason = errors[keys.length];
+                            keys.push(Buffer.from(applicationServerKey));
+
+                            if (reason) {
+                                throw new DOMException(
+                                    'Registration failed - ' + reason,
+                                    'AbortError',
+                                );
+                            }
+
+                            return {
+                                unsubscribe: async () => {
+                                    unsubscribed++;
+
+                                    return true;
+                                },
+                            };
+                        },
+                    },
+                    unregister: async () => {
+                        unregistered = true;
+
+                        return true;
+                    },
+                };
+            },
+        };
+        assert.match(
+            await diagnoseDevicePush(worker, publicKey, 'granted'),
+            expected,
+        );
+        assert.equal(unregistered, true);
+        assert.equal(unsubscribed, errors.includes(null) ? 1 : 0);
+        assert.deepEqual(keys[0], Buffer.from(keyBytes));
+        assert.equal(keys.length, errors.length);
+
+        if (keys[1]) {
+            assert.notDeepEqual(keys[0], keys[1]);
+        }
+    }
+
+    assert.match(await diagnoseDevicePush({}, publicKey, 'denied'), /denied/);
+});
 
 function pushBrowser() {
     let current = null;
     let created = 0;
 
     return {
+        permissionState: async () => 'granted',
         getSubscription: async () => current,
         async subscribe({ applicationServerKey, userVisibleOnly }) {
             assert.deepEqual(applicationServerKey, keyBytes);
@@ -42,6 +109,10 @@ function pushBrowser() {
             const endpoint = 'test-device-' + ++created;
             current = {
                 options: { applicationServerKey: applicationServerKey.buffer },
+                getKey: (name) =>
+                    name === 'p256dh'
+                        ? applicationServerKey.buffer
+                        : new ArrayBuffer(16),
                 expirationTime: null,
                 toJSON: () => ({ endpoint }),
                 unsubscribe: async () => {
@@ -60,7 +131,10 @@ test('settings reuse an active worker and wait for the first installation to fin
     const manager = pushBrowser();
     assert.equal(
         await readyPushManager({
-            getRegistration: async () => ({ active: {}, pushManager: manager }),
+            getRegistration: async () => ({
+                active: { state: 'activated' },
+                pushManager: manager,
+            }),
         }),
         manager,
     );
@@ -87,6 +161,23 @@ test('settings reuse an active worker and wait for the first installation to fin
             await assert.rejects(ready, /service worker/);
         }
     }
+});
+
+test('a worker that is still activating is ready only after its state changes to activated', async () => {
+    const active = new EventTarget();
+    active.state = 'activating';
+    let ready = false;
+    const result = readyPushManager({
+        getRegistration: async () => ({ active, pushManager: {} }),
+    }).then(() => {
+        ready = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ready, false);
+    active.state = 'activated';
+    active.dispatchEvent(new Event('statechange'));
+    await result;
+    assert.equal(ready, true);
 });
 
 test('the browser can prompt for push during the enable tap', async () => {
@@ -171,7 +262,7 @@ test('setup errors distinguish the browser push service, the server key and the 
     const describe = (error) => devicePushErrorMessage(error, fallback);
     assert.match(
         describe(new DOMException('', 'AbortError')),
-        /browser.*push service/i,
+        /browser.*stopped/i,
     );
     assert.match(describe(new DeviceBindingError(419)), /session expired/i);
     assert.equal(describe(new Error()), fallback);
@@ -188,6 +279,111 @@ test('setup errors distinguish the browser push service, the server key and the 
     }
 
     assert.equal(await manager.getSubscription(), null);
+});
+
+test('the enrollment screen distinguishes native failures before the device is saved', async () => {
+    for (const [reason, expected] of [
+        ['storage corrupt', /storage corrupt/i],
+        ['storage error', /storage error/i],
+        ['push service error', /push service error/i],
+        ['push service not available', /push service not available/i],
+        ['no Service Worker', /no service worker/i],
+        ['registration limit has been reached', /registration limit/i],
+        [
+            'could not retrieve the public key',
+            /could not retrieve the public key/i,
+        ],
+    ]) {
+        const manager = pushBrowser();
+        manager.subscribe = async () => {
+            throw new DOMException(
+                'Registration failed - ' + reason,
+                'AbortError',
+            );
+        };
+        const saves = [];
+        await assert.rejects(
+            bindDevicePush(manager, publicKey, async (body) =>
+                saves.push(body),
+            ),
+            (error) => {
+                assert.match(devicePushErrorMessage(error, ''), expected);
+
+                return true;
+            },
+        );
+        assert.deepEqual(saves, []);
+    }
+
+    assert.doesNotMatch(
+        devicePushErrorMessage(
+            new DOMException('private endpoint example.invalid', 'AbortError'),
+            '',
+        ),
+        /example.invalid/,
+    );
+});
+
+test('a provider error can reuse an active, matching subscription with granted permission', async () => {
+    const manager = pushBrowser();
+    const existing = await manager.subscribe({
+        applicationServerKey: keyBytes,
+        userVisibleOnly: true,
+    });
+    manager.subscribe = async () => {
+        throw new DOMException(
+            'Registration failed - push service error',
+            'AbortError',
+        );
+    };
+    manager.permissionState = async () => 'granted';
+    const saves = [];
+    assert.equal(
+        await bindDevicePush(manager, publicKey, async (body) =>
+            saves.push(body),
+        ),
+        existing,
+    );
+    assert.deepEqual(saves, [existing.toJSON()]);
+
+    const originalKey = existing.options.applicationServerKey;
+
+    for (const [permission, key, expirationTime] of [
+        ['prompt', originalKey, null],
+        ['denied', originalKey, null],
+        ['granted', new ArrayBuffer(65), null],
+        ['granted', originalKey, 1],
+    ]) {
+        manager.permissionState = async () => permission;
+        existing.options.applicationServerKey = key;
+        existing.expirationTime = expirationTime;
+        await assert.rejects(
+            bindDevicePush(manager, publicKey, async (body) =>
+                saves.push(body),
+            ),
+            { name: 'AbortError' },
+        );
+    }
+
+    assert.equal(saves.length, 1);
+});
+
+test('an invalid production public point is identified even when the provider returns only AbortError', async () => {
+    const manager = pushBrowser();
+    manager.subscribe = async () => {
+        throw new DOMException(
+            'Registration failed - push service error',
+            'AbortError',
+        );
+    };
+    const invalidPoint = Buffer.alloc(65, 0);
+    invalidPoint[0] = 4;
+    await assert.rejects(
+        bindDevicePush(manager, invalidPoint.toString('base64url'), async () =>
+            assert.fail('unexpected save'),
+        ),
+        { name: 'InvalidAccessError' },
+    );
 });
 
 test('a previously bound device can re-enroll when its browser registration or subscription expires or disappears', async () => {
