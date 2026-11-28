@@ -31,6 +31,11 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
         HasTeams::teams insteadof HasRoles;
     }
 
+    protected $attributes = [
+        'finance_email_enabled' => true,
+        'operations_email_enabled' => true,
+    ];
+
     /**
      * @return BelongsToMany<Team, $this>
      */
@@ -89,6 +94,8 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
     {
         return [
             'platform_role' => PlatformRole::class,
+            'finance_email_enabled' => 'boolean',
+            'operations_email_enabled' => 'boolean',
             'email_verified_at' => 'datetime',
             'phone_verified_at' => 'datetime',
             'password' => 'hashed',

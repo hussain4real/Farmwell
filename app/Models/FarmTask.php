@@ -5,6 +5,8 @@ namespace App\Models;
 use App\Enums\FarmTaskStatus;
 use Database\Factories\FarmTaskFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Scope;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -25,6 +27,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $planned_for
  * @property Carbon $due_on
  * @property Carbon|null $reminder_at
+ * @property Carbon|null $reminder_sent_at
  * @property FarmTaskStatus $status
  * @property string|null $status_reason
  * @property Carbon|null $completed_at
@@ -60,6 +63,16 @@ class FarmTask extends Model
 {
     /** @use HasFactory<FarmTaskFactory> */
     use HasFactory;
+
+    /** @param Builder<FarmTask> $query */
+    #[Scope]
+    protected function awaitingReminder(Builder $query): void
+    {
+        $query->whereIn('team_id', Team::query()->receivingNotifications()->select('id'))
+            ->whereNotNull('reminder_at')
+            ->whereNull('reminder_sent_at')
+            ->whereNotIn('status', [FarmTaskStatus::Completed, FarmTaskStatus::Cancelled, FarmTaskStatus::Skipped]);
+    }
 
     /**
      * Get the team that owns the task.
@@ -142,6 +155,7 @@ class FarmTask extends Model
             'planned_for' => 'date',
             'due_on' => 'date',
             'reminder_at' => 'datetime',
+            'reminder_sent_at' => 'datetime',
             'status' => FarmTaskStatus::class,
             'completed_at' => 'datetime',
             'investor_visible' => 'boolean',

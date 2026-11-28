@@ -82,3 +82,54 @@ self.addEventListener('fetch', (event) => {
         );
     }
 });
+
+function notificationUrl(value) {
+    if (typeof value !== 'string') return null;
+    try {
+        const url = new URL(value, self.location.origin);
+        return url.origin === self.location.origin &&
+            !url.username &&
+            !url.password &&
+            /^\/[\w-]+\/notifications\/\d+\/open$/.test(url.pathname) &&
+            !url.search &&
+            !url.hash
+            ? url.href
+            : null;
+    } catch {
+        return null;
+    }
+}
+
+self.addEventListener('push', (event) => {
+    let payload;
+    try {
+        payload = event.data?.json();
+    } catch {
+        payload = null;
+    }
+    const url = notificationUrl(payload?.url);
+    event.waitUntil(
+        self.registration.showNotification(
+            url && typeof payload?.title === 'string'
+                ? payload.title
+                : 'Farmwell',
+            {
+                tag: url ?? undefined,
+                body:
+                    typeof payload?.body === 'string' && url
+                        ? payload.body
+                        : 'You have a new notification.',
+                icon: '/farmwell-192.png',
+                data: { url },
+            },
+        ),
+    );
+});
+
+self.addEventListener('notificationclick', (event) => {
+    event.notification.close();
+    const url = notificationUrl(event.notification.data?.url);
+    if (url) {
+        event.waitUntil(self.clients.openWindow(url));
+    }
+});

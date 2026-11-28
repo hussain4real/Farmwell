@@ -4,8 +4,8 @@ umask 077
 
 : "${PGHOST:?}" "${PGDATABASE:?}" "${PGUSER:?}" "${BACKUP_ARCHIVE_PASSWORD:?}"
 case "${FARMWELL_BACKUP_DATABASE_PROFILE:-postgres}" in
-    postgres) export FARMWELL_DUMP_SCHEMA='' ;;
-    supabase) export FARMWELL_DUMP_SCHEMA='--schema=public' ;;
+    postgres) export FARMWELL_DUMP_SCHEMA='' FARMWELL_DUMP_RLS=''; check_rls=false ;;
+    supabase) export FARMWELL_DUMP_SCHEMA='--schema=public' FARMWELL_DUMP_RLS='--enable-row-security'; check_rls=true ;;
     *) echo 'Unknown backup database profile.' >&2; exit 1 ;;
 esac
 php -r 'exit(ZipArchive::isEncryptionMethodSupported(ZipArchive::EM_AES_256) ? 0 : 1);'
@@ -15,11 +15,29 @@ export FARMWELL_BACKUP_SOURCE="$work/source" FARMWELL_BACKUP_TEMP="$work/spatie"
 mkdir -p "$FARMWELL_BACKUP_SOURCE/media"
 
 # Export the media inventory and database dump from the same PostgreSQL snapshot.
-psql -XqAt -v ON_ERROR_STOP=1 > "$work/media.jsonl" <<'SQL'
+psql -XqAt -v ON_ERROR_STOP=1 -v check_rls="$check_rls" > "$work/media.jsonl" <<'SQL'
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+\if :check_rls
+DO $visibility$
+DECLARE
+    inaccessible regclass;
+BEGIN
+    SELECT c.oid::regclass INTO inaccessible
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND row_security_active(c.oid)
+      AND (EXISTS (SELECT FROM pg_policy p WHERE p.polrelid = c.oid AND NOT p.polpermissive AND p.polcmd IN ('*', 'r'))
+           OR NOT EXISTS (SELECT FROM pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive AND p.polcmd IN ('*', 'r')
+                          AND p.polroles = ARRAY[0::oid]
+                          AND pg_get_expr(p.polqual, c.oid) = format('(CURRENT_USER = %L::name)', current_user)))
+    LIMIT 1;
+    IF inaccessible IS NOT NULL THEN
+        RAISE EXCEPTION 'Cannot verify full backup visibility for %', inaccessible;
+    END IF;
+END $visibility$;
+\endif
 SELECT pg_export_snapshot() AS snapshot \gset
 \setenv FARMWELL_PG_SNAPSHOT :snapshot
-\! pg_dump ${FARMWELL_DUMP_SCHEMA:+"$FARMWELL_DUMP_SCHEMA"} --snapshot="$FARMWELL_PG_SNAPSHOT" --format=custom --file="$FARMWELL_BACKUP_SOURCE/database.dump" && touch "$FARMWELL_BACKUP_TEMP.dump-complete"
+\! pg_dump ${FARMWELL_DUMP_SCHEMA:+"$FARMWELL_DUMP_SCHEMA"} ${FARMWELL_DUMP_RLS:+"$FARMWELL_DUMP_RLS"} --snapshot="$FARMWELL_PG_SNAPSHOT" --format=custom --file="$FARMWELL_BACKUP_SOURCE/database.dump" && touch "$FARMWELL_BACKUP_TEMP.dump-complete"
 SELECT json_build_array(id, file_name, size) FROM public.media WHERE disk = 'farmwell_private';
 COMMIT;
 SQL

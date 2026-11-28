@@ -41,6 +41,12 @@ function containerEnvironment(env) {
         ...(env.SESSION_COOKIE ? { SESSION_COOKIE: env.SESSION_COOKIE } : {}),
         CACHE_STORE: 'database',
         QUEUE_CONNECTION: 'database',
+        FARMWELL_DAILY_SCHEDULE_ENABLED: env.QUEUE_HOUSEKEEPING_UTC_HOURS === '' ? 'false' : 'true',
+        FROZEN_TEAM_ID: env.FROZEN_TEAM_ID ?? '',
+        FROZEN_TEAM_SLUG: env.FROZEN_TEAM_SLUG ?? '',
+        WEB_PUSH_SUBJECT: env.APP_URL,
+        WEB_PUSH_PUBLIC_KEY: env.REHEARSAL_MODE === 'true' ? '' : env.WEB_PUSH_PUBLIC_KEY ?? '',
+        WEB_PUSH_PRIVATE_KEY: env.REHEARSAL_MODE === 'true' ? '' : env.WEB_PUSH_PRIVATE_KEY ?? '',
         FARMWELL_PRIVATE_DISK: 'r2',
         AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID,
         AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY,
@@ -213,6 +219,39 @@ export class FarmwellQueue extends DurableObject {
         }
     }
 
+    async notifyAt(time) {
+        const hint = await this.ctx.storage.get('queueWakeHint');
+
+        if (hint === undefined || time < hint) {
+            await this.ctx.storage.put('queueWakeHint', time);
+        }
+    }
+
+    async tick(scheduledTime) {
+        const time = new Date(scheduledTime);
+        const housekeeping = time.getUTCMinutes() === 0 &&
+            (this.env.QUEUE_HOUSEKEEPING_UTC_HOURS ?? '7').split(',').includes(String(time.getUTCHours()));
+
+        if (housekeeping) {
+            await this.ctx.storage.put('pendingHousekeeping', scheduledTime);
+
+            if (this.currentRun) {
+                await this.currentRun;
+            }
+
+            await this.run();
+
+            return;
+        }
+
+        const deadlines = await this.ctx.storage.get(['nextQueueWake', 'queueWakeHint']);
+        const deadline = deadlines.get('nextQueueWake');
+
+        if (deadline === undefined || Math.min(deadline, deadlines.get('queueWakeHint') ?? Infinity) <= scheduledTime) {
+            await this.run();
+        }
+    }
+
     async alarm() {
         while (this.currentRun) {
             await this.currentRun;
@@ -267,6 +306,11 @@ export class FarmwellQueue extends DurableObject {
 
     async runOnce(waitForRetries) {
         const container = this.ctx.container;
+        const env = Object.fromEntries(Object.entries(containerEnvironment(this.env)).filter(([, value]) => value !== undefined));
+        // Hints arriving after this point survive the database scan, even if they commit after its snapshot.
+        await this.ctx.storage.delete(['nextQueueWake', 'queueWakeHint']);
+        const housekeeping = await this.ctx.storage.get('pendingHousekeeping');
+        const housekeepingHour = housekeeping === undefined ? '' : new Date(housekeeping).getUTCHours();
 
         for (let attempt = 1; ; attempt++) {
             try {
@@ -275,18 +319,37 @@ export class FarmwellQueue extends DurableObject {
                         image: container.images.base,
                         instance: 'lite',
                         enableInternet: true,
-                        env: containerEnvironment(this.env),
-                        entrypoint: [
-                            'sh',
-                            '-c',
-                            'php artisan schedule:run --no-interaction && php artisan queue:work database "$1" --timeout=110 --tries=3 --no-interaction',
-                            'farmwell-queue',
-                            waitForRetries ? '--stop-when-empty-for=35' : '--stop-when-empty',
-                        ],
+                        env,
+                        entrypoint: ['sleep', '600'],
                     });
                 }
 
-                await container.monitor();
+                const command = [
+                    'set -e',
+                    'exec 2>/proc/1/fd/2',
+                    'if [ "$2" = 7 ] && [ "$(date -u +%H:%M)" != 07:00 ]; then php artisan farmwell:send-daily-reminders --no-interaction >&2; fi',
+                    'if [ "$2" = 2 ] && [ "$(date -u +%H:%M)" != 02:00 ]; then php artisan ai:sync-model-prices --no-interaction >&2; fi',
+                    'php artisan schedule:run --no-interaction >&2',
+                    'php artisan queue:work database "$1" --max-time=300 --timeout=110 --tries=3 --no-interaction >&2',
+                    'exec php artisan ops:next-queue-wake --no-interaction',
+                ].join('\n');
+                const process = await container.exec([
+                    'sh', '-c', command, 'farmwell-queue',
+                    waitForRetries ? '--stop-when-empty-for=35' : '--stop-when-empty',
+                    String(housekeepingHour),
+                ], { cwd: '/var/www/html', env, stderr: 'ignore' });
+                const { exitCode, stdout } = await process.output();
+                const next = new TextDecoder().decode(stdout).trim();
+
+                if (exitCode !== 0 || !/^\d+$/.test(next)) {
+                    throw Object.assign(new Error('Farmwell queue deadline unavailable'), { exitCode });
+                }
+
+                await this.ctx.storage.put('nextQueueWake', Number(next) === 0 ? Number.MAX_SAFE_INTEGER : Number(next) * 1000);
+
+                if (housekeeping !== undefined) {
+                    await this.ctx.storage.delete('pendingHousekeeping');
+                }
 
                 return;
             } catch (error) {
@@ -296,6 +359,8 @@ export class FarmwellQueue extends DurableObject {
 
                 console.warn('Retrying Farmwell queue container', { exitCode: error.exitCode ?? null });
                 await scheduler.wait(500);
+            } finally {
+                await container.destroy().catch(() => {});
             }
         }
     }
@@ -414,10 +479,24 @@ export default {
                 const forwardStartedAt = Date.now();
                 let response = await web.fetch(request);
 
-                if (response.headers?.get(queueWakeHeader) === '1') {
-                    response = new Response(response.body, response);
+                const wake = response.headers?.get(queueWakeHeader);
+
+                const deadline = /^due:(\d{1,11})$/.exec(wake ?? '');
+
+                if (wake === '1' || wake === 'after-stream' || deadline) {
+                    const stream = wake === 'after-stream' && response.body ? new TransformStream() : null;
+                    const finished = stream ? response.body.pipeTo(stream.writable).catch(() => {}) : Promise.resolve();
+                    response = new Response(stream ? stream.readable : response.body, response);
                     response.headers.delete(queueWakeHeader);
-                    ctx.waitUntil(queueForVersion(env).wake().catch(() => {
+                    ctx.waitUntil(finished.then(() => {
+                        const queue = queueForVersion(env);
+
+                        if (wake === '1') {
+                            return queue.wake();
+                        }
+
+                        return queue.notifyAt(deadline ? Number(deadline[1]) * 1000 : Date.now());
+                    }).catch(() => {
                         console.error('Farmwell queue wake-up failed');
                     }));
                 }
@@ -452,11 +531,11 @@ export default {
             }
         }
     },
-    async scheduled(_event, env) {
+    async scheduled(event, env) {
         if (env.REHEARSAL_MODE === 'true' && !verificationActive(env)) {
             return;
         }
 
-        await queueForVersion(env).run();
+        await queueForVersion(env).tick(event.scheduledTime);
     },
 };

@@ -11,13 +11,14 @@ use App\Models\Farm;
 use App\Models\FarmTask;
 use App\Models\HealthEvent;
 use App\Models\InventoryItem;
+use App\Models\NotificationDelivery;
 use App\Models\ProductionCycle;
 use App\Models\ProductionLog;
 use App\Models\Team;
 use App\Models\TeamSetting;
 use App\Models\User;
+use App\Models\WorkspaceNotification;
 use App\Notifications\FarmOperations\DailyFarmRemindersNotification;
-use Illuminate\Support\Facades\Notification;
 use Inertia\Testing\AssertableInertia as Assert;
 
 beforeEach(function () {
@@ -108,13 +109,15 @@ test('daily operational reminders aggregate health, withdrawal, stock, water, an
         ->and($digest['whatsappText'])->toContain('Overdue Pond Salt Flush')
         ->and($digest['whatsappText'])->toContain('6mm Coppens Feed');
 
-    $mail = (new DailyFarmRemindersNotification($team, $digest))->toMail($owner);
+    $notification = new DailyFarmRemindersNotification($team, $digest);
+    expect($notification->via($owner))->toBe(['mail']);
+
+    $mail = $notification->toMail($owner);
     expect($mail->subject)->toContain('Ogun Agro Holdings')
         ->and($mail->introLines)->not->toBeEmpty();
 });
 
-test('daily farm reminders command notifies verified team operators and respects team setting toggles', function () {
-    Notification::fake();
+test('daily farm digest reaches the eligible workspace inboxes and verified emails once per date', function () {
 
     $owner = User::factory()->create(['email_verified_at' => now()]);
     $operator = User::factory()->create(['email_verified_at' => now()]);
@@ -143,17 +146,18 @@ test('daily farm reminders command notifies verified team operators and respects
     $this->artisan('farmwell:send-daily-reminders', ['--team' => 'alert-team'])
         ->assertSuccessful();
 
-    Notification::assertSentTo([$owner, $operator], DailyFarmRemindersNotification::class);
-    Notification::assertNotSentTo([$unverifiedAdmin, $investor, $cleanOwner], DailyFarmRemindersNotification::class);
+    expect(WorkspaceNotification::where('kind', 'operations.digest')->pluck('user_id')->all())
+        ->toEqualCanonicalizing([$owner->id, $operator->id, $unverifiedAdmin->id]);
+    $mailedRecipients = WorkspaceNotification::whereIn('id', NotificationDelivery::where('channel', 'email')->select('workspace_notification_id'))->pluck('user_id');
+    expect($mailedRecipients->all())->toEqualCanonicalizing([$owner->id, $operator->id]);
+    $this->assertDatabaseMissing('notification_deliveries', ['channel' => 'push']);
 
     // Clean team with zero alerts is skipped when running without filter
-    Notification::fake();
     $this->artisan('farmwell:send-daily-reminders')->assertSuccessful();
-    Notification::assertSentTo([$owner, $operator], DailyFarmRemindersNotification::class);
-    Notification::assertNotSentTo([$cleanOwner], DailyFarmRemindersNotification::class);
+    $this->assertDatabaseCount('workspace_notifications', 3);
+    $this->assertDatabaseCount('notification_deliveries', 2);
 
     // Team Settings pause toggle disables notifications
-    Notification::fake();
     $owner->switchTeam($team);
     $this->actingAs($owner)
         ->patch(route('teams.settings.update', [$team, 'operations', 'daily_reminders']), [
@@ -169,8 +173,7 @@ test('daily farm reminders command notifies verified team operators and respects
         ->assertOk()
         ->assertInertia(fn (Assert $page) => $page->where('dailyRemindersEnabled', false));
 
-    $this->artisan('farmwell:send-daily-reminders', ['--team' => 'alert-team'])
-        ->assertSuccessful();
-
-    Notification::assertNothingSent();
+    $this->travel(1)->days();
+    $this->artisan('farmwell:send-daily-reminders', ['--team' => 'alert-team'])->assertSuccessful();
+    $this->assertDatabaseCount('workspace_notifications', 3);
 });

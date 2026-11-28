@@ -3,7 +3,9 @@
 namespace App\Actions\FarmOperations;
 
 use App\Actions\Audit\RecordAuditEvent;
+use App\Actions\Notifications\RecordWorkspaceNotification;
 use App\Enums\FarmTaskStatus;
+use App\Http\Middleware\SignalQueuedWork;
 use App\Models\FarmTask;
 use App\Models\Team;
 use App\Models\User;
@@ -11,10 +13,10 @@ use Illuminate\Support\Facades\DB;
 
 class CreateFarmTask
 {
-    public function __construct(private RecordAuditEvent $recordAuditEvent)
-    {
-        //
-    }
+    public function __construct(
+        private RecordAuditEvent $recordAuditEvent,
+        private RecordWorkspaceNotification $notifications,
+    ) {}
 
     /**
      * Create a calendar task for field operations.
@@ -47,6 +49,14 @@ class CreateFarmTask
                     'status_reason',
                 ]),
             );
+
+            if ($task->assignedTo !== null) {
+                $this->notifications->handle($team, $task->assignedTo, 'task.assigned', 'task.assigned:'.$task->id, $task->id);
+            }
+
+            if ($task->reminder_at !== null) {
+                SignalQueuedWork::notifyAt($task->reminder_at);
+            }
 
             return $task;
         });

@@ -234,12 +234,26 @@ class BuildFarmOperationsPageData
      *
      * @return array<string, mixed>
      */
-    public function taskCalendar(Team $team, User $user): array
+    public function taskCalendar(Team $team, User $user, int $linkedTaskId = 0): array
     {
+        $tasks = $this->upcomingTasks($team, 25);
+        if ($linkedTaskId > 0 && ! $tasks->contains($linkedTaskId)) {
+            $linked = $team->farmTasks()->with(['farm', 'productionUnit', 'productionCycle', 'assignedTo'])->find($linkedTaskId);
+            if ($linked !== null) {
+                $tasks->prepend($linked);
+            }
+        }
+
         return [
             'permissions' => $user->toTeamPermissions($team),
             'farms' => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)),
-            'upcomingTasks' => $this->upcomingTasks($team, 25)->map(fn (FarmTask $task) => $this->taskPayload($task)),
+            'upcomingTasks' => $tasks->map(fn (FarmTask $task) => $this->taskPayload($task)),
+            'assignees' => $user->can('manageFieldWork', $team)
+                ? $team->members()->orderBy('name')->get(['users.id', 'users.name'])
+                    ->filter(fn (User $member): bool => $member->can('viewFieldWork', $team))
+                    ->map(fn (User $member): array => ['id' => $member->id, 'name' => $member->name])
+                    ->values()
+                : [],
             'options' => [
                 'taskStatuses' => FarmTaskStatus::options(),
             ],

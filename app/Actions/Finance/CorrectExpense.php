@@ -71,12 +71,12 @@ class CorrectExpense
             $before = array_intersect_key($expense->getRawOriginal(), $updated);
             $expense->save();
 
-            $this->requestExpenseApprovals->handle($team, $actor, $expense, correcting: true);
-
-            $this->audit->handle(
+            $event = $this->audit->handle(
                 team: $team, actor: $actor, action: 'expense.corrected', subject: $expense,
                 oldValues: $before, newValues: $updated, metadata: ['reason' => $reason],
             );
+
+            $this->requestExpenseApprovals->handle($team, $actor, $expense, $event->id);
 
             return $expense;
         });
