@@ -151,10 +151,22 @@ test('team invitations can be accepted', function () {
         ->actingAs($invitedUser)
         ->get(route('invitations.accept', $invitation));
 
-    $response->assertRedirect(route('dashboard'));
+    $response->assertRedirectToRoute('dashboard', ['current_team' => $team]);
 
     expect($invitedUser->fresh()->belongsToTeam($team))->toBeTrue();
     expect($invitation->fresh()->accepted_at)->not->toBeNull();
+});
+
+test('an existing member lands on the team dashboard after accepting an older investor invitation', function () {
+    $user = User::factory()->create();
+    $invitation = TeamInvitation::factory()->create(['email' => $user->email, 'role' => TeamRole::Investor]);
+    $team = $invitation->team;
+    $team->members()->attach($user, ['role' => TeamRole::Member->value]);
+
+    $this->actingAs($user)->get(route('invitations.accept', $invitation))
+        ->assertRedirectToRoute('dashboard', ['current_team' => $team]);
+
+    expect($user->teamRole($team))->toBe(TeamRole::Member);
 });
 
 test('team invitations cannot be accepted by uninvited user', function () {

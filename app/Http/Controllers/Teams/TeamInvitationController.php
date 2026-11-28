@@ -70,6 +70,9 @@ class TeamInvitationController extends Controller
     {
         DB::transaction(fn () => $this->acceptInvitation->handle($invitation, $request->user()));
 
-        return to_route('dashboard');
+        $team = $invitation->team;
+        $route = $request->user()->teamRole($team) === TeamRole::Investor ? 'investor-portal.index' : 'dashboard';
+
+        return to_route($route, ['current_team' => $team]);
     }
 }
