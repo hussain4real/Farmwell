@@ -1,36 +1,245 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
-import { hasCurrentPushSubscription } from '../resources/js/lib/deviceNotifications.ts';
+import {
+    bindDevicePush,
+    DeviceBindingError,
+    devicePushErrorMessage,
+    hasCurrentPushSubscription,
+    readyPushManager,
+} from '../resources/js/lib/deviceNotifications.ts';
+
+const keyBytes = Uint8Array.of(4, ...Array(64).fill(255));
+const publicKey = Buffer.from(keyBytes).toString('base64url');
+
+function pushBrowser() {
+    let current = null;
+    let created = 0;
+
+    return {
+        getSubscription: async () => current,
+        async subscribe({ applicationServerKey, userVisibleOnly }) {
+            assert.deepEqual(applicationServerKey, keyBytes);
+            assert.equal(userVisibleOnly, true);
+
+            if (current) {
+                if (
+                    !Buffer.from(current.options.applicationServerKey).equals(
+                        applicationServerKey,
+                    )
+                ) {
+                    throw new DOMException(
+                        'Subscription options differ',
+                        'InvalidStateError',
+                    );
+                }
+
+                return current;
+            }
+
+            const endpoint = 'test-device-' + ++created;
+            current = {
+                options: { applicationServerKey: applicationServerKey.buffer },
+                expirationTime: null,
+                toJSON: () => ({ endpoint }),
+                unsubscribe: async () => {
+                    current = null;
+
+                    return true;
+                },
+            };
+
+            return current;
+        },
+    };
+}
+
+test('settings reuse an active worker and wait for the first installation to finish or fail', async () => {
+    const manager = pushBrowser();
+    assert.equal(
+        await readyPushManager({
+            getRegistration: async () => ({ active: {}, pushManager: manager }),
+        }),
+        manager,
+    );
+
+    for (const state of ['activated', 'redundant']) {
+        const installing = new EventTarget();
+        installing.state = 'installing';
+        const ready = readyPushManager({
+            getRegistration: async () => undefined,
+            register: async (path) => {
+                assert.equal(path, '/sw.js');
+                setImmediate(() => {
+                    installing.state = state;
+                    installing.dispatchEvent(new Event('statechange'));
+                });
+
+                return { installing, pushManager: manager };
+            },
+        });
+
+        if (state === 'activated') {
+            assert.equal(await ready, manager);
+        } else {
+            await assert.rejects(ready, /service worker/);
+        }
+    }
+});
+
+test('the browser can prompt for push during the enable tap', async () => {
+    let tapping = true;
+    const manager = pushBrowser();
+    const original = manager.subscribe.bind(manager);
+    manager.subscribe = (options) => {
+        assert.equal(tapping, true);
+
+        return original(options);
+    };
+    const binding = bindDevicePush(manager, publicKey, async () => {});
+    tapping = false;
+    await binding;
+});
+
+test('retrying a failed save binds the same browser subscription', async () => {
+    const manager = pushBrowser();
+    const saved = [];
+    await assert.rejects(
+        bindDevicePush(manager, publicKey, async () => {
+            throw new DeviceBindingError(503);
+        }),
+        DeviceBindingError,
+    );
+
+    await bindDevicePush(manager, publicKey, async (body) => saved.push(body));
+
+    assert.deepEqual(saved, [{ endpoint: 'test-device-1' }]);
+});
+
+test('an account conflict renews the subscription and retries the binding once', async () => {
+    const manager = pushBrowser();
+    const endpoints = [];
+    await bindDevicePush(manager, publicKey, async () => {});
+
+    await bindDevicePush(manager, publicKey, async ({ endpoint }) => {
+        endpoints.push(endpoint);
+
+        if (endpoints.length === 1) {
+            throw new DeviceBindingError(409);
+        }
+    });
+    assert.deepEqual(endpoints, ['test-device-1', 'test-device-2']);
+
+    let attempts = 0;
+    await assert.rejects(
+        bindDevicePush(manager, publicKey, async () => {
+            attempts++;
+
+            throw new DeviceBindingError(409);
+        }),
+        DeviceBindingError,
+    );
+    assert.equal(attempts, 2);
+});
+
+test('expired subscriptions and subscriptions created with an old push key are replaced', async () => {
+    for (const change of [
+        (subscription) => {
+            subscription.expirationTime = Date.now() - 1;
+        },
+        (subscription) => {
+            subscription.options.applicationServerKey = new ArrayBuffer(65);
+        },
+    ]) {
+        const manager = pushBrowser();
+        await bindDevicePush(manager, publicKey, async () => {});
+        change(await manager.getSubscription());
+        const saved = [];
+
+        await bindDevicePush(manager, publicKey, async (body) =>
+            saved.push(body),
+        );
+        assert.deepEqual(saved, [{ endpoint: 'test-device-2' }]);
+    }
+});
+
+test('setup errors distinguish the browser push service, the server key and the signed-in session', async () => {
+    const manager = pushBrowser();
+    const fallback = 'Browser registration failed.';
+    const describe = (error) => devicePushErrorMessage(error, fallback);
+    assert.match(
+        describe(new DOMException('', 'AbortError')),
+        /browser.*push service/i,
+    );
+    assert.match(describe(new DeviceBindingError(419)), /session expired/i);
+    assert.equal(describe(new Error()), fallback);
+
+    for (const invalidKey of ['broken key!', 'YQ']) {
+        await assert.rejects(
+            bindDevicePush(manager, invalidKey, async () => {}),
+            (error) => {
+                assert.match(describe(error), /Farmwell’s push key/);
+
+                return true;
+            },
+        );
+    }
+
+    assert.equal(await manager.getSubscription(), null);
+});
 
 test('a previously bound device can re-enroll when its browser registration or subscription expires or disappears', async () => {
+    const endpoint = 'https://example.test/this-device';
+    const boundHash = createHash('sha256').update(endpoint).digest('hex');
     const worker = (subscription) => ({
         getRegistration: async () => ({
-            pushManager: { getSubscription: async () => subscription },
+            pushManager: {
+                getSubscription: async () =>
+                    subscription && { endpoint, ...subscription },
+            },
         }),
     });
 
     assert.equal(
-        await hasCurrentPushSubscription({
-            getRegistration: async () => undefined,
-        }),
-        false,
-    );
-    assert.equal(await hasCurrentPushSubscription(worker(null)), false);
-    assert.equal(
         await hasCurrentPushSubscription(
-            worker({ expirationTime: Date.now() - 1000 }),
+            {
+                getRegistration: async () => undefined,
+            },
+            boundHash,
         ),
         false,
     );
     assert.equal(
-        await hasCurrentPushSubscription(worker({ expirationTime: null })),
+        await hasCurrentPushSubscription(worker(null), boundHash),
+        false,
+    );
+    assert.equal(
+        await hasCurrentPushSubscription(
+            worker({ endpoint: 'https://example.test/unbound' }),
+            boundHash,
+        ),
+        false,
+    );
+    assert.equal(
+        await hasCurrentPushSubscription(
+            worker({ expirationTime: Date.now() - 1000 }),
+            boundHash,
+        ),
+        false,
+    );
+    assert.equal(
+        await hasCurrentPushSubscription(
+            worker({ expirationTime: null }),
+            boundHash,
+        ),
         true,
     );
     assert.equal(
         await hasCurrentPushSubscription(
             worker({ expirationTime: Date.now() + 60_000 }),
+            boundHash,
         ),
         true,
     );
