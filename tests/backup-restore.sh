@@ -20,6 +20,9 @@ initdb -D "$work/cluster" -U drill -A trust >/dev/null
 pg_ctl -D "$work/cluster" -l "$work/postgres.log" -o "-k '$work' -c listen_addresses='' -p 5432" -w start >/dev/null
 createdb farmwell_source
 createdb farmwell_restored
+if [[ "$FARMWELL_BACKUP_DATABASE_PROFILE" == supabase ]]; then
+    psql -Xq -v ON_ERROR_STOP=1 -c 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE farmwell_production_app LOGIN; CREATE ROLE farmwell_production_backup LOGIN;'
+fi
 php artisan migrate --no-interaction >/dev/null
 mkdir -p "$FARMWELL_PRIVATE_ROOT/1" "$work/recovered"
 printf 'private drill receipt\n' > "$FARMWELL_PRIVATE_ROOT/1/receipt.txt"
@@ -32,10 +35,33 @@ VALUES (1, 1, 1, 'sales_log', '2026-10-01', '2026-10-31', 'ZHJpbGw=', 'ready');
 INSERT INTO media (model_type, model_id, collection_name, name, file_name, disk, size, manipulations, custom_properties, generated_conversions, responsive_images)
 VALUES ('App\Models\Farm', 1, 'evidence', 'receipt', 'receipt.txt', 'farmwell_private', 22, '{}', '{}', '{}', '{}');
 SQL
+backup_user=$PGUSER
+if [[ "$FARMWELL_BACKUP_DATABASE_PROFILE" == supabase ]]; then
+    backup_user=farmwell_production_backup
+    psql -Xq -v ON_ERROR_STOP=1 <<'SQL'
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO farmwell_production_backup;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO farmwell_production_backup;
+GRANT INSERT, SELECT ON workspace_notifications TO farmwell_production_app;
+GRANT USAGE ON SEQUENCE workspace_notifications_id_seq TO farmwell_production_app;
+SET ROLE farmwell_production_app;
+INSERT INTO workspace_notifications(team_id, user_id, kind, event_key, subject_id, context) VALUES (1, 1, 'task.reminder', 'release-proof', 1, '{}');
+RESET ROLE;
+GRANT SELECT ON workspace_notifications TO anon, authenticated;
+SQL
+    for browser_role in anon authenticated; do
+        [[ "$(psql -XqAt -v ON_ERROR_STOP=1 -c "SET ROLE $browser_role; SELECT count(*) FROM workspace_notifications")" == 0 ]]
+    done
+    psql -Xq -c 'CREATE POLICY hidden_rows ON workspace_notifications AS RESTRICTIVE FOR SELECT USING (false)'
+    if PGUSER="$backup_user" bash .github/scripts/farmwell-backup.sh > "$work/partial-visibility.log" 2>&1; then
+        echo 'Backup accepted a policy that hides notification rows.' >&2; exit 1
+    fi
+    grep -q 'Cannot verify full backup visibility' "$work/partial-visibility.log"
+    psql -Xq -c 'DROP POLICY hidden_rows ON workspace_notifications'
+fi
 if php artisan backup:monitor --no-interaction > /dev/null 2>&1; then
     echo 'An empty backup destination passed monitoring.' >&2; exit 1
 fi
-bash .github/scripts/farmwell-backup.sh
+PGUSER="$backup_user" bash .github/scripts/farmwell-backup.sh
 archives=("$FARMWELL_BACKUP_ROOT"/Farmwell/*.zip)
 [[ ${#archives[@]} == 1 && -s "${archives[0]}" ]]
 php -r '
@@ -54,6 +80,9 @@ if [[ "$FARMWELL_BACKUP_DATABASE_PROFILE" == supabase ]]; then
     restore_scope+=(--schema=public)
 fi
 pg_restore "${restore_scope[@]}" --exit-on-error --single-transaction --no-owner --no-privileges --dbname=farmwell_restored "$work/recovered/database.dump"
+if [[ "$FARMWELL_BACKUP_DATABASE_PROFILE" == supabase ]]; then
+    [[ "$(psql -XAt -d farmwell_restored -c "SELECT count(*) FROM workspace_notifications WHERE event_key='release-proof'")" == 1 ]]
+fi
 query="SELECT f.name, m.id || '/' || m.file_name, m.size FROM farms f JOIN media m ON m.model_id = f.id WHERE f.team_id = 1 AND m.disk = 'farmwell_private'"
 [[ "$(psql -XAt -d farmwell_restored -c "$query")" == 'Recovery farm|1/receipt.txt|22' ]]
 [[ "$(psql -XAt -c 'SELECT count(*) FROM migrations')" == "$(psql -XAt -d farmwell_restored -c 'SELECT count(*) FROM migrations')" ]]
