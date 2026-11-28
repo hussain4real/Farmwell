@@ -59,6 +59,7 @@ use App\Http\Controllers\PlatformAdminController;
 use App\Http\Controllers\PlatformAiUsageController;
 use App\Http\Controllers\PlatformImpersonationController;
 use App\Http\Controllers\Teams\TeamInvitationController;
+use App\Http\Controllers\WorkspaceNotificationController;
 use App\Http\Middleware\EnsureContactIsVerified;
 use App\Http\Middleware\EnsureTeamMembership;
 use Illuminate\Support\Facades\Route;
@@ -98,10 +99,19 @@ Route::middleware('guest')->controller(PhoneLoginController::class)->prefix('log
     Route::post('/verify', 'verify')->middleware('throttle:phone-verify')->block()->name('verify');
 });
 
+require __DIR__.'/settings.php';
+
 Route::prefix('{current_team}')
     ->middleware(['auth', EnsureContactIsVerified::class, EnsureTeamMembership::class])
     ->scopeBindings()
     ->group(function () {
+        Route::prefix('notifications')->name('notifications.')->controller(WorkspaceNotificationController::class)->group(function () {
+            Route::get('/', 'index')->name('index');
+            Route::get('count', 'count')->name('count');
+            Route::post('read-all', 'readAll')->name('read-all');
+            Route::get('{notification}/open', 'open')->whereNumber('notification')->name('open');
+            Route::post('{notification}/read', 'read')->whereNumber('notification')->name('read');
+        });
         Route::get('dashboard', FarmDashboardController::class)->name('dashboard');
         Route::prefix('assistant')->name('assistant.')->middleware('throttle:ai-assistant')->controller(AssistantController::class)->group(function () {
             Route::get('/', 'index')->name('index');
@@ -228,5 +238,3 @@ Route::prefix('{current_team}')
 Route::middleware(['auth'])->group(function () {
     Route::get('invitations/{invitation}/accept', [TeamInvitationController::class, 'accept'])->name('invitations.accept');
 });
-
-require __DIR__.'/settings.php';

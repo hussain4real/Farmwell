@@ -3,10 +3,10 @@
 namespace App\Console\Commands;
 
 use App\Actions\FarmOperations\BuildDailyOperationalReminders;
+use App\Actions\Notifications\RecordWorkspaceNotification;
 use App\Enums\TeamRole;
 use App\Models\Team;
 use App\Models\TeamSetting;
-use App\Notifications\FarmOperations\DailyFarmRemindersNotification;
 use Illuminate\Console\Command;
 
 class SendDailyFarmRemindersCommand extends Command
@@ -15,11 +15,11 @@ class SendDailyFarmRemindersCommand extends Command
 
     protected $description = 'Send daily operational reminders and health, stock, and water alerts to active farm teams';
 
-    public function handle(BuildDailyOperationalReminders $buildReminders): int
+    public function handle(BuildDailyOperationalReminders $buildReminders, RecordWorkspaceNotification $notifications): int
     {
         $teamSlug = $this->option('team');
 
-        $teams = Team::query()
+        $teams = Team::query()->receivingNotifications()
             ->when(is_string($teamSlug) && $teamSlug !== '', fn ($query) => $query->where('slug', $teamSlug))
             ->get();
 
@@ -48,16 +48,15 @@ class SendDailyFarmRemindersCommand extends Command
                     TeamRole::Admin->value,
                     TeamRole::Operator->value,
                 ])
-                ->whereNotNull('email_verified_at')
                 ->get();
 
             foreach ($recipients as $recipient) {
-                $recipient->notify(new DailyFarmRemindersNotification($team, $digest));
+                $notifications->handle($team, $recipient, 'operations.digest', 'operations.digest:'.$team->id.':'.$digest['date'], $team->id, $digest);
                 $notificationsSent++;
             }
         }
 
-        $this->info(sprintf('Dispatched %d daily farm reminder notification(s).', $notificationsSent));
+        $this->info(sprintf('Processed %d daily farm reminder recipient(s).', $notificationsSent));
 
         return self::SUCCESS;
     }

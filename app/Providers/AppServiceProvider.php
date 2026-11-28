@@ -3,16 +3,20 @@
 namespace App\Providers;
 
 use App\Enums\PlatformRole;
+use App\Http\Controllers\Settings\NotificationSettingsController;
 use App\Http\Middleware\SignalQueuedWork;
 use App\Listeners\RecordAiUsage;
+use App\Models\PushSubscription;
 use App\Models\User;
 use App\Support\AuthenticatedDatabaseSessionHandler;
 use Aws\CommandInterface;
 use Carbon\CarbonImmutable;
+use Illuminate\Auth\Events\Logout;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Http\Request;
 use Illuminate\Queue\Events\JobQueued;
+use Illuminate\Support\Facades\Cookie;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -51,12 +55,17 @@ class AppServiceProvider extends ServiceProvider
         Event::listen([AgentPrompted::class, AgentStreamed::class], [RecordAiUsage::class, 'handleCompleted']);
         Event::listen(AgentFailed::class, [RecordAiUsage::class, 'handleFailed']);
 
+        Event::listen(function (Logout $event): void {
+            $device = request()->cookie(NotificationSettingsController::DeviceCookie);
+            if ($device && $event->user instanceof User) {
+                PushSubscription::where('user_id', $event->user->id)->whereKey((int) $device)->delete();
+                Cookie::queue(Cookie::forget(NotificationSettingsController::DeviceCookie));
+            }
+        });
+
         Event::listen(function (JobQueued $event): void {
             if ($event->connectionName === 'database' && $this->app->bound('request')) {
-                $request = request();
-                DB::connection(config('queue.connections.database.connection'))->afterCommit(
-                    fn () => $request->attributes->set(SignalQueuedWork::Attribute, true),
-                );
+                SignalQueuedWork::afterCommit(config('queue.connections.database.connection'));
             }
         });
 

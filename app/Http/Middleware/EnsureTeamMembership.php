@@ -32,7 +32,7 @@ class EnsureTeamMembership
         $this->ensureTeamMemberHasRequiredRole($user, $team, $minimumRole);
         $user->activatePermissionsTeam($team);
 
-        if ($request->route('current_team') && ! $user->isCurrentTeam($team)) {
+        if ($request->route('current_team') && ! $request->routeIs('notifications.count') && ! $user->isCurrentTeam($team)) {
             $user->switchTeam($team);
         }
 
