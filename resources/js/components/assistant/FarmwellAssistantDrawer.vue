@@ -14,7 +14,10 @@ import {
 } from 'lucide-vue-next';
 import { computed, nextTick, ref, watch } from 'vue';
 import AssistantApprovalCard from '@/components/assistant/AssistantApprovalCard.vue';
-import type { PendingApprovalItem } from '@/components/assistant/AssistantApprovalCard.vue';
+import type {
+    AssistantApprovalDecision,
+    PendingApprovalItem,
+} from '@/components/assistant/AssistantApprovalCard.vue';
 import AssistantInputCard from '@/components/assistant/AssistantInputCard.vue';
 import type { AssistantInputForm } from '@/components/assistant/AssistantInputCard.vue';
 import AssistantMessageContent from '@/components/assistant/AssistantMessageContent.vue';
@@ -35,6 +38,7 @@ import {
     SheetHeader,
     SheetTitle,
 } from '@/components/ui/sheet';
+import { useAssistantApprovalDecisions } from '@/composables/useAssistantApprovalDecisions';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
 import assistant from '@/routes/assistant';
 import assistantApprovals from '@/routes/assistant/approvals';
@@ -92,6 +96,8 @@ const conversations = ref<AssistantConversation[]>([]);
 const activeConversationId = ref<string | null>(null);
 const messages = ref<AssistantMessage[]>([]);
 const pendingApprovals = ref<PendingApprovalItem[]>([]);
+const { choices: approvalChoices, select: selectApprovalDecision } =
+    useAssistantApprovalDecisions(pendingApprovals);
 const starterPrompts = ref<string[]>([]);
 const messagesViewport = ref<HTMLElement | null>(null);
 const copiedMessageId = ref<string | null>(null);
@@ -397,7 +403,7 @@ async function sendPrompt(overridePrompt?: string): Promise<void> {
             }),
         });
 
-        await handleAssistantResponse(response, assistantDraft, true);
+        await handleAssistantResponse(response, assistantDraft);
     } catch {
         errorMessage.value =
             'Connection lost while talking to Farmwell Assistant.';
@@ -406,19 +412,24 @@ async function sendPrompt(overridePrompt?: string): Promise<void> {
     }
 }
 
-async function resolveApproval(payload: {
-    id: string;
-    action: 'approve' | 'edit' | 'reject';
-    arguments?: Record<string, unknown>;
-    reason?: string;
-}): Promise<void> {
+async function resolveApproval(
+    id: string,
+    decision: AssistantApprovalDecision,
+): Promise<void> {
     const slug = currentTeam.value?.slug;
     const conversationId = activeConversationId.value;
 
-    if (!slug || !conversationId || streaming.value) {
+    if (!slug || !conversationId || streaming.value || loadingHistory.value) {
         return;
     }
 
+    const decisions = selectApprovalDecision(id, decision);
+
+    if (!decisions) {
+        return;
+    }
+
+    const scope = assistantScopeKey.value;
     errorMessage.value = null;
     streaming.value = true;
 
@@ -445,25 +456,19 @@ async function resolveApproval(payload: {
                     'Content-Type': 'application/json',
                     'X-XSRF-TOKEN': readXsrfToken(),
                 },
-                body: JSON.stringify({
-                    decisions: {
-                        [payload.id]: {
-                            action: payload.action,
-                            ...(payload.arguments
-                                ? { arguments: payload.arguments }
-                                : {}),
-                            ...(payload.reason
-                                ? { reason: payload.reason }
-                                : {}),
-                        },
-                    },
-                }),
+                body: JSON.stringify({ decisions }),
             },
         );
 
-        await handleAssistantResponse(response, assistantDraft, false);
+        if (scope === assistantScopeKey.value) {
+            await handleAssistantResponse(response, assistantDraft);
+        }
     } catch {
-        errorMessage.value = 'Unable to submit your confirmation decision.';
+        if (scope === assistantScopeKey.value) {
+            await loadHistory(conversationId);
+            errorMessage.value ??=
+                'Connection lost while submitting decisions. Review the current status before trying again.';
+        }
     } finally {
         streaming.value = false;
     }
@@ -472,23 +477,22 @@ async function resolveApproval(payload: {
 async function handleAssistantResponse(
     response: Response,
     assistantDraft: AssistantMessage,
-    removeDraftOnError: boolean,
 ): Promise<void> {
     if (response.status === 409) {
         const payload = (await response.json()) as {
             message?: string;
             pendingApprovals?: PendingApprovalItem[];
+            approvals?: PendingApprovalItem[];
         };
-        pendingApprovals.value = payload.pendingApprovals ?? [];
+        pendingApprovals.value =
+            payload.pendingApprovals ?? payload.approvals ?? [];
         errorMessage.value =
             payload.message ??
             'Please confirm or cancel the pending action first.';
 
-        if (removeDraftOnError) {
-            messages.value = messages.value.filter(
-                (msg) => msg.id !== assistantDraft.id,
-            );
-        }
+        messages.value = messages.value.filter(
+            (msg) => msg.id !== assistantDraft.id,
+        );
 
         return;
     }
@@ -508,7 +512,7 @@ async function handleAssistantResponse(
 
         errorMessage.value = message;
 
-        if (removeDraftOnError && !assistantDraft.content) {
+        if (!assistantDraft.content) {
             messages.value = messages.value.filter(
                 (msg) => msg.id !== assistantDraft.id,
             );
@@ -519,6 +523,7 @@ async function handleAssistantResponse(
 
     let mutatingToolSucceeded = false;
     let receivedApprovalRequest = false;
+    let completedStream = false;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -548,7 +553,12 @@ async function handleAssistantResponse(
 
             const raw = dataLines.join('\n').trim();
 
-            if (!raw || raw === '[DONE]') {
+            if (raw === '[DONE]') {
+                completedStream = true;
+                continue;
+            }
+
+            if (!raw) {
                 continue;
             }
 
@@ -648,6 +658,10 @@ async function handleAssistantResponse(
         }
     }
 
+    if (!completedStream) {
+        throw new Error('Incomplete assistant response.');
+    }
+
     if (
         !receivedApprovalRequest &&
         pendingApprovals.value.length > 0 &&
@@ -657,7 +671,9 @@ async function handleAssistantResponse(
     }
 
     if (activeConversationId.value) {
+        const streamError = errorMessage.value;
         await loadHistory(activeConversationId.value);
+        errorMessage.value ??= streamError;
     }
 
     if (mutatingToolSucceeded) {
@@ -973,12 +989,27 @@ function handleComposerKeydown(event: KeyboardEvent): void {
                     </div>
 
                     <div v-if="pendingApprovals.length > 0" class="space-y-3">
+                        <p
+                            v-if="pendingApprovals.length > 1"
+                            role="status"
+                            class="text-sm text-muted-foreground"
+                        >
+                            {{ approvalChoices.size }} of
+                            {{ pendingApprovals.length }} decisions selected.
+                            Farmwell sends them after you choose on every card.
+                        </p>
                         <AssistantApprovalCard
                             v-for="approval in pendingApprovals"
                             :key="approval.id"
                             :approval="approval"
-                            :disabled="streaming"
+                            :selected="
+                                pendingApprovals.length > 1
+                                    ? approvalChoices.get(approval.id)
+                                    : undefined
+                            "
+                            :disabled="streaming || loadingHistory"
                             @resolve="resolveApproval"
+                            @clear="approvalChoices.delete($event)"
                         />
                     </div>
 
@@ -995,7 +1026,7 @@ function handleComposerKeydown(event: KeyboardEvent): void {
                     @submit.prevent="sendPrompt()"
                 >
                     <p
-                        v-if="pendingApprovals.length > 0"
+                        v-if="pendingApprovals.length === 1"
                         class="mb-2 text-xs text-amber-700 dark:text-amber-300"
                     >
                         Approve or decline the pending action above before

@@ -5,7 +5,9 @@ import { createInertiaApp } from '@inertiajs/vue3';
 import vue from '@vitejs/plugin-vue';
 import { renderToString } from '@vue/server-renderer';
 import { createServer } from 'vite';
-import { createSSRApp, h } from 'vue';
+import { createSSRApp, h, ref } from 'vue';
+
+import { useAssistantApprovalDecisions } from '../resources/js/composables/useAssistantApprovalDecisions.ts';
 
 const server = await createServer({
     configFile: false,
@@ -1486,4 +1488,78 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
     assert.match(populatedPage.body, /via Aminu Hussain/);
     assert.match(populatedPage.body, /role="region"/);
     assert.match(populatedPage.body, /scope="col"/);
+});
+
+test('the assistant submits approval choices only after every current card has a decision', () => {
+    const first = {
+        id: 'call_funding',
+        tool: 'DecideApprovalRequestTool',
+        arguments: { approval_request_id: 1 },
+    };
+    const second = {
+        id: 'call_plan',
+        tool: 'DecideApprovalRequestTool',
+        arguments: { approval_request_id: 2 },
+    };
+    const approve = { action: 'approve' };
+    const decline = { action: 'reject', reason: 'Declined by user.' };
+    const edit = {
+        action: 'edit',
+        arguments: { approval_request_id: 1, approved_amount: '245000.00' },
+    };
+    const pending = ref([first, second]);
+    const { choices, select } = useAssistantApprovalDecisions(pending);
+
+    assert.equal(select(first.id, approve), null);
+    assert.deepEqual(choices.get(first.id), approve);
+    assert.equal(select('stale_id', approve), null);
+    assert.equal(select(first.id, edit), null);
+    assert.deepEqual(select(second.id, decline), {
+        call_funding: edit,
+        call_plan: decline,
+    });
+
+    pending.value = [first, second];
+    assert.equal(choices.size, 0);
+    assert.equal(select(second.id, approve), null);
+    assert.deepEqual(select(first.id, approve), {
+        call_plan: approve,
+        call_funding: approve,
+    });
+
+    pending.value = [second];
+    assert.deepEqual(select(second.id, approve), { call_plan: approve });
+});
+
+test('the assistant keeps a selected card visible with its edited amount and change control', async () => {
+    const { default: ApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    );
+    const html = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(ApprovalCard, {
+                    approval: {
+                        id: 'call_funding',
+                        tool: 'DecideApprovalRequestTool',
+                        arguments: {
+                            approval_request_id: 1,
+                            approved_amount: '245000.00',
+                        },
+                    },
+                    selected: {
+                        action: 'edit',
+                        arguments: {
+                            approval_request_id: 1,
+                            approved_amount: '230000.00',
+                        },
+                    },
+                }),
+        }),
+    );
+
+    assert.match(html, /Selected to approve with edits/);
+    assert.match(html, /230000\.00/);
+    assert.doesNotMatch(html, /245000\.00/);
+    assert.match(html, /Change choice/);
 });
