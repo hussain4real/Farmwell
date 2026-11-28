@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import {
     bindDevicePush,
     DeviceBindingError,
+    diagnoseDevicePush,
     devicePushErrorMessage,
     hasCurrentPushSubscription,
     pushEndpointHash,
@@ -43,6 +44,8 @@ const supported = ref(false);
 const installFirst = ref(false);
 const busy = ref(false);
 const feedback = ref('');
+const offerPushTest = ref(false);
+const pushTestResult = ref('');
 const denied = ref(false);
 const pushManager = shallowRef<PushManager>();
 const available = computed(
@@ -135,6 +138,8 @@ async function setDeviceEnabled(enable: boolean) {
 
     busy.value = true;
     feedback.value = '';
+    offerPushTest.value = false;
+    pushTestResult.value = '';
     let failureMessage =
         'Could not update notification permission. Check your browser’s notification settings.';
 
@@ -177,6 +182,43 @@ async function setDeviceEnabled(enable: boolean) {
     } catch (error) {
         denied.value = supported.value && Notification.permission === 'denied';
         feedback.value = devicePushErrorMessage(error, failureMessage);
+        offerPushTest.value =
+            enable &&
+            'locks' in navigator &&
+            error instanceof DOMException &&
+            error.name === 'AbortError';
+    } finally {
+        busy.value = false;
+    }
+}
+
+async function testBrowserPush() {
+    if (busy.value || !props.vapidPublicKey) {
+        return;
+    }
+
+    busy.value = true;
+    pushTestResult.value = '';
+    const key = props.vapidPublicKey;
+
+    try {
+        pushTestResult.value = await navigator.locks.request(
+            'farmwell-push-check',
+            { ifAvailable: true },
+            (lock) =>
+                lock
+                    ? diagnoseDevicePush(
+                          navigator.serviceWorker,
+                          key,
+                          Notification.permission,
+                      )
+                    : 'A push test is already running in another Farmwell tab.',
+        );
+    } catch (error) {
+        pushTestResult.value = devicePushErrorMessage(
+            error,
+            'The browser could not complete the isolated push test.',
+        );
     } finally {
         busy.value = false;
     }
@@ -302,6 +344,22 @@ async function setDeviceEnabled(enable: boolean) {
                 >
             </div>
             <p role="status" class="text-sm">{{ feedback }}</p>
+            <div v-if="offerPushTest" class="space-y-2">
+                <p class="text-sm text-muted-foreground">
+                    Test a temporary push subscription on this phone. Farmwell
+                    removes it after the test.
+                </p>
+                <Button
+                    type="button"
+                    variant="outline"
+                    :disabled="busy"
+                    @click="testBrowserPush"
+                    >{{ busy ? 'Testing…' : 'Test browser push' }}</Button
+                >
+                <p v-if="pushTestResult" role="status" class="text-sm">
+                    {{ pushTestResult }}
+                </p>
+            </div>
         </section>
     </div>
 </template>
