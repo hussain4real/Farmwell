@@ -3,6 +3,39 @@
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+        @php
+            $previewTitle = 'Farmwell — Farm Management & Investor Reporting';
+            $previewDescription = 'Manage poultry, crop and fish operations, track farm finances, and share progress with investors in one workspace.';
+            $previewImageAlt = 'Farmwell. Manage your farm. Keep investors informed. Rows of crops at sunrise.';
+            $previewOrigin = rtrim(config('app.url'), '/');
+            $previewRoute = match (true) {
+                request()->routeIs('login') => 'login',
+                request()->routeIs('register') => 'register',
+                request()->routeIs('phone-login.show') => 'phone-login.show',
+                default => 'home',
+            };
+            $previewUrl = $previewOrigin.route($previewRoute, absolute: false);
+            $previewImage = $previewOrigin.'/farmwell-social.jpg';
+        @endphp
+
+        <meta name="description" content="{{ $previewDescription }}">
+        <meta property="og:type" content="website">
+        <meta property="og:site_name" content="Farmwell">
+        <meta property="og:title" content="{{ $previewTitle }}">
+        <meta property="og:description" content="{{ $previewDescription }}">
+        <meta property="og:url" content="{{ $previewUrl }}">
+        <meta property="og:image" content="{{ $previewImage }}">
+        <meta property="og:image:type" content="image/jpeg">
+        <meta property="og:image:width" content="1200">
+        <meta property="og:image:height" content="630">
+        <meta property="og:image:alt" content="{{ $previewImageAlt }}">
+        <meta name="twitter:card" content="summary_large_image">
+        <meta name="twitter:title" content="{{ $previewTitle }}">
+        <meta name="twitter:description" content="{{ $previewDescription }}">
+        <meta name="twitter:image" content="{{ $previewImage }}">
+        <meta name="twitter:image:alt" content="{{ $previewImageAlt }}">
+
         <meta name="mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
