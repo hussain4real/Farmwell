@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\Team;
 use App\Models\User;
 use Closure;
 use Illuminate\Http\Request;
@@ -18,6 +19,12 @@ class SetTeamUrlDefaults
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
+        $routeTeam = $request->route('current_team');
+
+        if ($user instanceof User && $routeTeam instanceof Team && $user->isCurrentTeam($routeTeam)
+            && $request->routeIs(...EnsureTeamMembership::ReadOptimizedRoutes)) {
+            $user->setRelation('currentTeam', $routeTeam);
+        }
 
         if ($user instanceof User && $currentTeam = $user->currentTeam) {
             $user->activatePermissionsTeam($currentTeam);

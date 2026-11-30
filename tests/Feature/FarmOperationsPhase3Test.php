@@ -130,8 +130,18 @@ test('farm operating workspaces render focused page boundaries', function () {
             ->component('field-diary/Index')
             ->where('currency', 'NGN')
             ->where('latestActivities.0.activityType', 'Inspection')
+            ->where('latestActivities.0.productionUnitName', $unit->name)
+            ->where('latestActivities.0.commodityName', $commodity->name)
+            ->where('farmFilters.0.id', $farm->id)
+            ->missing('farms')
+            ->missing('commodities')
             ->missing('upcomingTasks')
             ->missing('pendingIntakes')
+            ->loadDeferredProps('field-diary-form', fn (Assert $form) => $form
+                ->where('farms.0.productionUnits.0.id', $unit->id)
+                ->where('farms.0.productionCycles.0.id', $cycle->id)
+                ->where('commodities.0.id', $commodity->id)
+                ->missing('latestActivities'))
         );
 
     $this

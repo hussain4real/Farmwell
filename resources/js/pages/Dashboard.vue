@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Head, Link, usePage } from '@inertiajs/vue3';
+import { Deferred, Head, Link, usePage, WhenVisible } from '@inertiajs/vue3';
 import {
     AlertTriangle,
     ArrowRight,
@@ -18,18 +18,18 @@ import {
     Sprout,
     Tractor,
 } from 'lucide-vue-next';
-import { computed, ref } from 'vue';
+import { computed, defineAsyncComponent, ref } from 'vue';
 import { toast } from 'vue-sonner';
 import EmptyState from '@/components/farm/EmptyState.vue';
 import FarmTypeBadge from '@/components/farm/FarmTypeBadge.vue';
 import MetricCard from '@/components/farm/MetricCard.vue';
 import PageHero from '@/components/farm/PageHero.vue';
 import type { LogInventoryOption } from '@/components/farm/PoultryDailyLogForm.vue';
-import QuickDailyLogModal from '@/components/farm/QuickDailyLogModal.vue';
 import type { QuickLogFarm } from '@/components/farm/QuickDailyLogModal.vue';
 import Heading from '@/components/Heading.vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
 import { formatCurrency } from '@/lib/currency';
 import { dashboard } from '@/routes';
 import { index as farmTasksIndex } from '@/routes/farm-tasks';
@@ -50,10 +50,12 @@ import type {
     FarmTask,
     FinanceDashboardSummary,
     HarvestSummary,
-    ProductionPlanChange,
     Team,
-    WhatsappIntake,
 } from '@/types';
+
+const QuickDailyLogModal = defineAsyncComponent(
+    () => import('@/components/farm/QuickDailyLogModal.vue'),
+);
 
 type FarmHighlight = Omit<QuickLogFarm, 'activeCycles'> & {
     farmTypeLabel: string;
@@ -77,7 +79,7 @@ type Props = {
     permissions: FarmOperationPermissions;
     stats: FarmStats;
     farmHighlights: FarmHighlight[];
-    alerts: {
+    alerts?: {
         overdueTasks: number;
         lowStockCount: number;
         lowStockNames: {
@@ -87,29 +89,19 @@ type Props = {
             unit: string;
         }[];
         upcomingHealthCount: number;
-        upcomingHealthEvents: {
-            id: number;
-            title: string;
-            farmName: string;
-            cycleName: string | null;
-            scheduledOn: string;
-            isOverdue: boolean;
-        }[];
         activeWithdrawals: number;
         waterQualityAlertCount?: number;
         whatsappDigestText?: string | null;
     };
-    quickLogInventory: LogInventoryOption[];
+    quickLogInventory?: LogInventoryOption[];
     quickLogOptions: {
         cropGrowthStages: FarmOption[];
         pestPressures: FarmOption[];
     };
-    latestActivities: FarmActivity[];
-    upcomingTasks: FarmTask[];
-    pendingIntakes: WhatsappIntake[];
-    latestPlanChanges: ProductionPlanChange[];
-    financeSummary: FinanceDashboardSummary | null;
-    harvestSummary: HarvestSummary | null;
+    latestActivities?: FarmActivity[];
+    upcomingTasks?: FarmTask[];
+    financeSummary?: FinanceDashboardSummary | null;
+    harvestSummary?: HarvestSummary | null;
 };
 
 const props = defineProps<Props>();
@@ -212,7 +204,7 @@ const workspaceLinks = computed(() => {
 });
 
 const shareDailyAlerts = async () => {
-    const text = props.alerts.whatsappDigestText;
+    const text = props.alerts?.whatsappDigestText;
 
     if (!text) {
         return;
@@ -258,6 +250,7 @@ const shareDailyAlerts = async () => {
                         farmHighlights.length > 0
                     "
                     type="button"
+                    :disabled="quickLogInventory === undefined"
                     class="bg-white text-[#1b4d3e] hover:bg-emerald-50"
                     @click="openQuickLog()"
                 >
@@ -343,13 +336,21 @@ const shareDailyAlerts = async () => {
         </EmptyState>
 
         <!-- Operational Alerts Strip -->
+        <div v-if="!alerts && stats.farms > 0" role="status">
+            <span class="sr-only">Loading today's alerts</span>
+            <Skeleton
+                aria-hidden="true"
+                class="h-20 rounded-xl motion-reduce:animate-none"
+            />
+        </div>
         <section
-            v-if="
-                alerts.overdueTasks > 0 ||
-                alerts.lowStockCount > 0 ||
-                alerts.upcomingHealthCount > 0 ||
-                alerts.activeWithdrawals > 0 ||
-                (alerts.waterQualityAlertCount ?? 0) > 0
+            v-else-if="
+                alerts &&
+                (alerts.overdueTasks > 0 ||
+                    alerts.lowStockCount > 0 ||
+                    alerts.upcomingHealthCount > 0 ||
+                    alerts.activeWithdrawals > 0 ||
+                    (alerts.waterQualityAlertCount ?? 0) > 0)
             "
             class="space-y-3"
         >
@@ -543,6 +544,7 @@ const shareDailyAlerts = async () => {
                             type="button"
                             size="sm"
                             variant="outline"
+                            :disabled="quickLogInventory === undefined"
                             @click="openQuickLog(farm.id)"
                         >
                             <Plus class="mr-1 size-3.5" />
@@ -561,70 +563,92 @@ const shareDailyAlerts = async () => {
             </div>
         </section>
 
-        <!-- Financial & Harvest KPI Strip -->
-        <section
-            v-if="financeSummary || harvestSummary"
-            class="grid grid-cols-2 gap-4 xl:grid-cols-4"
+        <Deferred
+            v-if="permissions.canViewFinance"
+            :data="['financeSummary', 'harvestSummary']"
         >
-            <MetricCard
-                v-if="financeSummary"
-                label="Budgeted"
-                :value="
-                    formatCurrency(
-                        financeSummary.budgeted,
-                        financeSummary.currency,
-                    )
-                "
-                :icon="Landmark"
-            />
-            <MetricCard
-                v-if="financeSummary"
-                label="Spent"
-                :value="
-                    formatCurrency(
-                        financeSummary.spent,
-                        financeSummary.currency,
-                    )
-                "
-                :icon="Landmark"
-                tone="amber"
-            />
-            <MetricCard
-                v-if="harvestSummary"
-                label="Net sales"
-                :value="
-                    formatCurrency(
-                        harvestSummary.saleNet,
-                        harvestSummary.currency ?? '',
-                    )
-                "
-                :icon="Sprout"
-                tone="emerald"
-            />
-            <MetricCard
-                v-if="investorMode && harvestSummary"
-                label="Capital recovered"
-                :value="
-                    formatCurrency(
-                        harvestSummary.capitalRecovered,
-                        harvestSummary.currency ?? '',
-                    )
-                "
-                :subtext="`Investor share: ${formatCurrency(harvestSummary.investorShare, harvestSummary.currency ?? '')}`"
-                :icon="Landmark"
-            />
-            <MetricCard
-                v-else-if="financeSummary"
-                label="Budget variance"
-                :value="
-                    formatCurrency(
-                        financeSummary.variance.variance,
-                        financeSummary.currency,
-                    )
-                "
-                :icon="CalendarDays"
-            />
-        </section>
+            <template #fallback>
+                <div role="status">
+                    <span class="sr-only"
+                        >Loading finance and harvest totals</span
+                    >
+                    <div
+                        aria-hidden="true"
+                        class="grid grid-cols-2 gap-4 xl:grid-cols-4"
+                    >
+                        <Skeleton
+                            v-for="card in 4"
+                            :key="card"
+                            class="h-28 rounded-xl motion-reduce:animate-none"
+                        />
+                    </div>
+                </div>
+            </template>
+
+            <section
+                v-if="financeSummary || harvestSummary"
+                class="grid grid-cols-2 gap-4 xl:grid-cols-4"
+            >
+                <MetricCard
+                    v-if="financeSummary"
+                    label="Budgeted"
+                    :value="
+                        formatCurrency(
+                            financeSummary.budgeted,
+                            financeSummary.currency,
+                        )
+                    "
+                    :icon="Landmark"
+                />
+                <MetricCard
+                    v-if="financeSummary"
+                    label="Spent"
+                    :value="
+                        formatCurrency(
+                            financeSummary.spent,
+                            financeSummary.currency,
+                        )
+                    "
+                    :icon="Landmark"
+                    tone="amber"
+                />
+                <MetricCard
+                    v-if="harvestSummary"
+                    label="Net sales"
+                    :value="
+                        formatCurrency(
+                            harvestSummary.saleNet,
+                            harvestSummary.currency ?? '',
+                        )
+                    "
+                    :icon="Sprout"
+                    tone="emerald"
+                />
+                <MetricCard
+                    v-if="investorMode && harvestSummary"
+                    label="Capital recovered"
+                    :value="
+                        formatCurrency(
+                            harvestSummary.capitalRecovered,
+                            harvestSummary.currency ?? '',
+                        )
+                    "
+                    :subtext="`Investor share: ${formatCurrency(harvestSummary.investorShare, harvestSummary.currency ?? '')}`"
+                    :icon="Landmark"
+                />
+                <MetricCard
+                    v-else-if="financeSummary"
+                    label="Budget variance"
+                    :value="
+                        formatCurrency(
+                            financeSummary.variance.variance,
+                            financeSummary.currency,
+                        )
+                    "
+                    :icon="CalendarDays"
+                />
+            </section>
+        </Deferred>
 
         <!-- Workspace Quick Links -->
         <section class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -653,91 +677,108 @@ const shareDailyAlerts = async () => {
         </section>
 
         <!-- Activity & Task Feeds -->
-        <section class="grid gap-6 xl:grid-cols-2">
-            <div class="space-y-4 rounded-2xl border bg-card p-5">
-                <div class="flex items-center gap-2">
-                    <ClipboardList class="size-4 text-primary" />
-                    <Heading
-                        variant="small"
-                        title="Recent activities"
-                        description="Latest diary entries and evidence"
+        <WhenVisible
+            :data="['latestActivities', 'upcomingTasks']"
+            :buffer="200"
+        >
+            <template #fallback>
+                <div role="status">
+                    <span class="sr-only"
+                        >Loading recent activities and upcoming tasks</span
+                    >
+                    <Skeleton
+                        aria-hidden="true"
+                        class="h-40 rounded-2xl motion-reduce:animate-none"
                     />
                 </div>
+            </template>
+            <section class="grid gap-6 xl:grid-cols-2">
+                <div class="space-y-4 rounded-2xl border bg-card p-5">
+                    <div class="flex items-center gap-2">
+                        <ClipboardList class="size-4 text-primary" />
+                        <Heading
+                            variant="small"
+                            title="Recent activities"
+                            description="Latest diary entries and evidence"
+                        />
+                    </div>
 
-                <div v-if="latestActivities.length > 0" class="space-y-3">
-                    <article
-                        v-for="activity in latestActivities"
-                        :key="activity.id"
-                        class="space-y-1.5 rounded-xl border p-3 text-sm"
-                    >
-                        <div class="flex items-start justify-between gap-3">
-                            <div>
-                                <p class="font-medium">
-                                    {{ activity.farmName }} /
-                                    {{ activity.activityType }}
-                                </p>
-                                <p class="text-xs text-muted-foreground">
-                                    {{ activity.activityDate }}
-                                </p>
-                            </div>
-                            <Badge variant="secondary">
-                                {{ activity.statusLabel }}
-                            </Badge>
-                        </div>
-                        <p class="text-muted-foreground">
-                            {{ activity.description }}
-                        </p>
-                    </article>
-                </div>
-                <p v-else class="text-sm text-muted-foreground">
-                    No activity entries yet.
-                </p>
-            </div>
-
-            <div class="space-y-4 rounded-2xl border bg-card p-5">
-                <div class="flex items-center gap-2">
-                    <ListTodo class="size-4 text-primary" />
-                    <Heading
-                        variant="small"
-                        title="Upcoming tasks"
-                        description="Open work that still needs attention"
-                    />
-                </div>
-
-                <div v-if="upcomingTasks.length > 0" class="space-y-3">
-                    <article
-                        v-for="task in upcomingTasks"
-                        :key="task.id"
-                        class="space-y-1.5 rounded-xl border p-3 text-sm"
-                    >
-                        <div class="flex items-start justify-between gap-3">
-                            <div>
-                                <p class="font-medium">{{ task.title }}</p>
-                                <p class="text-xs text-muted-foreground">
-                                    {{ task.farmName }} / due {{ task.dueOn }}
-                                </p>
-                            </div>
-                            <Badge variant="secondary">
-                                {{ task.statusLabel }}
-                            </Badge>
-                        </div>
-                        <p
-                            v-if="task.statusReason"
-                            class="text-xs text-muted-foreground"
+                    <div v-if="latestActivities?.length" class="space-y-3">
+                        <article
+                            v-for="activity in latestActivities"
+                            :key="activity.id"
+                            class="space-y-1.5 rounded-xl border p-3 text-sm"
                         >
-                            Reason: {{ task.statusReason }}
-                        </p>
-                    </article>
+                            <div class="flex items-start justify-between gap-3">
+                                <div>
+                                    <p class="font-medium">
+                                        {{ activity.farmName }} /
+                                        {{ activity.activityType }}
+                                    </p>
+                                    <p class="text-xs text-muted-foreground">
+                                        {{ activity.activityDate }}
+                                    </p>
+                                </div>
+                                <Badge variant="secondary">
+                                    {{ activity.statusLabel }}
+                                </Badge>
+                            </div>
+                            <p class="text-muted-foreground">
+                                {{ activity.description }}
+                            </p>
+                        </article>
+                    </div>
+                    <p v-else class="text-sm text-muted-foreground">
+                        No activity entries yet.
+                    </p>
                 </div>
-                <p v-else class="text-sm text-muted-foreground">
-                    No open tasks yet.
-                </p>
-            </div>
-        </section>
+
+                <div class="space-y-4 rounded-2xl border bg-card p-5">
+                    <div class="flex items-center gap-2">
+                        <ListTodo class="size-4 text-primary" />
+                        <Heading
+                            variant="small"
+                            title="Upcoming tasks"
+                            description="Open work that still needs attention"
+                        />
+                    </div>
+
+                    <div v-if="upcomingTasks?.length" class="space-y-3">
+                        <article
+                            v-for="task in upcomingTasks"
+                            :key="task.id"
+                            class="space-y-1.5 rounded-xl border p-3 text-sm"
+                        >
+                            <div class="flex items-start justify-between gap-3">
+                                <div>
+                                    <p class="font-medium">{{ task.title }}</p>
+                                    <p class="text-xs text-muted-foreground">
+                                        {{ task.farmName }} / due
+                                        {{ task.dueOn }}
+                                    </p>
+                                </div>
+                                <Badge variant="secondary">
+                                    {{ task.statusLabel }}
+                                </Badge>
+                            </div>
+                            <p
+                                v-if="task.statusReason"
+                                class="text-xs text-muted-foreground"
+                            >
+                                Reason: {{ task.statusReason }}
+                            </p>
+                        </article>
+                    </div>
+                    <p v-else class="text-sm text-muted-foreground">
+                        No open tasks yet.
+                    </p>
+                </div>
+            </section>
+        </WhenVisible>
 
         <!-- Quick Daily Log Slide-Over -->
         <QuickDailyLogModal
-            v-if="currentTeamSlug"
+            v-if="quickLogOpen && currentTeamSlug && quickLogInventory"
             :open="quickLogOpen"
             :team-slug="currentTeamSlug"
             :farms="farmHighlights"
