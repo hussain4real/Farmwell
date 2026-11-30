@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { Form, Head, Link, usePage } from '@inertiajs/vue3';
-import { ChartNoAxesCombined, Download, ListPlus, Plus } from 'lucide-vue-next';
+import {
+    ChartNoAxesCombined,
+    Download,
+    ListPlus,
+    Pencil,
+    Plus,
+} from 'lucide-vue-next';
 import { computed, ref, watch } from 'vue';
 import EmptyState from '@/components/farm/EmptyState.vue';
 import PageHero from '@/components/farm/PageHero.vue';
@@ -14,13 +20,18 @@ import { formatCurrency } from '@/lib/currency';
 import { dashboard } from '@/routes';
 import { index as financeIndex } from '@/routes/finance';
 import { index as budgetExports } from '@/routes/finance/budget-exports';
-import { store as storeBudgetLine } from '@/routes/finance/budget-lines';
+import {
+    store as storeBudgetLine,
+    update as updateBudgetLine,
+} from '@/routes/finance/budget-lines';
 import {
     index as budgetsIndex,
     store as storeBudget,
+    update as updateBudget,
 } from '@/routes/finance/budgets';
 import type {
     Budget,
+    BudgetLine,
     ExpenseCategory,
     FinanceFarm,
     FinanceOptions,
@@ -69,21 +80,37 @@ const currentTeam = computed(() => page.props.currentTeam as Team | null);
 const currentTeamSlug = computed(() => currentTeam.value?.slug ?? '');
 const budgetDrawerOpen = ref(false);
 const lineDrawerOpen = ref(false);
+const editingBudget = ref<Budget | null>(null);
+const editingLine = ref<BudgetLine | null>(null);
+const includeFirstLine = ref(false);
 const farmFilter = ref('all');
 const statusFilter = ref('all');
 const budgetFarmId = ref(props.farms[0]?.id ? String(props.farms[0].id) : '');
 const budgetCycleId = ref('');
 const budgetStatus = ref('draft');
-const lineCategoryId = ref(
-    props.categories[0]?.id ? String(props.categories[0].id) : '',
-);
+const budgetNotes = ref('');
+const lineCategoryId = ref('');
 const selectedBudgetId = ref(
     props.budgets[0]?.id ? String(props.budgets[0].id) : '',
 );
-const addLineCategoryId = ref(
-    props.categories[0]?.id ? String(props.categories[0].id) : '',
-);
+const addLineCategoryId = ref('');
 const formKeys = ref({ budget: 0, line: 0 });
+
+const savedInactiveCategory = computed(() => {
+    const line = editingLine.value;
+
+    if (
+        line?.expenseCategoryId &&
+        line.expenseCategoryName &&
+        !props.categories.some(
+            (category) => category.id === line.expenseCategoryId,
+        )
+    ) {
+        return { id: line.expenseCategoryId, name: line.expenseCategoryName };
+    }
+
+    return null;
+});
 
 const selectedFarm = computed(() =>
     props.farms.find((farm) => String(farm.id) === budgetFarmId.value),
@@ -109,44 +136,68 @@ const totalLinesCount = computed(() =>
     props.budgets.reduce((sum, budget) => sum + (budget.lines?.length ?? 0), 0),
 );
 
-const totalPlannedDisplay = computed(() => {
-    const totalMinor = props.budgets.reduce(
-        (sum, budget) =>
-            sum +
-            (budget.lines?.reduce(
-                (lineSum, line) => lineSum + (line.plannedAmountMinor ?? 0),
-                0,
-            ) ?? 0),
-        0,
-    );
+const totalPlannedByCurrency = computed(() => {
+    const totals = new Map<string, number>();
 
-    return formatCurrency((totalMinor / 100).toFixed(2), props.currency);
+    for (const budget of props.budgets) {
+        totals.set(
+            budget.currency,
+            (totals.get(budget.currency) ?? 0) + plannedMinor(budget),
+        );
+    }
+
+    if (!totals.size) {
+        totals.set(props.currency, 0);
+    }
+
+    return Array.from(totals, ([currency, minor]) => ({
+        currency,
+        display: formatCurrency((minor / 100).toFixed(2), currency),
+    }));
 });
 
-function budgetPlannedTotal(budget: Budget): string {
-    const minor =
-        budget.lines?.reduce(
-            (sum, line) => sum + (line.plannedAmountMinor ?? 0),
-            0,
-        ) ?? 0;
-
-    return formatCurrency((minor / 100).toFixed(2), budget.currency);
+function plannedMinor(budget: Budget): number {
+    return (
+        budget.lines?.reduce((sum, line) => sum + line.plannedAmountMinor, 0) ??
+        0
+    );
 }
 
-function openAddLineForBudget(budgetId: number) {
-    selectedBudgetId.value = String(budgetId);
+function budgetPlannedTotal(budget: Budget): string {
+    return formatCurrency(
+        (plannedMinor(budget) / 100).toFixed(2),
+        budget.currency,
+    );
+}
+
+function openBudgetForm(budget: Budget | null = null): void {
+    formKeys.value.budget++;
+    editingBudget.value = budget;
+    budgetStatus.value = budget?.status ?? 'draft';
+    budgetNotes.value = budget?.notes ?? '';
+    includeFirstLine.value = false;
+    lineCategoryId.value = '';
+    budgetDrawerOpen.value = true;
+}
+
+function openLineForm(
+    budgetId = selectedBudgetId.value,
+    line: BudgetLine | null = null,
+): void {
+    formKeys.value.line++;
+    selectedBudgetId.value = budgetId;
+    editingLine.value = line;
+    addLineCategoryId.value = String(line?.expenseCategoryId ?? '');
     lineDrawerOpen.value = true;
 }
 
-const handleBudgetCreated = () => {
-    formKeys.value.budget++;
+function closeBudgetForm(): void {
     budgetDrawerOpen.value = false;
-};
+}
 
-const handleLineAdded = () => {
-    formKeys.value.line++;
+function closeLineForm(): void {
     lineDrawerOpen.value = false;
-};
+}
 
 watch(budgetFarmId, () => {
     budgetCycleId.value = '';
@@ -184,7 +235,7 @@ watch(
                     type="button"
                     variant="outline"
                     class="border-white/25 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-                    @click="lineDrawerOpen = true"
+                    @click="openLineForm()"
                 >
                     <ListPlus class="mr-1.5 size-4" />
                     Add line
@@ -197,7 +248,7 @@ watch(
                     "
                     type="button"
                     class="bg-white text-[#1b4d3e] hover:bg-emerald-50"
-                    @click="budgetDrawerOpen = true"
+                    @click="openBudgetForm()"
                 >
                     <Plus class="mr-1.5 size-4" />
                     Create budget
@@ -220,8 +271,12 @@ watch(
                     class="col-span-2 border-t border-white/15 px-4 py-3 sm:col-span-2 sm:border-s sm:border-t-0 sm:px-6"
                 >
                     <p class="text-xs text-emerald-100/75">Total planned</p>
-                    <p class="mt-0.5 text-lg font-semibold tabular-nums">
-                        {{ totalPlannedDisplay }}
+                    <p
+                        v-for="total in totalPlannedByCurrency"
+                        :key="total.currency"
+                        class="mt-0.5 text-lg font-semibold tabular-nums"
+                    >
+                        {{ total.display }}
                     </p>
                 </div>
             </template>
@@ -305,15 +360,20 @@ watch(
                         <div
                             v-for="line in budget.lines"
                             :key="line.id"
-                            class="grid gap-1.5 rounded-xl border bg-muted/25 p-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-center sm:gap-3"
+                            class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 rounded-xl border bg-muted/25 p-3"
                         >
-                            <p class="font-medium">{{ line.description }}</p>
-                            <p class="text-xs text-muted-foreground">
-                                {{
-                                    line.expenseCategoryName ?? 'Uncategorized'
-                                }}
-                            </p>
-                            <p class="font-medium tabular-nums sm:text-end">
+                            <div class="min-w-0 wrap-break-word">
+                                <p class="font-medium">
+                                    {{ line.description }}
+                                </p>
+                                <p class="text-xs text-muted-foreground">
+                                    {{
+                                        line.expenseCategoryName ??
+                                        'Uncategorized'
+                                    }}
+                                </p>
+                            </div>
+                            <p class="text-end font-medium tabular-nums">
                                 {{
                                     formatCurrency(
                                         line.plannedAmount,
@@ -321,6 +381,21 @@ watch(
                                     )
                                 }}
                             </p>
+                            <Button
+                                v-if="
+                                    permissions.canManageFinance &&
+                                    currentTeamSlug
+                                "
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                class="col-start-2 justify-self-end"
+                                :aria-label="`Edit line: ${line.description}`"
+                                @click="openLineForm(String(budget.id), line)"
+                            >
+                                <Pencil class="size-3.5" />
+                                Edit line
+                            </Button>
                         </div>
                     </div>
                     <p v-else class="text-sm text-muted-foreground">
@@ -336,7 +411,16 @@ watch(
                         type="button"
                         variant="outline"
                         size="sm"
-                        @click="openAddLineForBudget(budget.id)"
+                        @click="openBudgetForm(budget)"
+                    >
+                        <Pencil class="size-4" />
+                        Edit budget
+                    </Button>
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        @click="openLineForm(String(budget.id))"
                     >
                         <ListPlus class="mr-1.5 size-4" />
                         Add line
@@ -355,27 +439,43 @@ watch(
 
         <EmptyState
             v-else
-            title="No budgets yet"
-            description="Create a cycle or farm budget to plan category limits and track spending variance."
+            :title="
+                budgets.length
+                    ? 'No budgets match these filters'
+                    : 'No budgets yet'
+            "
+            :description="
+                budgets.length
+                    ? 'Choose a different farm or status.'
+                    : 'Create a budget to plan and track farm spending.'
+            "
             :icon="ChartNoAxesCombined"
         />
 
         <SlideOverForm
             :open="budgetDrawerOpen"
-            title="Create budget"
-            description="Cycle-first when a production cycle exists, farm-level when it does not."
+            :title="editingBudget ? 'Edit budget' : 'Create budget'"
+            :description="
+                editingBudget
+                    ? editingBudget.farmName
+                    : 'Set a budget for a farm or a production cycle.'
+            "
             wide
             @update:open="budgetDrawerOpen = $event"
         >
             <Form
-                v-if="farms.length > 0 && currentTeamSlug"
+                v-if="currentTeamSlug && (editingBudget || farms.length > 0)"
                 :key="formKeys.budget"
-                v-bind="storeBudget.form(currentTeamSlug)"
+                v-bind="
+                    editingBudget
+                        ? updateBudget.form([currentTeamSlug, editingBudget.id])
+                        : storeBudget.form(currentTeamSlug)
+                "
                 class="grid gap-4 sm:grid-cols-2"
                 v-slot="{ errors, processing }"
-                @success="handleBudgetCreated"
+                @success="closeBudgetForm"
             >
-                <div class="grid gap-1.5">
+                <div v-if="!editingBudget" class="grid gap-1.5">
                     <Label for="budget-farm">Farm</Label>
                     <select
                         id="budget-farm"
@@ -394,8 +494,8 @@ watch(
                     </select>
                     <InputError :message="errors.farm_id" />
                 </div>
-                <div class="grid gap-1.5">
-                    <Label for="budget-cycle">Cycle</Label>
+                <div v-if="!editingBudget" class="grid gap-1.5">
+                    <Label for="budget-cycle">Production cycle</Label>
                     <select
                         id="budget-cycle"
                         v-model="budgetCycleId"
@@ -416,7 +516,13 @@ watch(
                 </div>
                 <div class="grid gap-1.5">
                     <Label for="budget-name">Name</Label>
-                    <Input id="budget-name" name="name" required />
+                    <Input
+                        id="budget-name"
+                        name="name"
+                        :default-value="editingBudget?.name"
+                        maxlength="255"
+                        required
+                    />
                     <InputError :message="errors.name" />
                 </div>
                 <div class="grid gap-1.5">
@@ -438,20 +544,49 @@ watch(
                     <InputError :message="errors.status" />
                 </div>
                 <div class="grid gap-1.5">
-                    <Label for="budget-start">Start</Label>
+                    <Label for="budget-start">Start date</Label>
                     <Input
                         id="budget-start"
                         name="period_start_on"
                         type="date"
+                        :default-value="editingBudget?.periodStartOn ?? ''"
                     />
                     <InputError :message="errors.period_start_on" />
                 </div>
                 <div class="grid gap-1.5">
-                    <Label for="budget-end">End</Label>
-                    <Input id="budget-end" name="period_end_on" type="date" />
+                    <Label for="budget-end">End date</Label>
+                    <Input
+                        id="budget-end"
+                        name="period_end_on"
+                        type="date"
+                        :default-value="editingBudget?.periodEndOn ?? ''"
+                    />
                     <InputError :message="errors.period_end_on" />
                 </div>
-                <div class="grid gap-1.5">
+                <div class="grid gap-1.5 sm:col-span-2">
+                    <Label for="budget-notes">Notes</Label>
+                    <textarea
+                        id="budget-notes"
+                        v-model="budgetNotes"
+                        name="notes"
+                        rows="3"
+                        maxlength="4000"
+                        class="rounded-md border bg-background px-3 py-2 text-base md:text-sm"
+                    />
+                    <InputError :message="errors.notes" />
+                </div>
+                <Label v-if="!editingBudget" class="min-h-9 sm:col-span-2">
+                    <input
+                        v-model="includeFirstLine"
+                        type="checkbox"
+                        class="size-4 accent-primary"
+                    />
+                    Add a first budget line
+                </Label>
+                <div
+                    v-if="!editingBudget && includeFirstLine"
+                    class="grid gap-1.5"
+                >
                     <Label for="budget-line-category">First category</Label>
                     <select
                         id="budget-line-category"
@@ -472,7 +607,10 @@ watch(
                         :message="errors['lines.0.expense_category_id']"
                     />
                 </div>
-                <div class="grid gap-1.5">
+                <div
+                    v-if="!editingBudget && includeFirstLine"
+                    class="grid gap-1.5"
+                >
                     <Label for="budget-line-amount">
                         Planned amount ({{ currency }})
                     </Label>
@@ -480,20 +618,28 @@ watch(
                         id="budget-line-amount"
                         name="lines[0][planned_amount]"
                         inputmode="decimal"
+                        required
                     />
                     <InputError :message="errors['lines.0.planned_amount']" />
                 </div>
-                <div class="grid gap-1.5 sm:col-span-2">
-                    <Label for="budget-line-description">First line</Label>
+                <div
+                    v-if="!editingBudget && includeFirstLine"
+                    class="grid gap-1.5 sm:col-span-2"
+                >
+                    <Label for="budget-line-description"
+                        >Line description</Label
+                    >
                     <Input
                         id="budget-line-description"
                         name="lines[0][description]"
+                        maxlength="255"
+                        required
                     />
                     <InputError :message="errors['lines.0.description']" />
                 </div>
                 <div class="sm:col-span-2">
                     <Button :disabled="processing" class="w-full sm:w-auto">
-                        Create budget
+                        {{ editingBudget ? 'Save budget' : 'Create budget' }}
                     </Button>
                 </div>
             </Form>
@@ -504,24 +650,34 @@ watch(
 
         <SlideOverForm
             :open="lineDrawerOpen"
-            title="Add budget line"
-            description="Additional category-level planned amounts."
+            :title="editingLine ? 'Edit budget line' : 'Add budget line'"
+            :description="
+                editingLine
+                    ? selectedBudget?.name
+                    : 'Set a planned amount for a budget line.'
+            "
             @update:open="lineDrawerOpen = $event"
         >
             <Form
                 v-if="selectedBudget && currentTeamSlug"
                 :key="formKeys.line"
                 v-bind="
-                    storeBudgetLine.form({
-                        current_team: currentTeamSlug,
-                        budget: selectedBudget.id,
-                    })
+                    editingLine
+                        ? updateBudgetLine.form([
+                              currentTeamSlug,
+                              selectedBudget.id,
+                              editingLine.id,
+                          ])
+                        : storeBudgetLine.form([
+                              currentTeamSlug,
+                              selectedBudget.id,
+                          ])
                 "
                 class="grid gap-4"
                 v-slot="{ errors, processing }"
-                @success="handleLineAdded"
+                @success="closeLineForm"
             >
-                <div class="grid gap-1.5">
+                <div v-if="!editingLine" class="grid gap-1.5">
                     <Label for="add-line-budget">Budget</Label>
                     <select
                         id="add-line-budget"
@@ -547,6 +703,12 @@ watch(
                     >
                         <option value="">Uncategorized</option>
                         <option
+                            v-if="savedInactiveCategory"
+                            :value="String(savedInactiveCategory.id)"
+                        >
+                            {{ savedInactiveCategory.name }}
+                        </option>
+                        <option
                             v-for="category in categories"
                             :key="category.id"
                             :value="String(category.id)"
@@ -557,10 +719,13 @@ watch(
                     <InputError :message="errors.expense_category_id" />
                 </div>
                 <div class="grid gap-1.5">
-                    <Label for="add-line-amount">Amount ({{ currency }})</Label>
+                    <Label for="add-line-amount"
+                        >Amount ({{ selectedBudget.currency }})</Label
+                    >
                     <Input
                         id="add-line-amount"
                         name="planned_amount"
+                        :default-value="editingLine?.plannedAmount"
                         inputmode="decimal"
                         required
                     />
@@ -571,12 +736,14 @@ watch(
                     <Input
                         id="add-line-description"
                         name="description"
+                        :default-value="editingLine?.description"
+                        maxlength="255"
                         required
                     />
                     <InputError :message="errors.description" />
                 </div>
                 <Button :disabled="processing" class="w-full sm:w-auto">
-                    Add line
+                    {{ editingLine ? 'Save line' : 'Add line' }}
                 </Button>
             </Form>
         </SlideOverForm>

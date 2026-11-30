@@ -31,6 +31,7 @@ const emit = defineEmits<{
             :class="[
                 'flex h-[100dvh] w-full max-w-[100vw] flex-col overflow-hidden p-0 data-[state=closed]:duration-150 data-[state=open]:duration-200',
                 wide ? 'sm:max-w-xl' : 'sm:max-w-lg',
+                $slots.footer && 'gap-0',
             ]"
         >
             <SheetHeader
@@ -45,6 +46,12 @@ const emit = defineEmits<{
                 class="flex-1 overflow-y-auto overscroll-contain px-4 py-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
             >
                 <slot />
+            </div>
+            <div
+                v-if="$slots.footer"
+                class="grid shrink-0 gap-2 border-t bg-background px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:px-6"
+            >
+                <slot name="footer" />
             </div>
         </SheetContent>
     </Sheet>

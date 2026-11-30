@@ -205,7 +205,9 @@ Route::prefix('{current_team}')
         Route::patch('whatsapp-intakes/{whatsapp_intake}/reject', [WhatsappIntakeController::class, 'reject'])->name('whatsapp-intakes.reject');
         Route::patch('finance/settings/currency', [FinanceSettingController::class, 'updateCurrency'])->name('finance.settings.currency.update');
         Route::post('finance/budgets', [BudgetController::class, 'store'])->name('finance.budgets.store');
+        Route::patch('finance/budgets/{budget}', [BudgetController::class, 'update'])->name('finance.budgets.update');
         Route::post('finance/budgets/{budget}/lines', [BudgetLineController::class, 'store'])->name('finance.budget-lines.store');
+        Route::patch('finance/budgets/{budget}/lines/{line}', [BudgetLineController::class, 'update'])->name('finance.budget-lines.update');
         Route::post('finance/funding-phases', [FundingPhaseController::class, 'store'])->name('finance.funding-phases.store');
         Route::patch('finance/funding-phases/{funding_phase}', [FundingPhaseController::class, 'update'])->name('finance.funding-phases.update');
         Route::post('finance/funding-phases/{funding_phase}/submit', [FundingPhaseController::class, 'submit'])->name('finance.funding-phases.submit');

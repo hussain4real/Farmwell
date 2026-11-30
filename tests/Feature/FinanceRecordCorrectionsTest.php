@@ -23,6 +23,7 @@ use App\Models\InvestorAgreement;
 use App\Models\InvestorComment;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\WorkspaceNotification;
 use Inertia\Testing\AssertableInertia as Assert;
 use Laravel\Ai\Approvals\Approval;
 use Laravel\Ai\Tools\Request as ToolRequest;
@@ -389,6 +390,57 @@ test('correcting a private expense updates the open overrun on another expense i
         ->and($decidedApproval->fresh()->status)->toBe(ApprovalRequestStatus::Approved)
         ->and($decidedApproval->fresh()->approved_amount_minor)->toBe(5_000)
         ->and($privateExpense->approvalRequests()->count())->toBe(0);
+});
+
+test('editing a budget line updates open overrun requests and restores expense visibility when the overrun clears', function () {
+    $budget = Budget::factory()->for($this->team)->for($this->farm)->create();
+    $line = BudgetLine::factory()->for($budget)->create(['planned_amount_minor' => 10_000]);
+    $expense = app(RecordExpense::class)->handle($this->team, $this->owner, [
+        'farm_id' => $this->farm->id,
+        'budget_id' => $budget->id,
+        'budget_line_id' => $line->id,
+        'expense_category_id' => $line->expense_category_id,
+        'investor_agreement_id' => $this->agreement->id,
+        'amount_minor' => 15_000,
+        'description' => 'Inputs to establish the crop',
+        'incurred_on' => '2026-10-15',
+        'investor_visibility_status' => InvestorVisibilityStatus::Approved->value,
+    ]);
+    $overrun = $expense->approvalRequests()->sole();
+    expect($overrun->request_type)->toBe(ApprovalRequestType::BudgetOverrun)
+        ->and($overrun->requested_amount_minor)->toBe(5_000);
+
+    $decisionUrl = route('investors.approvals.decisions.store', [$this->team, $overrun]);
+    $replyUrl = route('investors.approvals.replies.store', [$this->team, $overrun]);
+    $updateUrl = route('finance.budget-lines.update', [$this->team, $budget, $line]);
+    $this->actingAs($this->investor)->post($decisionUrl, [
+        'status' => 'clarification_requested', 'decision_comment' => 'Can you explain this overrun?',
+    ])->assertRedirect()->assertSessionHasNoErrors();
+    $this->actingAs($this->owner)->post($replyUrl, ['body' => 'Checking the agreed budget.'])
+        ->assertRedirect()->assertSessionHasNoErrors();
+    $previousToken = $overrun->fresh()->reviewToken();
+    $change = ['description' => $line->description, 'expense_category_id' => $line->expense_category_id];
+
+    $this->patch($updateUrl, [...$change, 'planned_amount' => '125.00'])->assertRedirect()->assertSessionHasNoErrors();
+    $this->patch($updateUrl, [...$change, 'planned_amount' => '125.00'])->assertRedirect()->assertSessionHasNoErrors();
+
+    $revised = $expense->approvalRequests()->sole();
+    expect($revised->is($overrun))->toBeTrue()
+        ->and($revised->status)->toBe(ApprovalRequestStatus::ClarificationRequested)
+        ->and($revised->requested_amount_minor)->toBe(2_500)
+        ->and($revised->decision_comment)->toBe('Can you explain this overrun?')
+        ->and($revised->clarificationReplies()->count())->toBe(1)
+        ->and($revised->reviewToken())->not->toBe($previousToken);
+    $this->assertDatabaseHas('workspace_notifications', [
+        'kind' => 'approval.updated', 'user_id' => $this->investor->id, 'subject_id' => $overrun->id,
+    ]);
+    expect(WorkspaceNotification::query()->where('kind', 'approval.updated')->where('subject_id', $overrun->id)->count())->toBe(1);
+
+    $this->patch($updateUrl, [...$change, 'planned_amount' => '150.00'])->assertRedirect()->assertSessionHasNoErrors();
+
+    expect($expense->approvalRequests()->sole()->status)->toBe(ApprovalRequestStatus::Cancelled)
+        ->and($overrun->clarificationReplies()->count())->toBe(1)
+        ->and($expense->fresh()->investor_visibility_status)->toBe(InvestorVisibilityStatus::Approved);
 });
 
 test('clearing a budget overrun restores the related expense visibility from its remaining approvals or original sharing choice', function (
