@@ -10,7 +10,10 @@ use Illuminate\Support\Facades\DB;
 
 class UpdateBudgetLine
 {
-    public function __construct(private RecordAuditEvent $recordAuditEvent) {}
+    public function __construct(
+        private RecordAuditEvent $recordAuditEvent,
+        private RequestExpenseApprovals $requestExpenseApprovals,
+    ) {}
 
     /** @param array<string, mixed> $attributes */
     public function handle(Team $team, User $actor, Budget $budget, int $lineId, array $attributes): void
@@ -27,6 +30,10 @@ class UpdateBudgetLine
             $line->save();
 
             $this->recordAuditEvent->handle($team, $actor, 'budget_line.updated', $line, $previous, $changes);
+
+            if ($line->wasChanged('planned_amount_minor')) {
+                $this->requestExpenseApprovals->reconcileBudgetLineOverruns($team, $actor, $line);
+            }
         });
     }
 }

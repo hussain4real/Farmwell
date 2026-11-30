@@ -130,11 +130,14 @@ test('farm owners can revise an approved budget and its line without replacing l
             'notes' => 'Updated for the next planting.',
             'status' => 'approved',
         ])->assertRedirect($index);
-    $this->patch(farmwellFinanceRoute('finance.budget-lines.update', $team, ['budget' => $budget, 'line' => $line]), [
+    $lineUrl = farmwellFinanceRoute('finance.budget-lines.update', $team, ['budget' => $budget, 'line' => $line]);
+    $lineChanges = [
         'description' => 'Fertilizer and soil inputs',
         'expense_category_id' => $category->id,
         'planned_amount' => '95000.50',
-    ])->assertRedirect($index);
+    ];
+    $this->patch($lineUrl, $lineChanges)->assertRedirect($index);
+    $this->patch($lineUrl, $lineChanges)->assertRedirect($index);
 
     $this->assertDatabaseHas('budgets', [
         'id' => $budget->id,
@@ -155,6 +158,7 @@ test('farm owners can revise an approved budget and its line without replacing l
     $this->assertDatabaseHas('expenses', ['id' => $expense->id, 'budget_line_id' => $line->id]);
     $this->assertDatabaseHas('audit_events', ['action' => 'budget.updated', 'actor_id' => $owner->id, 'subject_id' => $budget->id]);
     $this->assertDatabaseHas('audit_events', ['action' => 'budget_line.updated', 'actor_id' => $owner->id, 'subject_id' => $line->id]);
+    expect(AuditEvent::query()->where('action', 'budget_line.updated')->where('subject_id', $line->id)->count())->toBe(1);
     $this->get($index)->assertInertia(fn (Assert $page) => $page
         ->where('budgets.0.name', 'Horticulture budget')
         ->where('budgets.0.statusLabel', 'Approved')

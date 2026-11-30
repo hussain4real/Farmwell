@@ -11,6 +11,7 @@ use App\Enums\ApprovalRequestType;
 use App\Enums\ExpenseStatus;
 use App\Enums\InvestorVisibilityStatus;
 use App\Models\ApprovalRequest;
+use App\Models\BudgetLine;
 use App\Models\Expense;
 use App\Models\Team;
 use App\Models\User;
@@ -29,11 +30,12 @@ class RequestExpenseApprovals
     {
         $correcting = $correctionEventId !== null;
         $agreement = $expense->investorAgreement;
-        $refreshRelatedOverruns = $correcting && $expense->budget_line_id !== null && $expense->wasChanged('amount_minor');
-        $overrunMinor = $agreement !== null || $refreshRelatedOverruns ? $this->budgetOverrunMinor($team, $expense) : 0;
+        $budgetLineId = $expense->budget_line_id;
+        $refreshRelatedOverruns = $correcting && $budgetLineId !== null && $expense->wasChanged('amount_minor');
+        $overrunMinor = $agreement !== null || $refreshRelatedOverruns ? $this->budgetOverrunMinor($team, $expense->budgetLine) : 0;
 
         if ($refreshRelatedOverruns) {
-            $this->refreshRelatedOverrunRequests($team, $actor, $expense, $overrunMinor);
+            $this->refreshRelatedOverrunRequests($team, $actor, $budgetLineId, $overrunMinor, $expense->id);
         }
 
         if ($agreement === null) {
@@ -107,6 +109,11 @@ class RequestExpenseApprovals
         }
     }
 
+    public function reconcileBudgetLineOverruns(Team $team, User $actor, BudgetLine $budgetLine): void
+    {
+        $this->refreshRelatedOverrunRequests($team, $actor, $budgetLine->id, $this->budgetOverrunMinor($team, $budgetLine));
+    }
+
     /** @param Collection<int, ApprovalRequest> $approvals */
     private function openApproval(Collection $approvals, int $agreementId): ?ApprovalRequest
     {
@@ -116,12 +123,12 @@ class RequestExpenseApprovals
             ?? $matching->firstWhere('status', ApprovalRequestStatus::Pending);
     }
 
-    private function refreshRelatedOverrunRequests(Team $team, User $actor, Expense $expense, int $overrunMinor): void
+    private function refreshRelatedOverrunRequests(Team $team, User $actor, int $budgetLineId, int $overrunMinor, ?int $correctedExpenseId = null): void
     {
         $openStatuses = [ApprovalRequestStatus::Pending, ApprovalRequestStatus::ClarificationRequested];
         $relatedExpenses = $team->expenses()
-            ->where('budget_line_id', $expense->budget_line_id)
-            ->whereKeyNot($expense->id)
+            ->where('budget_line_id', $budgetLineId)
+            ->when($correctedExpenseId !== null, fn ($query) => $query->whereKeyNot($correctedExpenseId))
             ->whereHas('approvalRequests', fn ($query) => $query
                 ->where('approval_requests.team_id', $team->id)
                 ->whereColumn('approval_requests.investor_agreement_id', 'expenses.investor_agreement_id')
@@ -157,7 +164,9 @@ class RequestExpenseApprovals
                     team: $team, actor: $actor, action: 'approval_request.revised', subject: $request,
                     oldValues: ['requested_amount_minor' => $previousMinor],
                     newValues: ['requested_amount_minor' => $overrunMinor],
-                    metadata: ['corrected_expense_id' => $expense->id],
+                    metadata: $correctedExpenseId === null
+                        ? ['budget_line_id' => $budgetLineId]
+                        : ['corrected_expense_id' => $correctedExpenseId],
                 );
                 $this->notify->investor($team, $request, 'approval.updated', 'approval_request.revised:'.$event->id);
             }
@@ -219,10 +228,8 @@ class RequestExpenseApprovals
         );
     }
 
-    private function budgetOverrunMinor(Team $team, Expense $expense): int
+    private function budgetOverrunMinor(Team $team, ?BudgetLine $budgetLine): int
     {
-        $budgetLine = $expense->budgetLine;
-
         if (! $budgetLine) {
             return 0;
         }

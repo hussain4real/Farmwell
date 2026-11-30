@@ -728,6 +728,30 @@ test('assistant streams messages, handles pending approvals, isolates conversati
     expect(Conversation::query()->find($conversationId))->toBeNull();
 });
 
+test('assistant approval cards withhold farm and finance options from an investor without those permissions', function () {
+    $team = Team::factory()->create();
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $category = ExpenseCategory::factory()->for($team)->create();
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([new PendingApproval(
+            id: 'restricted_expense',
+            tool: 'RecordExpenseTool',
+            arguments: ['farm_id' => $farm->id, 'expense_category_id' => $category->id, 'amount' => '25.00'],
+            reason: 'Review proposed expense',
+        )]),
+    ]);
+
+    $events = parseSsePayloads($this->actingAs($investor)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Review proposed expense',
+    ])->assertOk());
+
+    $approval = collect($events)->firstWhere('type', 'tool_approval_request')['approvals'][0];
+    expect($approval['fieldOptions'])->toBe(['farm_id' => [], 'expense_category_id' => []])
+        ->and($approval['amountCurrency'])->toBeNull();
+});
+
 test('impersonating a same-team member scopes conversations and allows switching and deleting their chats', function () {
     $team = Team::factory()->create();
     $admin = User::factory()->create(['platform_role' => PlatformRole::SuperAdmin]);
