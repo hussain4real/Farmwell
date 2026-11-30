@@ -143,6 +143,57 @@ test('deployments route web requests to separate containers', async () => {
     ]);
 });
 
+test('public hashed build assets can be served from the edge without starting the application', async () => {
+    const cached = new Map();
+    const forwarded = [];
+    const background = [];
+    const worker = vm.runInNewContext(`${source}\nworker;`, {
+        URL,
+        Response,
+        DurableObject: class {},
+        caches: { default: {
+            match: async (request) => cached.get(request.url)?.clone(),
+            put: async (request, response) => cached.set(request.url, response),
+        } },
+    });
+    const env = {
+        APP_URL: 'https://app.example.test',
+        CF_VERSION_METADATA: { id: 'version' },
+        FARMWELL_WEB: {
+            idFromName: (name) => name,
+            get: () => ({
+                ready: async () => {},
+                fetch: async (request) => {
+                    const path = new URL(request.url).pathname;
+                    forwarded.push(path);
+
+                    return path.endsWith('public-Abcd1234.js')
+                        ? new Response('public script', { headers: { 'Content-Type': 'text/javascript' } })
+                        : new Response('private page', {
+                            headers: { 'Content-Type': 'text/html', 'Cache-Control': 'private, no-cache' },
+                        });
+                },
+            }),
+        },
+    };
+    const ctx = { waitUntil: (promise) => background.push(promise) };
+    const files = ['public-Abcd1234.js', 'private-Abcd1234.js'];
+
+    for (const file of files) {
+        const request = new Request(`https://app.example.test/build/assets/${file}`);
+        const first = await worker.fetch(request, env, ctx);
+        await Promise.all(background);
+        const second = await worker.fetch(request, env, ctx);
+        assert.equal(second.headers.get('Cache-Control'), first.headers.get('Cache-Control'));
+        assert.equal(await second.text(), file.startsWith('public') ? 'public script' : 'private page');
+        await first.body.cancel();
+    }
+
+    assert.equal(cached.size, 1);
+    assert.equal([...cached.values()][0].headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+    assert.deepEqual(forwarded, ['/build/assets/public-Abcd1234.js', '/build/assets/private-Abcd1234.js', '/build/assets/private-Abcd1234.js']);
+});
+
 test('a warmed preview switches to enabled verification settings only within its window', async () => {
     let time = 1000;
     const instances = new Map();
@@ -1079,7 +1130,12 @@ test('cold readiness measures static Apache readiness before Laravel and coalesc
     const warm = await web.ready();
     assert.equal(warm.cold, false);
     assert.equal(warm.http_ready_ms, 0);
-    assert.equal(warm.laravel_ready_ms, 120);
+    assert.equal(warm.laravel_ready_ms, 0);
+    assert.equal(calls.length, 2);
+
+    container.running = false;
+    await web.ready();
+    assert.deepEqual(calls.slice(2), ['http://container/favicon.svg', 'http://container/up']);
 });
 
 test('Apache readiness alone cannot pass a failed Laravel health check', async () => {
