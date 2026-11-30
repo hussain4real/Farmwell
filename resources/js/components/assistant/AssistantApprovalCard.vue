@@ -5,12 +5,19 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { formatCurrency } from '@/lib/currency';
+
+type NamedOption = { id: number; name: string };
 
 export type PendingApprovalItem = {
     id: string;
     tool: string;
     arguments: Record<string, unknown>;
     reason?: string | null;
+    fieldOptions?: Partial<
+        Record<'farm_id' | 'expense_category_id', NamedOption[]>
+    >;
+    amountCurrency?: string | null;
 };
 
 export type AssistantApprovalDecision =
@@ -46,11 +53,29 @@ const TOOL_LABELS: Record<string, string> = {
 const editing = ref(false);
 const draftValues = ref<Record<string, string>>({});
 
+function referenceOptions(key: string): NamedOption[] | undefined {
+    if (key === 'farm_id' || key === 'expense_category_id') {
+        return props.approval.fieldOptions?.[key] ?? [];
+    }
+}
+
 function resetDrafts(args: Record<string, unknown>): void {
     const next: Record<string, string> = {};
 
     for (const [key, value] of Object.entries(args)) {
-        if (value === null || value === undefined) {
+        const options = referenceOptions(key);
+
+        if (key === 'review_token') {
+            continue;
+        }
+
+        if (options) {
+            next[key] = options.some(
+                (option) => String(option.id) === String(value),
+            )
+                ? String(value)
+                : '';
+        } else if (value === null || value === undefined) {
             next[key] = '';
         } else if (typeof value === 'object') {
             next[key] = JSON.stringify(value);
@@ -93,25 +118,51 @@ const argumentEntries = computed(() =>
         props.selected?.action === 'edit'
             ? props.selected.arguments
             : props.approval.arguments,
-    ).map(([key, value]) => ({
-        key,
-        label: key.replace(/_/g, ' '),
-        display:
-            value === null || value === undefined || value === ''
-                ? '—'
-                : typeof value === 'object'
-                  ? JSON.stringify(value)
-                  : String(value),
-    })),
+    )
+        .filter(([key]) => key !== 'review_token')
+        .map(([key, value]) => {
+            const options = referenceOptions(key);
+            const currency =
+                key === 'amount' ? props.approval.amountCurrency : null;
+            const label =
+                key === 'farm_id'
+                    ? 'Farm'
+                    : key === 'expense_category_id'
+                      ? 'Expense category'
+                      : key.replace(/_/g, ' ');
+            const display = options
+                ? (options.find((option) => String(option.id) === String(value))
+                      ?.name ?? 'Unavailable')
+                : value === null || value === undefined || value === ''
+                  ? '—'
+                  : currency
+                    ? formatCurrency(String(value), currency)
+                    : typeof value === 'object'
+                      ? JSON.stringify(value)
+                      : String(value);
+
+            return { key, label, display, options, currency };
+        }),
+);
+
+const hasUnresolvedReference = computed(() =>
+    argumentEntries.value.some(
+        (entry) => entry.options && !draftValues.value[entry.key],
+    ),
 );
 
 function coerceEditedArguments(): Record<string, unknown> {
     const original = props.approval.arguments ?? {};
-    const parsed: Record<string, unknown> = {};
+    const parsed: Record<string, unknown> = { ...original };
 
     for (const [key, raw] of Object.entries(draftValues.value)) {
         const previous = original[key];
         const trimmed = raw.trim();
+
+        if (referenceOptions(key)) {
+            parsed[key] = Number(raw);
+            continue;
+        }
 
         if (typeof previous === 'number') {
             const numeric = Number(trimmed);
@@ -212,7 +263,7 @@ function submitReject(): void {
                     {{ entry.label }}
                 </dt>
                 <dd
-                    class="max-w-[65%] text-right font-medium break-words text-foreground tabular-nums"
+                    class="max-w-[65%] min-w-0 text-right font-medium wrap-break-word text-foreground tabular-nums"
                 >
                     {{ entry.display }}
                 </dd>
@@ -232,9 +283,29 @@ function submitReject(): void {
                     :for="`approval-${approval.id}-${entry.key}`"
                     class="text-xs text-muted-foreground capitalize"
                 >
-                    {{ entry.label }}
+                    {{ entry.label
+                    }}{{ entry.currency ? ` (${entry.currency})` : '' }}
                 </Label>
+                <select
+                    v-if="entry.options"
+                    :id="`approval-${approval.id}-${entry.key}`"
+                    v-model="draftValues[entry.key]"
+                    class="h-9 w-full rounded-md border bg-background px-2 text-xs"
+                    :disabled="disabled"
+                >
+                    <option value="" disabled>
+                        Select {{ entry.label.toLowerCase() }}
+                    </option>
+                    <option
+                        v-for="option in entry.options"
+                        :key="option.id"
+                        :value="String(option.id)"
+                    >
+                        {{ option.name }}
+                    </option>
+                </select>
                 <Input
+                    v-else
                     :id="`approval-${approval.id}-${entry.key}`"
                     v-model="draftValues[entry.key]"
                     class="h-8 text-xs"
@@ -272,7 +343,7 @@ function submitReject(): void {
                 type="button"
                 size="sm"
                 class="h-8 gap-1.5"
-                :disabled="disabled"
+                :disabled="disabled || hasUnresolvedReference"
                 @click="submitEdit"
             >
                 <Check class="size-3.5" />

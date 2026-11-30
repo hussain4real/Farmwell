@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Agents\FarmwellAssistant;
+use App\Ai\PresentPendingApprovals;
 use App\Enums\TeamRole;
 use App\Http\Requests\Assistant\ResolveAssistantApprovalsRequest;
 use App\Http\Requests\Assistant\SendAssistantMessageRequest;
@@ -23,11 +24,14 @@ use Laravel\Ai\Models\Conversation;
 use Laravel\Ai\Models\ConversationMessage;
 use Laravel\Ai\Responses\StreamableAgentResponse;
 use Laravel\Ai\Storage\DatabaseConversationStore;
+use Laravel\Ai\Streaming\Events\ToolApprovalRequest;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
 class AssistantController extends Controller
 {
+    public function __construct(private PresentPendingApprovals $presentApprovals) {}
+
     public function index(Request $request, Team $currentTeam, ResolveWorkspacePlan $plans, DatabaseConversationStore $store): JsonResponse
     {
         $membership = $this->membershipFor($request, $currentTeam, $plans);
@@ -98,10 +102,7 @@ class AssistantController extends Controller
                 })
                 ->all();
 
-            $pendingApprovals = array_map(
-                static fn (PendingApproval $approval): array => $approval->toArray(),
-                $store->pendingApprovalsFor($activeId),
-            );
+            $pendingApprovals = $this->presentApprovals->handle($currentTeam, $user, $store->pendingApprovalsFor($activeId));
         }
 
         return response()->json([
@@ -139,10 +140,7 @@ class AssistantController extends Controller
             if ($pending !== []) {
                 return response()->json([
                     'message' => __('Please approve or decline the pending action before sending a new message.'),
-                    'pendingApprovals' => array_map(
-                        static fn (PendingApproval $approval): array => $approval->toArray(),
-                        $pending,
-                    ),
+                    'pendingApprovals' => $this->presentApprovals->handle($currentTeam, $user, $pending),
                 ], 409);
             }
         } else {
@@ -157,7 +155,7 @@ class AssistantController extends Controller
             model: $this->assistantModel(),
         );
 
-        return $this->streamAgent($stream);
+        return $this->streamAgent($stream, $currentTeam, $user);
     }
 
     public function resolveApprovals(
@@ -189,7 +187,7 @@ class AssistantController extends Controller
             ->continue($conversation, as: $membership)
             ->stream(Decisions::from($mapped), model: $this->assistantModel());
 
-        return $this->streamAgent($stream);
+        return $this->streamAgent($stream, $currentTeam, $user);
     }
 
     public function destroy(
@@ -236,12 +234,19 @@ class AssistantController extends Controller
         return is_string($model) && $model !== '' ? $model : null;
     }
 
-    private function streamAgent(StreamableAgentResponse $stream): StreamedResponse
+    private function streamAgent(StreamableAgentResponse $stream, Team $team, User $user): StreamedResponse
     {
-        return response()->stream(function () use ($stream): void {
+        return response()->stream(function () use ($stream, $team, $user): void {
             try {
                 foreach ($stream as $event) {
-                    echo 'data: '.((string) $event)."\n\n";
+                    $data = $event instanceof ToolApprovalRequest
+                        ? json_encode([
+                            ...$event->toArray(),
+                            'approvals' => $this->presentApprovals->handle($team, $user, $event->pendingApprovals->values()->all()),
+                        ], JSON_THROW_ON_ERROR)
+                        : (string) $event;
+
+                    echo 'data: '.$data."\n\n";
                 }
 
                 if ($stream->conversationId !== null) {
@@ -254,7 +259,7 @@ class AssistantController extends Controller
                 echo 'data: '.json_encode([
                     'type' => 'approval_mismatch',
                     'message' => $exception->getMessage(),
-                    'approvals' => $exception->pendingApprovals->values()->toArray(),
+                    'approvals' => $this->presentApprovals->handle($team, $user, $exception->pendingApprovals->values()->all()),
                 ], JSON_THROW_ON_ERROR)."\n\n";
             } catch (Throwable $exception) {
                 report($exception);

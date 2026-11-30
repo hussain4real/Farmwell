@@ -1,6 +1,7 @@
 <?php
 
 use App\Actions\Finance\EnsureDefaultExpenseCategories;
+use App\Enums\BudgetStatus;
 use App\Enums\ExternalTransferStatus;
 use App\Enums\TeamRole;
 use App\Enums\TransferReconciliationStatus;
@@ -95,6 +96,141 @@ test('finance permissions expose owner and admin access while denying members', 
             'name' => 'Denied budget',
         ])
         ->assertForbidden();
+});
+
+test('farm owners can revise an approved budget and its line without replacing linked expenses', function () {
+    [$owner, $team, $farm, $cycle, $category] = farmwellFinanceContext();
+    $budget = Budget::factory()->create([
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'production_cycle_id' => $cycle->id,
+        'name' => 'Six month budget',
+        'status' => BudgetStatus::Approved,
+        'approved_by_id' => $owner->id,
+        'approved_at' => '2026-11-01 08:00:00',
+        'currency' => 'KES',
+    ]);
+    $line = BudgetLine::factory()->for($budget)->create([
+        'description' => 'Soil inputs',
+        'expense_category_id' => null,
+        'planned_amount_minor' => 10_000_000,
+        'sort_order' => 2,
+    ]);
+    $expense = Expense::factory()->for($team)->for($farm)->for($budget)->for($line, 'budgetLine')->create([
+        'expense_category_id' => $category->id,
+        'currency' => 'KES',
+    ]);
+    $index = farmwellFinanceRoute('finance.budgets.index', $team);
+
+    $this->actingAs($owner)
+        ->patch(farmwellFinanceRoute('finance.budgets.update', $team, ['budget' => $budget]), [
+            'name' => 'Horticulture budget',
+            'period_start_on' => '2026-11-30',
+            'period_end_on' => '2027-05-01',
+            'notes' => 'Updated for the next planting.',
+            'status' => 'approved',
+        ])->assertRedirect($index);
+    $lineUrl = farmwellFinanceRoute('finance.budget-lines.update', $team, ['budget' => $budget, 'line' => $line]);
+    $lineChanges = [
+        'description' => 'Fertilizer and soil inputs',
+        'expense_category_id' => $category->id,
+        'planned_amount' => '95000.50',
+    ];
+    $this->patch($lineUrl, $lineChanges)->assertRedirect($index);
+    $this->patch($lineUrl, $lineChanges)->assertRedirect($index);
+
+    $this->assertDatabaseHas('budgets', [
+        'id' => $budget->id,
+        'name' => 'Horticulture budget',
+        'approved_by_id' => $owner->id,
+        'approved_at' => '2026-11-01 08:00:00',
+        'farm_id' => $farm->id,
+        'production_cycle_id' => $cycle->id,
+        'currency' => 'KES',
+    ]);
+    $this->assertDatabaseHas('budget_lines', [
+        'id' => $line->id,
+        'budget_id' => $budget->id,
+        'sort_order' => 2,
+        'planned_amount_minor' => 9_500_050,
+        'expense_category_id' => $category->id,
+    ]);
+    $this->assertDatabaseHas('expenses', ['id' => $expense->id, 'budget_line_id' => $line->id]);
+    $this->assertDatabaseHas('audit_events', ['action' => 'budget.updated', 'actor_id' => $owner->id, 'subject_id' => $budget->id]);
+    $this->assertDatabaseHas('audit_events', ['action' => 'budget_line.updated', 'actor_id' => $owner->id, 'subject_id' => $line->id]);
+    expect(AuditEvent::query()->where('action', 'budget_line.updated')->where('subject_id', $line->id)->count())->toBe(1);
+    $this->get($index)->assertInertia(fn (Assert $page) => $page
+        ->where('budgets.0.name', 'Horticulture budget')
+        ->where('budgets.0.statusLabel', 'Approved')
+        ->where('budgets.0.periodStartOn', '2026-11-30')
+        ->where('budgets.0.periodEndOn', '2027-05-01')
+        ->where('budgets.0.notes', 'Updated for the next planting.')
+        ->where('budgets.0.lines.0.description', 'Fertilizer and soil inputs')
+        ->where('budgets.0.lines.0.plannedAmount', '95000.50'));
+});
+
+test('budget edits require finance access and keep updates inside the workspace and budget', function () {
+    [$owner, $team, $farm, , $category] = farmwellFinanceContext();
+    [, $otherTeam, $otherFarm, , $foreignCategory] = farmwellFinanceContext();
+    $operator = User::factory()->create();
+    $team->members()->attach($operator, ['role' => TeamRole::Operator->value]);
+    $budget = Budget::factory()->for($team)->for($farm)->create(['period_start_on' => '2026-11-30']);
+    $line = BudgetLine::factory()->for($budget)->create();
+    $secondBudget = Budget::factory()->for($team)->for($farm)->create();
+    $foreignBudget = Budget::factory()->for($otherTeam)->for($otherFarm)->create();
+    $headerUrl = farmwellFinanceRoute('finance.budgets.update', $team, ['budget' => $budget]);
+    $lineUrl = farmwellFinanceRoute('finance.budget-lines.update', $team, ['budget' => $budget, 'line' => $line]);
+    $input = ['description' => 'Irrigation supplies', 'planned_amount' => '500', 'expense_category_id' => $category->id];
+
+    $this->actingAs($operator)->patch($headerUrl, ['name' => 'Denied'])->assertForbidden();
+    $this->patch($lineUrl, $input)->assertForbidden();
+
+    $this->actingAs($owner)
+        ->patch(farmwellFinanceRoute('finance.budgets.update', $team, ['budget' => $foreignBudget]), ['name' => 'Denied'])
+        ->assertNotFound();
+    $this->patch(farmwellFinanceRoute('finance.budget-lines.update', $team, ['budget' => $secondBudget, 'line' => $line]), $input)
+        ->assertNotFound();
+
+    $this->patch($headerUrl, ['period_end_on' => '2026-11-29'])->assertSessionHasErrors('period_end_on');
+    $this->patch($lineUrl, [...$input, 'expense_category_id' => $foreignCategory->id, 'planned_amount' => '92233720368547758.08'])
+        ->assertSessionHasErrors(['expense_category_id', 'planned_amount']);
+    $this->assertDatabaseMissing('audit_events', ['action' => 'budget.updated']);
+    $this->assertDatabaseMissing('audit_events', ['action' => 'budget_line.updated']);
+});
+
+test('approving a draft budget records the admin once when the same update is retried', function () {
+    [$admin, $team, $farm] = farmwellFinanceContext(TeamRole::Admin);
+    $budget = Budget::factory()->for($team)->for($farm)->create();
+    $update = farmwellFinanceRoute('finance.budgets.update', $team, ['budget' => $budget]);
+    $index = farmwellFinanceRoute('finance.budgets.index', $team);
+
+    $this->actingAs($admin)->patch($update, ['status' => 'approved'])->assertRedirect($index);
+    $approvedAt = $budget->refresh()->approved_at;
+    $this->travel(1)->minute();
+    $this->patch($update, ['status' => 'approved'])->assertRedirect($index);
+
+    expect($approvedAt)->not->toBeNull();
+    expect($budget->refresh()->approved_at?->equalTo($approvedAt))->toBeTrue();
+    $this->assertDatabaseHas('budgets', ['id' => $budget->id, 'status' => 'approved', 'approved_by_id' => $admin->id]);
+    expect(AuditEvent::query()->where('action', 'budget.updated')->where('subject_id', $budget->id)->count())->toBe(1);
+});
+
+test('farmers can start a budget without a first line or a start date', function () {
+    [$owner, $team, $farm] = farmwellFinanceContext();
+    $index = farmwellFinanceRoute('finance.budgets.index', $team);
+
+    $this->actingAs($owner)
+        ->post(farmwellFinanceRoute('finance.budgets.store', $team), [
+            'farm_id' => $farm->id,
+            'name' => 'Budget to fill later',
+            'period_end_on' => '2027-05-01',
+        ])->assertRedirect($index);
+
+    $this->get($index)->assertInertia(fn (Assert $page) => $page
+        ->where('budgets.0.name', 'Budget to fill later')
+        ->where('budgets.0.periodStartOn', null)
+        ->where('budgets.0.periodEndOn', '2027-05-01')
+        ->has('budgets.0.lines', 0));
 });
 
 test('finance workflows create budgets funding expenses transfers reconciliation evidence and audits', function () {
