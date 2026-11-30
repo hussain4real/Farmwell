@@ -90,12 +90,13 @@ class RequestExpenseApprovals
     public function reconcileBudgetLineOverruns(Team $team, User $actor, BudgetLine $budgetLine, int $previousPlannedMinor): void
     {
         $spentMinor = $this->budgetLineSpentMinor($team, $budgetLine);
+        $previousOverrunMinor = max(0, $spentMinor - $previousPlannedMinor);
         $overrunMinor = max(0, $spentMinor - $budgetLine->planned_amount_minor);
 
         $this->refreshRelatedOverrunRequests($team, $actor, $budgetLine->id, $overrunMinor);
 
-        if ($overrunMinor > 0 && $spentMinor <= $previousPlannedMinor) {
-            $this->requestNewBudgetOverruns($team, $actor, $budgetLine, $overrunMinor);
+        if ($overrunMinor > $previousOverrunMinor) {
+            $this->requestNewBudgetOverruns($team, $actor, $budgetLine, $previousOverrunMinor, $overrunMinor);
         }
     }
 
@@ -129,7 +130,7 @@ class RequestExpenseApprovals
         }
     }
 
-    private function requestNewBudgetOverruns(Team $team, User $actor, BudgetLine $budgetLine, int $overrunMinor): void
+    private function requestNewBudgetOverruns(Team $team, User $actor, BudgetLine $budgetLine, int $previousOverrunMinor, int $overrunMinor): void
     {
         $expenses = $team->expenses()
             ->where('budget_line_id', $budgetLine->id)
@@ -141,6 +142,11 @@ class RequestExpenseApprovals
                 ->where('request_type', ApprovalRequestType::BudgetOverrun)
                 ->whereIn('status', self::OpenStatuses))
             ->with(['investorAgreement', 'expenseCategory', 'fundingPhase', 'farm'])
+            ->with(['approvalRequests' => fn ($query) => $query
+                ->where('team_id', $team->id)
+                ->where('request_type', ApprovalRequestType::BudgetOverrun)
+                ->whereIn('status', [ApprovalRequestStatus::Approved, ApprovalRequestStatus::Rejected])
+                ->latest('id')])
             ->orderBy('id')
             ->lockForUpdate()
             ->get();
@@ -148,6 +154,13 @@ class RequestExpenseApprovals
         foreach ($expenses as $expense) {
             $agreement = $expense->investorAgreement;
             assert($agreement instanceof InvestorAgreement);
+            $decision = $expense->approvalRequests->firstWhere('investor_agreement_id', $agreement->id);
+            $reviewedMinor = $decision?->approved_amount_minor ?? $decision?->requested_amount_minor ?? 0;
+
+            if ($previousOverrunMinor > 0 && $overrunMinor <= $reviewedMinor) {
+                continue;
+            }
+
             $awaitsClarification = $expense->investor_visibility_status === InvestorVisibilityStatus::ClarificationRequested;
 
             $this->createExpenseApproval($team, $actor, $expense, $agreement, ApprovalRequestType::BudgetOverrun, $overrunMinor);
