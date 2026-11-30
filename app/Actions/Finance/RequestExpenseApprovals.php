@@ -13,12 +13,15 @@ use App\Enums\InvestorVisibilityStatus;
 use App\Models\ApprovalRequest;
 use App\Models\BudgetLine;
 use App\Models\Expense;
+use App\Models\InvestorAgreement;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Collection;
 
 class RequestExpenseApprovals
 {
+    private const array OpenStatuses = [ApprovalRequestStatus::Pending, ApprovalRequestStatus::ClarificationRequested];
+
     public function __construct(
         private CreateApprovalRequest $createApprovalRequest,
         private DetermineInvestorApprovalRequirement $determineInvestorApprovalRequirement,
@@ -80,38 +83,79 @@ class RequestExpenseApprovals
                 continue;
             }
 
-            $requirement = $this->determineInvestorApprovalRequirement->handle(
-                team: $team,
-                agreement: $agreement,
-                requestType: $type,
-                amountMinor: $amountMinor,
-                category: $expense->expenseCategory,
-                fundingPhase: $expense->fundingPhase,
-                farmType: $expense->farm->farm_type->value,
-            );
-
-            if ($requirement['required'] || $returnForReview) {
-                $this->createApprovalRequest->handle(
-                    team: $team,
-                    agreement: $agreement,
-                    actor: $actor,
-                    subject: $expense,
-                    requestType: $type,
-                    triggerType: $requirement['triggerType'],
-                    requestedAmountMinor: $amountMinor,
-                    currency: $expense->currency,
-                    rule: $requirement['rule'],
-                    category: $expense->expenseCategory,
-                    thresholdAmountMinor: $requirement['thresholdAmountMinor'],
-                    comment: $requirement['required'] ? $requirement['reason'] : 'A corrected expense requires investor review.',
-                );
-            }
+            $this->createExpenseApproval($team, $actor, $expense, $agreement, $type, $amountMinor, $returnForReview);
         }
     }
 
-    public function reconcileBudgetLineOverruns(Team $team, User $actor, BudgetLine $budgetLine): void
+    public function reconcileBudgetLineOverruns(Team $team, User $actor, BudgetLine $budgetLine, int $previousPlannedMinor): void
     {
-        $this->refreshRelatedOverrunRequests($team, $actor, $budgetLine->id, $this->budgetOverrunMinor($team, $budgetLine));
+        $spentMinor = $this->budgetLineSpentMinor($team, $budgetLine);
+        $overrunMinor = max(0, $spentMinor - $budgetLine->planned_amount_minor);
+
+        $this->refreshRelatedOverrunRequests($team, $actor, $budgetLine->id, $overrunMinor);
+
+        if ($overrunMinor > 0 && $spentMinor <= $previousPlannedMinor) {
+            $this->requestNewBudgetOverruns($team, $actor, $budgetLine, $overrunMinor);
+        }
+    }
+
+    private function createExpenseApproval(Team $team, User $actor, Expense $expense, InvestorAgreement $agreement, ApprovalRequestType $type, int $amountMinor, bool $returnForReview = false): void
+    {
+        $requirement = $this->determineInvestorApprovalRequirement->handle(
+            team: $team,
+            agreement: $agreement,
+            requestType: $type,
+            amountMinor: $amountMinor,
+            category: $expense->expenseCategory,
+            fundingPhase: $expense->fundingPhase,
+            farmType: $expense->farm->farm_type->value,
+        );
+
+        if ($requirement['required'] || $returnForReview) {
+            $this->createApprovalRequest->handle(
+                team: $team,
+                agreement: $agreement,
+                actor: $actor,
+                subject: $expense,
+                requestType: $type,
+                triggerType: $requirement['triggerType'],
+                requestedAmountMinor: $amountMinor,
+                currency: $expense->currency,
+                rule: $requirement['rule'],
+                category: $expense->expenseCategory,
+                thresholdAmountMinor: $requirement['thresholdAmountMinor'],
+                comment: $requirement['required'] ? $requirement['reason'] : 'A corrected expense requires investor review.',
+            );
+        }
+    }
+
+    private function requestNewBudgetOverruns(Team $team, User $actor, BudgetLine $budgetLine, int $overrunMinor): void
+    {
+        $expenses = $team->expenses()
+            ->where('budget_line_id', $budgetLine->id)
+            ->whereIn('status', ExpenseStatus::spendableValues())
+            ->whereHas('investorAgreement', fn ($query) => $query->where('team_id', $team->id))
+            ->whereDoesntHave('approvalRequests', fn ($query) => $query
+                ->where('approval_requests.team_id', $team->id)
+                ->whereColumn('approval_requests.investor_agreement_id', 'expenses.investor_agreement_id')
+                ->where('request_type', ApprovalRequestType::BudgetOverrun)
+                ->whereIn('status', self::OpenStatuses))
+            ->with(['investorAgreement', 'expenseCategory', 'fundingPhase', 'farm'])
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($expenses as $expense) {
+            $agreement = $expense->investorAgreement;
+            assert($agreement instanceof InvestorAgreement);
+            $awaitsClarification = $expense->investor_visibility_status === InvestorVisibilityStatus::ClarificationRequested;
+
+            $this->createExpenseApproval($team, $actor, $expense, $agreement, ApprovalRequestType::BudgetOverrun, $overrunMinor);
+
+            if ($awaitsClarification) {
+                $expense->update(['investor_visibility_status' => InvestorVisibilityStatus::ClarificationRequested]);
+            }
+        }
     }
 
     /** @param Collection<int, ApprovalRequest> $approvals */
@@ -125,7 +169,6 @@ class RequestExpenseApprovals
 
     private function refreshRelatedOverrunRequests(Team $team, User $actor, int $budgetLineId, int $overrunMinor, ?int $correctedExpenseId = null): void
     {
-        $openStatuses = [ApprovalRequestStatus::Pending, ApprovalRequestStatus::ClarificationRequested];
         $relatedExpenses = $team->expenses()
             ->where('budget_line_id', $budgetLineId)
             ->when($correctedExpenseId !== null, fn ($query) => $query->whereKeyNot($correctedExpenseId))
@@ -133,7 +176,7 @@ class RequestExpenseApprovals
                 ->where('approval_requests.team_id', $team->id)
                 ->whereColumn('approval_requests.investor_agreement_id', 'expenses.investor_agreement_id')
                 ->where('request_type', ApprovalRequestType::BudgetOverrun)
-                ->whereIn('status', $openStatuses))
+                ->whereIn('status', self::OpenStatuses))
             ->with(['approvalRequests' => fn ($query) => $query
                 ->where('team_id', $team->id)
                 ->whereIn('request_type', [ApprovalRequestType::Expense, ApprovalRequestType::BudgetOverrun])
@@ -148,7 +191,7 @@ class RequestExpenseApprovals
             $approvals = $related->approvalRequests->where('investor_agreement_id', $related->investor_agreement_id);
             $overruns = $approvals
                 ->where('request_type', ApprovalRequestType::BudgetOverrun)
-                ->whereIn('status', $openStatuses)
+                ->whereIn('status', self::OpenStatuses)
                 ->when($overrunMinor > 0, fn ($requests) => $requests->where('requested_amount_minor', '!=', $overrunMinor));
 
             foreach ($overruns as $request) {
@@ -234,11 +277,14 @@ class RequestExpenseApprovals
             return 0;
         }
 
-        $spentMinor = (int) $team->expenses()
+        return max(0, $this->budgetLineSpentMinor($team, $budgetLine) - $budgetLine->planned_amount_minor);
+    }
+
+    private function budgetLineSpentMinor(Team $team, BudgetLine $budgetLine): int
+    {
+        return (int) $team->expenses()
             ->where('budget_line_id', $budgetLine->id)
             ->whereIn('status', ExpenseStatus::spendableValues())
             ->sum('amount_minor');
-
-        return max(0, $spentMinor - $budgetLine->planned_amount_minor);
     }
 }

@@ -20,6 +20,7 @@ class UpdateBudgetLine
     {
         DB::transaction(function () use ($team, $actor, $budget, $lineId, $attributes): void {
             $line = $budget->lines()->where('team_id', $team->id)->lockForUpdate()->findOrFail($lineId);
+            $previousPlannedMinor = $line->planned_amount_minor;
             $line->fill($attributes);
             $changes = $line->getDirty();
             if ($changes === []) {
@@ -32,7 +33,7 @@ class UpdateBudgetLine
             $this->recordAuditEvent->handle($team, $actor, 'budget_line.updated', $line, $previous, $changes);
 
             if ($line->wasChanged('planned_amount_minor')) {
-                $this->requestExpenseApprovals->reconcileBudgetLineOverruns($team, $actor, $line);
+                $this->requestExpenseApprovals->reconcileBudgetLineOverruns($team, $actor, $line, $previousPlannedMinor);
             }
         });
     }
