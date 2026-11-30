@@ -67,6 +67,13 @@ test('budget variance calculates budgeted spent balance and categories', functio
         'expense_category_id' => $category->id,
         'planned_amount_minor' => 100_000,
     ]);
+    BudgetLine::factory()->create([
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'budget_id' => $budget->id,
+        'expense_category_id' => null,
+        'planned_amount_minor' => 20_000,
+    ]);
     Expense::factory()->create([
         'team_id' => $team->id,
         'farm_id' => $farm->id,
@@ -84,11 +91,12 @@ test('budget variance calculates budgeted spent balance and categories', functio
 
     $variance = app(CalculateBudgetVariance::class)->handle($team, $farm);
 
-    expect($variance['budgetedMinor'])->toBe(100_000)
+    expect($variance['budgetedMinor'])->toBe(120_000)
         ->and($variance['spentMinor'])->toBe(25_000)
-        ->and($variance['balance'])->toBe('750.00')
-        ->and($variance['variance'])->toBe('750.00')
+        ->and($variance['balance'])->toBe('950.00')
+        ->and($variance['variance'])->toBe('950.00')
         ->and($variance['byCategory'][0]['categoryName'])->toBe('Tools')
+        ->and($variance['byCategory'][0]['budgeted'])->toBe('1000.00')
         ->and($variance['byCategory'][0]['spent'])->toBe('250.00');
 });
 

@@ -69,11 +69,22 @@ function containerEnvironment(env) {
 
 export class FarmwellWeb extends DurableObject {
     starting;
+    healthy = false;
 
     async ready() {
-        this.starting ??= this.startAndWait().finally(() => {
-            this.starting = undefined;
-        });
+        if (this.healthy && this.ctx.container.running && this.env.REHEARSAL_MODE !== 'true') {
+            return { cold: false, http_ready_ms: 0, laravel_ready_ms: 0 };
+        }
+
+        this.starting ??= this.startAndWait()
+            .then((timings) => {
+                this.healthy = true;
+
+                return timings;
+            })
+            .finally(() => {
+                this.starting = undefined;
+            });
 
         return this.starting;
     }
@@ -97,7 +108,15 @@ export class FarmwellWeb extends DurableObject {
             forwarded.headers.set('x-forwarded-for', request.headers.get('cf-connecting-ip'));
         }
 
-        const response = await this.ctx.container.getTcpPort(80).fetch(forwarded);
+        let response;
+
+        try {
+            response = await this.ctx.container.getTcpPort(80).fetch(forwarded);
+        } catch (error) {
+            this.healthy = false;
+
+            throw error;
+        }
 
         if (response.headers?.has('x-farmwell-error') || response.status >= 500) {
             const diagnostic = response.headers?.get('x-farmwell-error');
@@ -162,9 +181,11 @@ export class FarmwellWeb extends DurableObject {
         let lastStatus;
         this.ctx.waitUntil(container.monitor().then(
             () => {
+                this.healthy = false;
                 startupFailure = 'Container exited during startup';
             },
             (error) => {
+                this.healthy = false;
                 startupFailure = `Container exited during startup: ${error.message}`;
             },
         ));
@@ -208,6 +229,33 @@ export class FarmwellWeb extends DurableObject {
 
         throw new Error(`Farmwell container did not become ready (last status: ${lastStatus ?? 'unreachable'})`);
     }
+}
+
+function buildAssetCache(request, env) {
+    const cache = globalThis.caches?.default;
+
+    if (!cache || request.method !== 'GET' || env.REHEARSAL_MODE === 'true' || request.headers.has('Range')) {
+        return undefined;
+    }
+
+    const url = new URL(request.url);
+
+    if (url.search || !/^\/build\/assets\/[a-zA-Z0-9_.-]+-[a-zA-Z0-9_-]{8}\.(?:js|css|woff2)$/.test(url.pathname)) {
+        return undefined;
+    }
+
+    return cache;
+}
+
+function cacheableBuildAsset(response) {
+    const type = response.headers.get('Content-Type')?.split(';')[0].trim();
+    const control = response.headers.get('Cache-Control') ?? '';
+    const vary = response.headers.get('Vary')?.trim().toLowerCase();
+
+    return response.status === 200 && !response.headers.has('Set-Cookie')
+        && (!vary || vary === 'accept-encoding')
+        && !/\b(?:private|no-store|no-cache)\b/i.test(control)
+        && ['text/javascript', 'application/javascript', 'text/css', 'font/woff2', 'application/font-woff2'].includes(type);
 }
 
 export class FarmwellQueue extends DurableObject {
@@ -465,6 +513,16 @@ export default {
             }
         }
 
+        const assetCache = buildAssetCache(request, env);
+
+        if (assetCache) {
+            const cached = await assetCache.match(request).catch(() => undefined);
+
+            if (cached) {
+                return cached;
+            }
+        }
+
         const verificationSuffix = verificationActive(env) ? '-verification' : '';
         const id = env.FARMWELL_WEB.idFromName(`staging-web-${env.CF_VERSION_METADATA.id}${verificationSuffix}`);
         const connect = () => env.FARMWELL_WEB.get(id, { locationHint: 'weur' });
@@ -478,6 +536,12 @@ export default {
                 forwarded = true;
                 const forwardStartedAt = Date.now();
                 let response = await web.fetch(request);
+
+                if (assetCache && cacheableBuildAsset(response)) {
+                    response = new Response(response.body, response);
+                    response.headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+                    ctx.waitUntil(assetCache.put(request, response.clone()).catch(() => {}));
+                }
 
                 const wake = response.headers?.get(queueWakeHeader);
 
