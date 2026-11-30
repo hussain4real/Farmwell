@@ -24,7 +24,6 @@ use App\Models\Commodity;
 use App\Models\Farm;
 use App\Models\FarmActivity;
 use App\Models\FarmTask;
-use App\Models\HealthEvent;
 use App\Models\InventoryItem;
 use App\Models\InvestorAgreement;
 use App\Models\ProductionCycle;
@@ -35,6 +34,7 @@ use App\Models\User;
 use App\Models\WhatsappIntake;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Relations\Pivot;
+use Inertia\Inertia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 class BuildFarmOperationsPageData
@@ -55,7 +55,45 @@ class BuildFarmOperationsPageData
      */
     public function dashboard(Team $team, User $user): array
     {
-        $farmHighlights = $team->farms()
+        $inventory = null;
+        $loadInventory = function () use ($team, &$inventory): Collection {
+            return $inventory ??= $team->inventoryItems()
+                ->where('is_active', true)
+                ->orderBy('name')
+                ->get();
+        };
+        $canViewFinance = $user->can('viewFinance', $team);
+
+        return [
+            'permissions' => fn () => $user->toTeamPermissions($team),
+            'stats' => fn () => $this->stats($team),
+            'farmHighlights' => fn () => $this->dashboardFarmHighlights($team),
+            'alerts' => Inertia::defer(fn () => $this->dashboardAlerts($team, $loadInventory()), 'dashboard-operations'),
+            'quickLogInventory' => Inertia::defer(fn () => $loadInventory()->map(fn (InventoryItem $item): array => [
+                'id' => $item->id,
+                'farmId' => $item->farm_id,
+                'name' => $item->name,
+                'category' => $item->category->value,
+                'unit' => $item->unit,
+                'currentQuantity' => $item->current_quantity,
+            ])->values(), 'dashboard-operations'),
+            'quickLogOptions' => [
+                'cropGrowthStages' => CropGrowthStage::options(),
+                'pestPressures' => PestPressure::options(),
+            ],
+            'latestActivities' => Inertia::optional(fn () => $this->latestActivities($team, 4)->map(fn (FarmActivity $activity) => $this->activityPayload($activity, $team))),
+            'upcomingTasks' => Inertia::optional(fn () => $this->upcomingTasks($team, 5)->map(fn (FarmTask $task) => $this->taskPayload($task))),
+            'financeSummary' => $canViewFinance ? Inertia::defer(fn () => $this->financePageData->dashboardSummary($team), 'dashboard-finance') : null,
+            'harvestSummary' => $canViewFinance ? Inertia::defer(fn () => $this->harvestPageData->dashboardSummary($team), 'dashboard-finance') : null,
+        ];
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function dashboardFarmHighlights(Team $team): array
+    {
+        return $team->farms()
             ->with([
                 'productionUnits' => fn ($query) => $query->orderBy('name'),
                 'productionCycles' => fn ($query) => $query
@@ -91,74 +129,36 @@ class BuildFarmOperationsPageData
                     'currentGrowthStageLabel' => $cycle->current_growth_stage?->label(),
                 ])->values()->all(),
             ])->values()->all();
+    }
 
-        $inventory = $team->inventoryItems()
-            ->where('is_active', true)
-            ->orderBy('name')
-            ->get();
+    /**
+     * @param  Collection<int, InventoryItem>  $inventory
+     * @return array<string, mixed>
+     */
+    private function dashboardAlerts(Team $team, Collection $inventory): array
+    {
         $lowStockItems = $inventory->filter(fn (InventoryItem $item): bool => $item->isLowStock())->values();
 
-        $dueHealthEvents = $team->healthEvents()
-            ->with(['farm', 'productionCycle'])
+        $dueHealthCount = $team->healthEvents()
             ->where('status', HealthEventStatus::Scheduled->value)
             ->whereDate('scheduled_on', '<=', now()->addDays(7)->toDateString())
-            ->orderBy('scheduled_on')
-            ->limit(6)
-            ->get()
-            ->map(fn (HealthEvent $event): array => [
-                'id' => $event->id,
-                'title' => $event->title,
-                'farmName' => $event->farm->name,
-                'cycleName' => $event->productionCycle?->name,
-                'scheduledOn' => $event->scheduled_on->toDateString(),
-                'isOverdue' => $event->isOverdue(),
-            ])->values();
-
-        $activeWithdrawalCount = $team->healthEvents()
-            ->where('status', HealthEventStatus::Completed->value)
-            ->get()
-            ->filter(fn (HealthEvent $event): bool => $event->isUnderWithdrawal())
             ->count();
 
         $reminders = $this->buildDailyOperationalReminders->handle($team);
 
         return [
-            'permissions' => $user->toTeamPermissions($team),
-            'stats' => $this->stats($team),
-            'farmHighlights' => $farmHighlights,
-            'alerts' => [
-                'overdueTasks' => $reminders['overdueTasksCount'],
-                'lowStockCount' => $lowStockItems->count(),
-                'lowStockNames' => $lowStockItems->take(4)->map(fn (InventoryItem $item): array => [
-                    'id' => $item->id,
-                    'name' => $item->name,
-                    'currentQuantity' => $item->current_quantity,
-                    'unit' => $item->unit,
-                ])->values(),
-                'upcomingHealthCount' => $dueHealthEvents->count(),
-                'upcomingHealthEvents' => $dueHealthEvents,
-                'activeWithdrawals' => $activeWithdrawalCount,
-                'waterQualityAlertCount' => count($reminders['waterQualityAlerts']),
-                'whatsappDigestText' => $reminders['hasAlerts'] ? $reminders['whatsappText'] : null,
-            ],
-            'quickLogInventory' => $inventory->map(fn (InventoryItem $item): array => [
+            'overdueTasks' => $reminders['overdueTasksCount'],
+            'lowStockCount' => $lowStockItems->count(),
+            'lowStockNames' => $lowStockItems->take(4)->map(fn (InventoryItem $item): array => [
                 'id' => $item->id,
-                'farmId' => $item->farm_id,
                 'name' => $item->name,
-                'category' => $item->category->value,
-                'unit' => $item->unit,
                 'currentQuantity' => $item->current_quantity,
+                'unit' => $item->unit,
             ])->values(),
-            'quickLogOptions' => [
-                'cropGrowthStages' => CropGrowthStage::options(),
-                'pestPressures' => PestPressure::options(),
-            ],
-            'latestActivities' => $this->latestActivities($team, 4)->map(fn (FarmActivity $activity) => $this->activityPayload($activity, $team)),
-            'upcomingTasks' => $this->upcomingTasks($team, 5)->map(fn (FarmTask $task) => $this->taskPayload($task)),
-            'pendingIntakes' => $user->can('viewFarmOperations', $team) ? $this->pendingIntakes($team, 4)->map(fn (WhatsappIntake $intake) => $this->intakePayload($intake, $team)) : collect(),
-            'latestPlanChanges' => $user->can('viewFarmOperations', $team) ? $this->latestPlanChanges($team, 4)->map(fn (ProductionPlanChange $planChange) => $this->planChangePayload($planChange)) : collect(),
-            'financeSummary' => $user->can('viewFinance', $team) ? $this->financePageData->dashboardSummary($team) : null,
-            'harvestSummary' => $user->can('viewFinance', $team) ? $this->harvestPageData->dashboardSummary($team) : null,
+            'upcomingHealthCount' => min($dueHealthCount, 6),
+            'activeWithdrawals' => count($reminders['activeWithdrawals']),
+            'waterQualityAlertCount' => count($reminders['waterQualityAlerts']),
+            'whatsappDigestText' => $reminders['hasAlerts'] ? $reminders['whatsappText'] : null,
         ];
     }
 
@@ -207,25 +207,25 @@ class BuildFarmOperationsPageData
      */
     public function fieldDiary(Team $team, User $user): array
     {
-        $farms = $team->farms()
-            ->with([
-                'productionUnits' => fn ($units) => $units->select('id', 'farm_id', 'name')->orderBy('name'),
-                'productionCycles' => fn ($cycles) => $cycles->select('id', 'farm_id', 'name')->latest(),
-            ])
-            ->orderBy('name')
-            ->get(['id', 'name']);
-
         return [
-            'currency' => $this->resolveTeamFinanceCurrency->handle($team),
-            'permissions' => $user->toTeamPermissions($team),
-            'farms' => $farms->map(fn (Farm $farm): array => [
-                'id' => $farm->id,
-                'name' => $farm->name,
-                'productionUnits' => $farm->productionUnits->map(fn (ProductionUnit $unit) => $unit->only(['id', 'name'])),
-                'productionCycles' => $farm->productionCycles->map(fn (ProductionCycle $cycle) => $cycle->only(['id', 'name'])),
-            ]),
-            'commodities' => $team->commodities()->orderBy('name')->get(['id', 'name'])->map(fn (Commodity $commodity) => $commodity->only(['id', 'name'])),
-            'latestActivities' => $this->latestActivities($team, 12)->map(fn (FarmActivity $activity) => $this->activityPayload($activity, $team)),
+            'currency' => fn () => $this->resolveTeamFinanceCurrency->handle($team),
+            'permissions' => fn () => $user->toTeamPermissions($team),
+            'farmFilters' => fn () => $team->farms()->orderBy('name')->get(['id', 'name']),
+            'farms' => Inertia::defer(fn () => $team->farms()
+                ->with([
+                    'productionUnits' => fn ($units) => $units->select('id', 'farm_id', 'name')->orderBy('name'),
+                    'productionCycles' => fn ($cycles) => $cycles->select('id', 'farm_id', 'name')->latest(),
+                ])
+                ->orderBy('name')
+                ->get(['id', 'name'])
+                ->map(fn (Farm $farm): array => [
+                    'id' => $farm->id,
+                    'name' => $farm->name,
+                    'productionUnits' => $farm->productionUnits->map(fn (ProductionUnit $unit) => $unit->only(['id', 'name'])),
+                    'productionCycles' => $farm->productionCycles->map(fn (ProductionCycle $cycle) => $cycle->only(['id', 'name'])),
+                ]), 'field-diary-form'),
+            'commodities' => Inertia::defer(fn () => $team->commodities()->orderBy('name')->get(['id', 'name'])->map(fn (Commodity $commodity) => $commodity->only(['id', 'name'])), 'field-diary-form'),
+            'latestActivities' => fn () => $this->latestActivities($team, 12)->map(fn (FarmActivity $activity) => $this->activityPayload($activity, $team)),
             'options' => [
                 'activityStatuses' => FarmActivityStatus::options(),
                 'evidenceVisibilities' => $this->evidenceVisibilityOptions(),
@@ -287,14 +287,26 @@ class BuildFarmOperationsPageData
      */
     private function stats(Team $team): array
     {
+        $counts = Team::query()->whereKey($team->id)->select('id')->withCount([
+            'farms',
+            'productionUnits',
+            'productionCycles',
+            'commodities',
+            'farmActivities',
+            'farmTasks as open_tasks_count' => fn ($query) => $query
+                ->whereNotIn('status', [FarmTaskStatus::Completed->value, FarmTaskStatus::Cancelled->value]),
+            'whatsappIntakes as pending_intakes_count' => fn ($query) => $query
+                ->where('review_status', WhatsappIntakeStatus::Pending->value),
+        ])->toBase()->first();
+
         return [
-            'farms' => $team->farms()->count(),
-            'productionUnits' => $team->productionUnits()->count(),
-            'productionCycles' => $team->productionCycles()->count(),
-            'commodities' => $team->commodities()->count(),
-            'activities' => $team->farmActivities()->count(),
-            'openTasks' => $this->openTaskCount($team),
-            'pendingIntakes' => $this->pendingIntakeCount($team),
+            'farms' => (int) $counts?->farms_count,
+            'productionUnits' => (int) $counts?->production_units_count,
+            'productionCycles' => (int) $counts?->production_cycles_count,
+            'commodities' => (int) $counts?->commodities_count,
+            'activities' => (int) $counts?->farm_activities_count,
+            'openTasks' => (int) $counts?->open_tasks_count,
+            'pendingIntakes' => (int) $counts?->pending_intakes_count,
         ];
     }
 
@@ -358,7 +370,12 @@ class BuildFarmOperationsPageData
     private function latestActivities(Team $team, int $limit): Collection
     {
         return $team->farmActivities()
-            ->with(['farm', 'productionUnit', 'productionCycle', 'commodity', 'recordedBy', 'media'])
+            ->withAggregate('farm as farm_name', 'name')
+            ->withAggregate('productionUnit as production_unit_name', 'name')
+            ->withAggregate('productionCycle as production_cycle_name', 'name')
+            ->withAggregate('commodity as commodity_name', 'name')
+            ->withAggregate('recordedBy as recorded_by_name', 'name')
+            ->with('media')
             ->latest('activity_date')
             ->latest()
             ->limit($limit)
@@ -535,13 +552,13 @@ class BuildFarmOperationsPageData
         return [
             'id' => $activity->id,
             'farmId' => $activity->farm_id,
-            'farmName' => $activity->farm->name,
+            'farmName' => $activity->getAttribute('farm_name'),
             'productionUnitId' => $activity->production_unit_id,
-            'productionUnitName' => $activity->productionUnit?->name,
+            'productionUnitName' => $activity->getAttribute('production_unit_name'),
             'productionCycleId' => $activity->production_cycle_id,
-            'productionCycleName' => $activity->productionCycle?->name,
+            'productionCycleName' => $activity->getAttribute('production_cycle_name'),
             'commodityId' => $activity->commodity_id,
-            'commodityName' => $activity->commodity?->name,
+            'commodityName' => $activity->getAttribute('commodity_name'),
             'activityDate' => $activity->activity_date->toDateString(),
             'activityType' => $activity->activity_type,
             'description' => $activity->description,
@@ -553,7 +570,7 @@ class BuildFarmOperationsPageData
             'status' => $activity->status->value,
             'statusLabel' => $activity->status->label(),
             'investorSafeSummary' => $activity->investor_safe_summary,
-            'recordedBy' => $activity->recordedBy?->name,
+            'recordedBy' => $activity->getAttribute('recorded_by_name'),
             'evidence' => $activity->media->map(fn (Media $media) => $this->mediaPayload($media, $team)),
         ];
     }

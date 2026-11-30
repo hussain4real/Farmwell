@@ -81,7 +81,12 @@ test('finance permissions expose owner and admin access while denying members', 
         ->assertInertia(fn (Assert $page) => $page
             ->component('finance/Budgets')
             ->where('permissions.canManageFinance', true)
-            ->has('categories', count(EnsureDefaultExpenseCategories::Defaults))
+            ->has('farmFilters', 1)
+            ->missing('categories')
+            ->loadDeferredProps('budget-form', fn (Assert $form) => $form
+                ->has('farms', 1)
+                ->has('categories', count(EnsureDefaultExpenseCategories::Defaults))
+                ->missing('budgets'))
         );
 
     $this
@@ -396,6 +401,8 @@ test('finance workflows create budgets funding expenses transfers reconciliation
         ->assertOk()
         ->assertInertia(fn (Assert $page) => $page
             ->component('finance/Budgets')
+            ->where('budgets.0.farmName', $farm->name)
+            ->where('budgets.0.lines.0.expenseCategoryName', $category->name)
             ->where('budgets.0.lines.0.plannedAmount', '1500.50')
             ->where('budgets.0.periodStartOn', null)
         );

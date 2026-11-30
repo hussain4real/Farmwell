@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+use Illuminate\Database\Eloquent\Relations\Pivot;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\URL;
 
@@ -125,6 +126,12 @@ trait HasTeams
      */
     public function teamRole(Team $team): ?TeamRole
     {
+        if ($teams = $this->workspaceMemberships()) {
+            $membership = $teams->firstWhere('id', $team->id)?->getRelation('pivot');
+
+            return $membership instanceof Pivot ? TeamRole::tryFrom((string) $membership->getAttribute('role')) : null;
+        }
+
         /** @var TeamRole|null $role */
         $role = $this->teamMemberships()
             ->where('team_id', $team->id)
@@ -141,11 +148,21 @@ trait HasTeams
      */
     public function toUserTeams(bool $includeCurrent = false): Collection
     {
-        return $this->teams()
-            ->get()
+        return ($this->workspaceMemberships() ?? $this->teams()->get())
             ->map(fn (Team $team) => ! $includeCurrent && $this->isCurrentTeam($team) ? null : $this->toUserTeam($team))
             ->filter()
             ->values();
+    }
+
+    public function loadWorkspaceMemberships(): void
+    {
+        request()->attributes->set("farmwell.workspace-memberships.{$this->id}", $this->teams()->get());
+    }
+
+    /** @return Collection<int, Team>|null */
+    private function workspaceMemberships(): ?Collection
+    {
+        return request()->attributes->get("farmwell.workspace-memberships.{$this->id}");
     }
 
     /**

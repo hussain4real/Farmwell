@@ -24,6 +24,7 @@ use App\Models\User;
 use App\Support\Money;
 use App\Support\PlatformAccess;
 use Illuminate\Database\Eloquent\Collection;
+use Inertia\Inertia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 class BuildFinancePageData
@@ -62,16 +63,19 @@ class BuildFinancePageData
      */
     public function budgets(Team $team, User $user): array
     {
-        if (! PlatformAccess::activeFor($user, $team)) {
-            $this->ensureDefaultExpenseCategories->handle($team);
-        }
-
         return [
-            'permissions' => $user->toTeamPermissions($team),
-            'currency' => $this->resolveTeamFinanceCurrency->handle($team),
-            'farms' => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)),
-            'categories' => $this->categories($team)->map(fn (ExpenseCategory $category) => $this->categoryPayload($category)),
-            'budgets' => $this->budgetsQuery($team)->map(fn (Budget $budget) => $this->budgetPayload($budget)),
+            'permissions' => fn () => $user->toTeamPermissions($team),
+            'currency' => fn () => $this->resolveTeamFinanceCurrency->handle($team),
+            'farmFilters' => fn () => $team->farms()->orderBy('name')->get(['id', 'name']),
+            'farms' => Inertia::defer(fn () => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)), 'budget-form'),
+            'categories' => Inertia::defer(function () use ($team, $user) {
+                if (! PlatformAccess::activeFor($user, $team)) {
+                    $this->ensureDefaultExpenseCategories->handle($team);
+                }
+
+                return $this->categories($team)->map(fn (ExpenseCategory $category) => $this->categoryPayload($category));
+            }, 'budget-form'),
+            'budgets' => fn () => $this->budgetsQuery($team)->map(fn (Budget $budget) => $this->budgetPayload($budget)),
             'options' => $this->options(),
         ];
     }
@@ -206,7 +210,9 @@ class BuildFinancePageData
     private function budgetsQuery(Team $team): Collection
     {
         return $team->budgets()
-            ->with(['farm', 'productionCycle', 'lines' => fn ($lines) => $lines->chaperone('budget')->with('expenseCategory')])
+            ->withAggregate('farm as farm_name', 'name')
+            ->withAggregate('productionCycle as production_cycle_name', 'name')
+            ->with(['lines' => fn ($lines) => $lines->chaperone('budget')->withAggregate('expenseCategory as expense_category_name', 'name')])
             ->latest()
             ->get();
     }
@@ -217,7 +223,8 @@ class BuildFinancePageData
     private function budgetLines(Team $team): Collection
     {
         return $team->budgetLines()
-            ->with(['budget', 'expenseCategory'])
+            ->with('budget')
+            ->withAggregate('expenseCategory as expense_category_name', 'name')
             ->orderBy('sort_order')
             ->latest()
             ->get();
@@ -340,9 +347,9 @@ class BuildFinancePageData
             'id' => $budget->id,
             'name' => $budget->name,
             'farmId' => $budget->farm_id,
-            'farmName' => $budget->farm->name,
+            'farmName' => $budget->getAttribute('farm_name'),
             'productionCycleId' => $budget->production_cycle_id,
-            'productionCycleName' => $budget->productionCycle?->name,
+            'productionCycleName' => $budget->getAttribute('production_cycle_name'),
             'status' => $budget->status->value,
             'statusLabel' => $budget->status->label(),
             'currency' => $budget->currency,
@@ -359,7 +366,7 @@ class BuildFinancePageData
             'budgetId' => $line->budget_id,
             'budgetName' => $line->budget->name,
             'expenseCategoryId' => $line->expense_category_id,
-            'expenseCategoryName' => $line->expenseCategory?->name,
+            'expenseCategoryName' => $line->getAttribute('expense_category_name'),
             'description' => $line->description,
             'plannedAmountMinor' => $line->planned_amount_minor,
             'plannedAmount' => Money::toDecimal($line->planned_amount_minor),

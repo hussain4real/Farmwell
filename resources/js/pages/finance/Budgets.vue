@@ -42,8 +42,9 @@ import type {
 type Props = {
     permissions: FinancePermissions;
     currency: string;
-    farms: FinanceFarm[];
-    categories: ExpenseCategory[];
+    farmFilters: Pick<FinanceFarm, 'id' | 'name'>[];
+    farms?: FinanceFarm[];
+    categories?: ExpenseCategory[];
     budgets: Budget[];
     options: Pick<FinanceOptions, 'budgetStatuses'>;
 };
@@ -85,7 +86,7 @@ const editingLine = ref<BudgetLine | null>(null);
 const includeFirstLine = ref(false);
 const farmFilter = ref('all');
 const statusFilter = ref('all');
-const budgetFarmId = ref(props.farms[0]?.id ? String(props.farms[0].id) : '');
+const budgetFarmId = ref(String(props.farmFilters[0]?.id ?? ''));
 const budgetCycleId = ref('');
 const budgetStatus = ref('draft');
 const budgetNotes = ref('');
@@ -102,7 +103,7 @@ const savedInactiveCategory = computed(() => {
     if (
         line?.expenseCategoryId &&
         line.expenseCategoryName &&
-        !props.categories.some(
+        !props.categories?.some(
             (category) => category.id === line.expenseCategoryId,
         )
     ) {
@@ -113,7 +114,7 @@ const savedInactiveCategory = computed(() => {
 });
 
 const selectedFarm = computed(() =>
-    props.farms.find((farm) => String(farm.id) === budgetFarmId.value),
+    props.farms?.find((farm) => String(farm.id) === budgetFarmId.value),
 );
 
 const selectedBudget = computed(() =>
@@ -244,7 +245,7 @@ watch(
                     v-if="
                         permissions.canManageFinance &&
                         currentTeamSlug &&
-                        farms.length > 0
+                        farmFilters.length > 0
                     "
                     type="button"
                     class="bg-white text-[#1b4d3e] hover:bg-emerald-50"
@@ -290,7 +291,7 @@ watch(
             >
                 <option value="all">All farms</option>
                 <option
-                    v-for="farm in farms"
+                    v-for="farm in farmFilters"
                     :key="farm.id"
                     :value="String(farm.id)"
                 >
@@ -463,8 +464,17 @@ watch(
             wide
             @update:open="budgetDrawerOpen = $event"
         >
+            <p
+                v-if="!farms || !categories"
+                role="status"
+                class="text-sm text-muted-foreground"
+            >
+                Loading budget form…
+            </p>
             <Form
-                v-if="currentTeamSlug && (editingBudget || farms.length > 0)"
+                v-else-if="
+                    currentTeamSlug && (editingBudget || farms.length > 0)
+                "
                 :key="formKeys.budget"
                 v-bind="
                     editingBudget
@@ -658,8 +668,15 @@ watch(
             "
             @update:open="lineDrawerOpen = $event"
         >
+            <p
+                v-if="!categories"
+                role="status"
+                class="text-sm text-muted-foreground"
+            >
+                Loading budget categories…
+            </p>
             <Form
-                v-if="selectedBudget && currentTeamSlug"
+                v-else-if="selectedBudget && currentTeamSlug"
                 :key="formKeys.line"
                 v-bind="
                     editingLine
