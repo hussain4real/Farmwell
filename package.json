@@ -4,13 +4,14 @@
     "type": "module",
     "scripts": {
         "build": "vite build",
+        "build:homepage": "php artisan wayfinder:generate --with-form --no-interaction && node .github/scripts/build-homepage.mjs",
         "build:ssr": "vite build && vite build --ssr",
         "dev": "vite",
         "format": "prettier --write resources/",
         "format:check": "prettier --check resources/",
         "lint": "eslint . --fix",
         "lint:check": "eslint .",
-        "test:client": "node --experimental-strip-types --test tests/sidebar-hydration.test.mjs tests/navigation-branding.test.mjs tests/investor-agreement-terms.test.mjs tests/cloudflare-worker.test.mjs tests/currency.test.mjs tests/phone-number.test.mjs tests/staging-alerts.test.mjs tests/install-app.test.mjs tests/production-warmup.test.mjs tests/offline-log-queue.test.mjs tests/notification-worker.test.mjs",
+        "test:client": "npm run build:homepage && node --experimental-strip-types --test tests/sidebar-hydration.test.mjs tests/navigation-branding.test.mjs tests/investor-agreement-terms.test.mjs tests/cloudflare-worker.test.mjs tests/currency.test.mjs tests/phone-number.test.mjs tests/staging-alerts.test.mjs tests/install-app.test.mjs tests/production-warmup.test.mjs tests/offline-log-queue.test.mjs tests/notification-worker.test.mjs",
         "types:check": "vue-tsc --noEmit"
     },
     "devDependencies": {
