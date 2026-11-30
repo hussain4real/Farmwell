@@ -206,7 +206,7 @@ class BuildFinancePageData
     private function budgetsQuery(Team $team): Collection
     {
         return $team->budgets()
-            ->with(['farm', 'productionCycle', 'lines.expenseCategory'])
+            ->with(['farm', 'productionCycle', 'lines' => fn ($lines) => $lines->chaperone('budget')->with('expenseCategory')])
             ->latest()
             ->get();
     }

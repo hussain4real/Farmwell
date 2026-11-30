@@ -35,8 +35,17 @@ import type {
 type Props = {
     currency: string;
     permissions: FarmOperationPermissions;
-    farms: Farm[];
-    commodities: Commodity[];
+    farms: (Pick<Farm, 'id' | 'name'> & {
+        productionUnits: Pick<
+            NonNullable<Farm['productionUnits']>[number],
+            'id' | 'name'
+        >[];
+        productionCycles: Pick<
+            NonNullable<Farm['productionCycles']>[number],
+            'id' | 'name'
+        >[];
+    })[];
+    commodities: Pick<Commodity, 'id' | 'name'>[];
     latestActivities: FarmActivity[];
     options: Pick<
         FarmOperationOptions,
