@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Models\Team;
+use App\Services\InfobipVerification;
 use App\Support\PilotPhone;
 use Closure;
 use Illuminate\Http\Request;
@@ -16,7 +17,11 @@ class EnsurePilotPhoneAccess
             return $next($request);
         }
         if (config('services.phone_login.full_workspace')) {
-            return $request->routeIs('home') ? to_route('login') : $next($request);
+            if (! $request->routeIs('home')) {
+                return $next($request);
+            }
+
+            return to_route($request->user() === null && InfobipVerification::enabled() ? 'phone-login.show' : 'login');
         }
 
         if ($request->routeIs('home', 'login')) {

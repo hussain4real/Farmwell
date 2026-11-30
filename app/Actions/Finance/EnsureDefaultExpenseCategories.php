@@ -29,11 +29,19 @@ class EnsureDefaultExpenseCategories
 
     public function handle(Team $team): void
     {
+        $slugs = array_map(Str::slug(...), self::Defaults);
+        $existing = $team->expenseCategories()->whereIn('slug', $slugs)->pluck('slug')->flip();
+
         foreach (self::Defaults as $index => $name) {
+            $slug = $slugs[$index];
+            if ($existing->has($slug)) {
+                continue;
+            }
+
             ExpenseCategory::query()->firstOrCreate(
                 [
                     'team_id' => $team->id,
-                    'slug' => Str::slug($name),
+                    'slug' => $slug,
                 ],
                 [
                     'name' => Str::title($name),

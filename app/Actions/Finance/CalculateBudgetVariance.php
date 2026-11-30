@@ -11,6 +11,7 @@ use App\Models\ProductionCycle;
 use App\Models\Team;
 use App\Support\Money;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
 
 class CalculateBudgetVariance
 {
@@ -22,8 +23,16 @@ class CalculateBudgetVariance
     public function handle(Team $team, ?Farm $farm = null, ?ProductionCycle $cycle = null): array
     {
         $currency = $this->resolveTeamFinanceCurrency->handle($team);
-        $budgetedMinor = $this->budgetLineQuery($team, $farm, $cycle, $currency)->sum('planned_amount_minor');
-        $spentMinor = $this->expenseQuery($team, $farm, $cycle, $currency)->sum('amount_minor');
+        $budgetedByCategory = $this->budgetLineQuery($team, $farm, $cycle, $currency)
+            ->selectRaw('expense_category_id, SUM(planned_amount_minor) AS total_minor')
+            ->groupBy('expense_category_id')
+            ->pluck('total_minor', 'expense_category_id');
+        $spentByCategory = $this->expenseQuery($team, $farm, $cycle, $currency)
+            ->selectRaw('expense_category_id, SUM(amount_minor) AS total_minor')
+            ->groupBy('expense_category_id')
+            ->pluck('total_minor', 'expense_category_id');
+        $budgetedMinor = (int) $budgetedByCategory->sum();
+        $spentMinor = (int) $spentByCategory->sum();
         $varianceMinor = $budgetedMinor - $spentMinor;
 
         return [
@@ -35,28 +44,26 @@ class CalculateBudgetVariance
             'spent' => Money::toDecimal((int) $spentMinor),
             'balance' => Money::toDecimal(max(0, (int) $varianceMinor)),
             'variance' => Money::toDecimal((int) $varianceMinor),
-            'byCategory' => $this->byCategory($team, $farm, $cycle, $currency),
+            'byCategory' => $this->byCategory($team, $budgetedByCategory, $spentByCategory),
         ];
     }
 
     /**
+     * @param  Collection<array-key, mixed>  $budgetedByCategory
+     * @param  Collection<array-key, mixed>  $spentByCategory
      * @return array<int, array<string, mixed>>
      */
-    private function byCategory(Team $team, ?Farm $farm, ?ProductionCycle $cycle, string $currency): array
+    private function byCategory(Team $team, Collection $budgetedByCategory, Collection $spentByCategory): array
     {
         return ExpenseCategory::query()
             ->where('team_id', $team->id)
             ->orderBy('sort_order')
             ->orderBy('name')
             ->get()
-            ->map(function (ExpenseCategory $category) use ($team, $farm, $cycle, $currency): array {
-                $budgetedMinor = $this->budgetLineQuery($team, $farm, $cycle, $currency)
-                    ->where('expense_category_id', $category->id)
-                    ->sum('planned_amount_minor');
-                $spentMinor = $this->expenseQuery($team, $farm, $cycle, $currency)
-                    ->where('expense_category_id', $category->id)
-                    ->sum('amount_minor');
-                $varianceMinor = (int) $budgetedMinor - (int) $spentMinor;
+            ->map(function (ExpenseCategory $category) use ($budgetedByCategory, $spentByCategory): array {
+                $budgetedMinor = (int) $budgetedByCategory->get($category->id, 0);
+                $spentMinor = (int) $spentByCategory->get($category->id, 0);
+                $varianceMinor = $budgetedMinor - $spentMinor;
 
                 return [
                     'categoryId' => $category->id,
