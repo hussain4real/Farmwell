@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import type { FormComponentRef } from '@inertiajs/core';
 import { Form, Head, Link, usePage } from '@inertiajs/vue3';
 import { ClipboardList, Download, Plus } from 'lucide-vue-next';
-import { computed, ref, watch } from 'vue';
+import { computed, ref, useTemplateRef, watch } from 'vue';
 import EmptyState from '@/components/farm/EmptyState.vue';
 import EvidenceGallery from '@/components/farm/EvidenceGallery.vue';
 import PageHero from '@/components/farm/PageHero.vue';
@@ -93,6 +94,7 @@ const activityCommodityId = ref(
 const activityStatus = ref('completed');
 const activityEvidenceVisibility = ref('private');
 const formKey = ref(0);
+const activityForm = useTemplateRef<FormComponentRef>('activityForm');
 
 const selectedActivityFarm = computed(() =>
     props.farms.find((farm) => String(farm.id) === activityFarmId.value),
@@ -331,10 +333,12 @@ watch(activityFarmId, () => {
         >
             <Form
                 v-if="farms.length > 0 && currentTeamSlug"
+                id="field-diary-activity-form"
+                ref="activityForm"
                 :key="formKey"
                 v-bind="storeFarmActivity.form(currentTeamSlug)"
                 class="grid gap-4 sm:grid-cols-2"
-                v-slot="{ errors, processing, progress }"
+                v-slot="{ errors }"
                 @success="bumpFormKey"
             >
                 <div class="grid gap-1.5">
@@ -387,6 +391,19 @@ watch(activityFarmId, () => {
                         </SelectContent>
                     </Select>
                 </div>
+                <div class="grid gap-1.5 sm:col-span-2">
+                    <Label for="activity-description">Description</Label>
+                    <textarea
+                        id="activity-description"
+                        name="description"
+                        class="min-h-24 rounded-md border bg-background px-3 py-2 text-base md:text-sm"
+                        required
+                    />
+                    <InputError :message="errors.description" />
+                </div>
+                <h3 class="border-t pt-4 text-sm font-medium sm:col-span-2">
+                    Optional details
+                </h3>
                 <div class="grid gap-1.5">
                     <Label for="activity-unit">Production unit</Label>
                     <select
@@ -457,16 +474,6 @@ watch(activityFarmId, () => {
                     <Label for="activity-next">Next activity</Label>
                     <Input id="activity-next" name="next_activity" />
                 </div>
-                <div class="grid gap-1.5 sm:col-span-2">
-                    <Label for="activity-description">Description</Label>
-                    <textarea
-                        id="activity-description"
-                        name="description"
-                        class="min-h-24 rounded-md border bg-background px-3 py-2 text-sm"
-                        required
-                    />
-                    <InputError :message="errors.description" />
-                </div>
                 <div v-if="investorMode" class="grid gap-1.5 sm:col-span-2">
                     <Label for="activity-summary">Investor-safe summary</Label>
                     <Input id="activity-summary" name="investor_safe_summary" />
@@ -512,18 +519,28 @@ watch(activityFarmId, () => {
                     name="evidence_visibility"
                     value="private"
                 />
-                <progress
-                    v-if="progress"
-                    :value="progress.percentage"
-                    max="100"
-                    class="h-2 w-full sm:col-span-2"
-                />
-                <div class="sm:col-span-2">
-                    <Button type="submit" :disabled="processing">
-                        Record activity
-                    </Button>
-                </div>
             </Form>
+            <template v-if="farms.length > 0 && currentTeamSlug" #footer>
+                <progress
+                    v-if="activityForm?.progress"
+                    :value="activityForm.progress.percentage"
+                    max="100"
+                    aria-label="Uploading evidence"
+                    class="h-2 w-full"
+                />
+                <Button
+                    type="submit"
+                    form="field-diary-activity-form"
+                    class="min-h-11 w-full sm:w-auto sm:justify-self-end"
+                    :disabled="!activityForm || activityForm.processing"
+                >
+                    {{
+                        activityForm?.processing
+                            ? 'Recording…'
+                            : 'Record activity'
+                    }}
+                </Button>
+            </template>
         </SlideOverForm>
     </div>
 </template>

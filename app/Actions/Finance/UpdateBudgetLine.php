@@ -1,0 +1,32 @@
+<?php
+
+namespace App\Actions\Finance;
+
+use App\Actions\Audit\RecordAuditEvent;
+use App\Models\Budget;
+use App\Models\Team;
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+
+class UpdateBudgetLine
+{
+    public function __construct(private RecordAuditEvent $recordAuditEvent) {}
+
+    /** @param array<string, mixed> $attributes */
+    public function handle(Team $team, User $actor, Budget $budget, int $lineId, array $attributes): void
+    {
+        DB::transaction(function () use ($team, $actor, $budget, $lineId, $attributes): void {
+            $line = $budget->lines()->where('team_id', $team->id)->lockForUpdate()->findOrFail($lineId);
+            $line->fill($attributes);
+            $changes = $line->getDirty();
+            if ($changes === []) {
+                return;
+            }
+
+            $previous = array_intersect_key($line->getRawOriginal(), $changes);
+            $line->save();
+
+            $this->recordAuditEvent->handle($team, $actor, 'budget_line.updated', $line, $previous, $changes);
+        });
+    }
+}

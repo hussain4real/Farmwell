@@ -31,12 +31,12 @@ class StoreBudgetRequest extends FormRequest
             'name' => ['required', 'string', 'max:255'],
             'status' => ['sometimes', 'filled', Rule::enum(BudgetStatus::class)],
             'period_start_on' => ['nullable', 'date'],
-            'period_end_on' => ['nullable', 'date', 'after_or_equal:period_start_on'],
+            'period_end_on' => ['nullable', 'date', Rule::when($this->filled('period_start_on'), ['after_or_equal:period_start_on'])],
             'notes' => ['nullable', 'string', 'max:4000'],
             'lines' => ['nullable', 'array', 'max:20'],
             'lines.*.expense_category_id' => ['nullable', 'integer', $this->categoryRule()],
             'lines.*.description' => ['required_with:lines', 'string', 'max:255'],
-            'lines.*.planned_amount' => ['required_with:lines', 'numeric', 'min:0', 'regex:/^\d+(\.\d{1,2})?$/'],
+            'lines.*.planned_amount' => ['required_with:lines', 'numeric', 'min:0', 'max:'.Money::toDecimal(PHP_INT_MAX), 'regex:/^\d+(\.\d{1,2})?$/D'],
             'lines.*.sort_order' => ['nullable', 'integer', 'min:0', 'max:500'],
         ];
     }

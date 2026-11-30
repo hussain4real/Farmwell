@@ -40,6 +40,7 @@ use App\Models\InvestorAgreement;
 use App\Models\ProductionCycle;
 use App\Models\ProductionLog;
 use App\Models\Team;
+use App\Models\TeamSetting;
 use App\Models\User;
 use App\Models\WorkspaceNotification;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
@@ -514,18 +515,28 @@ test('assistant streams messages, handles pending approvals, isolates conversati
     $owner = attachTeamMember($team, TeamRole::Owner);
     $otherMember = attachTeamMember($team, TeamRole::Operator);
     $outsider = attachTeamMember($otherTeam, TeamRole::Owner);
+    $farm = Farm::factory()->for($team)->create(['name' => 'Naivasha Horticulture Farm']);
+    $category = ExpenseCategory::factory()->for($team)->create(['name' => 'Fertilizer']);
+    $foreignFarm = Farm::factory()->for($otherTeam)->create(['name' => 'Another Workspace Farm']);
+    $foreignCategory = ExpenseCategory::factory()->for($otherTeam)->create(['name' => 'Another Workspace Category']);
+    TeamSetting::query()->create([
+        'team_id' => $team->id,
+        'setting_group' => 'finance',
+        'setting_key' => 'default_currency',
+        'value' => ['currency' => 'KES'],
+    ]);
 
     $pendingApproval = new PendingApproval(
         id: 'call_expense_1',
         tool: 'RecordExpenseTool',
-        arguments: ['farm_id' => 1, 'amount' => '5000.00', 'description' => 'Layer feed'],
-        reason: 'Record expense of 5000.00: Layer feed',
+        arguments: ['farm_id' => $farm->id, 'expense_category_id' => $category->id, 'amount' => '8500.00', 'description' => 'Fertilizer'],
+        reason: 'Record expense of 8500.00: Fertilizer',
     );
 
     $pendingApprovalEdit = new PendingApproval(
         id: 'call_expense_2',
         tool: 'RecordExpenseTool',
-        arguments: ['farm_id' => 1, 'amount' => '5000.00', 'description' => 'Layer feed'],
+        arguments: ['farm_id' => $foreignFarm->id, 'expense_category_id' => $foreignCategory->id, 'amount' => '5000.00', 'description' => 'Layer feed'],
         reason: 'Record expense of 5000.00: Layer feed',
     );
     $pendingApprovalReject = new PendingApproval(
@@ -557,6 +568,12 @@ test('assistant streams messages, handles pending approvals, isolates conversati
 
     expect($approvalEvent)->not->toBeNull()
         ->and($approvalEvent['approvals'][0]['id'])->toBe('call_expense_1')
+        ->and($approvalEvent['approvals'][0]['arguments'])->toBe($pendingApproval->arguments)
+        ->and($approvalEvent['approvals'][0]['fieldOptions'])->toBe([
+            'farm_id' => [['id' => $farm->id, 'name' => 'Naivasha Horticulture Farm']],
+            'expense_category_id' => [['id' => $category->id, 'name' => 'Fertilizer']],
+        ])
+        ->and($approvalEvent['approvals'][0]['amountCurrency'])->toBe('KES')
         ->and($conversationEvent['conversation_id'])->toBeString();
 
     $conversationId = $conversationEvent['conversation_id'];
@@ -566,13 +583,13 @@ test('assistant streams messages, handles pending approvals, isolates conversati
         'conversation_id' => $conversationId,
         'message' => 'What else?',
     ])->assertStatus(409)
-        ->assertJsonPath('pendingApprovals.0.id', 'call_expense_1');
+        ->assertJsonPath('pendingApprovals.0.fieldOptions.farm_id.0.name', 'Naivasha Horticulture Farm');
 
     // History returns messages & pending approval
     $this->getJson(route('assistant.index', ['current_team' => $team, 'conversation_id' => $conversationId]))
         ->assertOk()
         ->assertJsonPath('activeConversationId', $conversationId)
-        ->assertJsonPath('pendingApprovals.0.id', 'call_expense_1');
+        ->assertJsonPath('pendingApprovals.0.fieldOptions.expense_category_id.0.name', 'Fertilizer');
 
     // Cross-member in same team & outsider in other team both get 404
     $this->actingAs($otherMember)
@@ -601,7 +618,9 @@ test('assistant streams messages, handles pending approvals, isolates conversati
             'message' => 'Edit expense test',
         ])->assertOk(),
     );
-    expect(collect($editPending)->firstWhere('type', 'tool_approval_request')['approvals'][0]['id'])->toBe('call_expense_2');
+    $editApproval = collect($editPending)->firstWhere('type', 'tool_approval_request')['approvals'][0];
+    expect($editApproval['id'])->toBe('call_expense_2')
+        ->and($editApproval['fieldOptions'])->toBe($approvalEvent['approvals'][0]['fieldOptions']);
 
     $editStream = $this->postJson(route('assistant.approvals.store', [$team, $conversationId]), [
         'decisions' => ['call_expense_2' => ['action' => 'edit', 'arguments' => ['amount' => '6000.00']]],
@@ -690,8 +709,9 @@ test('assistant streams messages, handles pending approvals, isolates conversati
     $mismatchStream = $this->postJson(route('assistant.messages.store', $team), [
         'message' => 'Trigger mismatch',
     ])->assertOk();
-    expect(collect(parseSsePayloads($mismatchStream))->firstWhere('type', 'approval_mismatch')['message'])
-        ->toBe('Approvals expired');
+    $mismatch = collect(parseSsePayloads($mismatchStream))->firstWhere('type', 'approval_mismatch');
+    expect($mismatch['message'])->toBe('Approvals expired')
+        ->and($mismatch['approvals'][0]['fieldOptions'])->toBe($approvalEvent['approvals'][0]['fieldOptions']);
 
     FarmwellAssistant::fake([
         fn () => throw new RuntimeException('Upstream error'),

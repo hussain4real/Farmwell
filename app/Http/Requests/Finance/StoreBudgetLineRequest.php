@@ -29,8 +29,8 @@ class StoreBudgetLineRequest extends FormRequest
         return [
             'expense_category_id' => ['nullable', 'integer', $this->categoryRule()],
             'description' => ['required', 'string', 'max:255'],
-            'planned_amount' => ['required', 'numeric', 'min:0', 'regex:/^\d+(\.\d{1,2})?$/'],
-            'sort_order' => ['nullable', 'integer', 'min:0', 'max:500'],
+            'planned_amount' => ['required', 'numeric', 'min:0', 'max:'.Money::toDecimal(PHP_INT_MAX), 'regex:/^\d+(\.\d{1,2})?$/D'],
+            'sort_order' => ['sometimes', 'required', 'integer', 'min:0', 'max:500'],
         ];
     }
 
@@ -40,10 +40,8 @@ class StoreBudgetLineRequest extends FormRequest
     public function lineAttributes(): array
     {
         return [
-            'expense_category_id' => $this->validated('expense_category_id'),
-            'description' => $this->validated('description'),
+            ...$this->safe()->only(['expense_category_id', 'description', 'sort_order']),
             'planned_amount_minor' => Money::toMinorUnit((string) $this->validated('planned_amount')),
-            'sort_order' => $this->validated('sort_order', 0),
         ];
     }
 }
