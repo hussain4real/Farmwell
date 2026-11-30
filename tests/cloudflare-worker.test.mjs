@@ -22,6 +22,80 @@ const FarmwellWeb = vm.runInNewContext(`${source}\nFarmwellWeb;`, {
     scheduler: { wait: async () => {} },
 });
 
+const homepageWorker = vm.runInNewContext(
+    (await readFile(new URL('../cloudflare-homepage.js', import.meta.url), 'utf8'))
+        .replace("import homepage from './.wrangler/homepage/index.html';", '')
+        .replace('export default {', 'const worker = {') + '\nworker;',
+    {
+        homepage: await readFile(
+            new URL('../.wrangler/homepage/index.html', import.meta.url),
+            'utf8',
+        ),
+        Response,
+        URL,
+    },
+);
+
+test('the public homepage serves farm information and account links without redirecting', async () => {
+    const response = homepageWorker.fetch(
+        new Request('https://farmwell.app/?utm_source=whatsapp'),
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+    const html = await response.text();
+    assert.match(html, /Run your entire farm from stocking or planting/);
+    assert.match(html, /href="https:\/\/app\.farmwell\.app\/login\/phone"/);
+    assert.match(html, /href="https:\/\/app\.farmwell\.app\/register"/);
+});
+
+test('the public homepage accepts HEAD and rejects writes', () => {
+    const head = homepageWorker.fetch(
+        new Request('https://farmwell.app/', { method: 'HEAD' }),
+    );
+    const post = homepageWorker.fetch(
+        new Request('https://farmwell.app/login/phone', { method: 'POST' }),
+    );
+
+    assert.equal(head.status, 200);
+    assert.equal(head.body, null);
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get('allow'), 'GET, HEAD');
+});
+
+test('the recovery link serves the homepage and clears only its browser cache', async () => {
+    const recovery = homepageWorker.fetch(
+        new Request('https://farmwell.app/?refresh-homepage=1'),
+    );
+    const regular = homepageWorker.fetch(new Request('https://farmwell.app/'));
+
+    assert.equal(recovery.status, 200);
+    assert.equal(recovery.headers.get('clear-site-data'), '"cache"');
+    assert.equal(recovery.headers.get('cache-control'), 'no-store');
+    assert.match(await recovery.text(), /Run your entire farm from stocking or planting/);
+    assert.equal(regular.headers.has('clear-site-data'), false);
+});
+
+test('www and HTTP homepage visits redirect to the HTTPS apex with their query', () => {
+    for (const address of ['https://www.farmwell.app', 'http://farmwell.app']) {
+        const response = homepageWorker.fetch(new Request(`${address}/?utm_source=share`));
+
+        assert.equal(response.status, 302);
+        assert.equal(response.headers.get('location'), 'https://farmwell.app/?utm_source=share');
+    }
+});
+
+test('app links on either public hostname preserve the path and query', () => {
+    for (const hostname of ['farmwell.app', 'www.farmwell.app']) {
+        const response = homepageWorker.fetch(
+            new Request(`https://${hostname}/login?method=email`),
+        );
+
+        assert.equal(response.status, 302);
+        assert.equal(response.headers.get('location'), 'https://app.farmwell.app/login?method=email');
+    }
+});
+
 function queueStorage() {
     const values = new Map();
 

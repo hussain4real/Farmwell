@@ -14,8 +14,20 @@ import { computed, onMounted } from 'vue';
 import { isStandaloneApp } from '@/lib/installApp';
 import { dashboard, login, register } from '@/routes';
 import { index as investorPortal } from '@/routes/investor-portal';
+import { show as phoneLogin } from '@/routes/phone-login';
 
+const props = defineProps<{ publicAppOrigin?: string }>();
 const page = usePage();
+const loginUrl = computed(() =>
+    props.publicAppOrigin
+        ? new URL(phoneLogin.url(), props.publicAppOrigin).href
+        : login.url(),
+);
+const registerUrl = computed(() =>
+    props.publicAppOrigin
+        ? new URL(register.url(), props.publicAppOrigin).href
+        : register.url(),
+);
 const homeUrl = computed(() => {
     const team = page.props.currentTeam;
 
@@ -115,13 +127,13 @@ const enterprises = [
                 </Link>
                 <template v-else>
                     <Link
-                        :href="login()"
+                        :href="loginUrl"
                         class="rounded-lg px-4 py-2.5 hover:bg-accent"
                     >
                         Log in
                     </Link>
                     <Link
-                        :href="register()"
+                        :href="registerUrl"
                         class="rounded-lg bg-[#1b4d3e] px-4 py-2.5 text-white transition-colors hover:bg-[#256652]"
                     >
                         Start your farm
@@ -157,7 +169,7 @@ const enterprises = [
                     <div class="flex flex-wrap gap-3">
                         <Link
                             :href="
-                                $page.props.auth.user ? homeUrl : register().url
+                                $page.props.auth.user ? homeUrl : registerUrl
                             "
                             class="inline-flex items-center gap-2 rounded-lg bg-[#1b4d3e] px-5 py-3 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#256652]"
                         >
@@ -170,7 +182,7 @@ const enterprises = [
                         </Link>
                         <Link
                             v-if="!$page.props.auth.user"
-                            :href="login()"
+                            :href="loginUrl"
                             class="inline-flex items-center rounded-lg border bg-card px-5 py-3 text-sm font-semibold hover:bg-accent"
                         >
                             Log in
