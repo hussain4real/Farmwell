@@ -500,6 +500,46 @@ test('lowering a budget below existing spending requests investor review when an
     ]);
 });
 
+test('a budget cut requests a fresh decision only when the increased overrun exceeds the reviewed amount', function (ApprovalRequestStatus $decision) {
+    $budget = Budget::factory()->for($this->team)->for($this->farm)->create();
+    $line = BudgetLine::factory()->for($budget)->create(['planned_amount_minor' => 20_000]);
+    $expense = app(RecordExpense::class)->handle($this->team, $this->owner, [
+        'farm_id' => $this->farm->id,
+        'budget_id' => $budget->id,
+        'budget_line_id' => $line->id,
+        'expense_category_id' => $line->expense_category_id,
+        'investor_agreement_id' => $this->agreement->id,
+        'amount_minor' => 15_000,
+        'description' => 'Materials for irrigation',
+        'incurred_on' => '2026-10-15',
+        'investor_visibility_status' => InvestorVisibilityStatus::Approved->value,
+    ]);
+    $updateUrl = route('finance.budget-lines.update', [$this->team, $budget, $line]);
+    $lineInput = ['description' => $line->description, 'expense_category_id' => $line->expense_category_id];
+
+    $this->actingAs($this->owner)->patch($updateUrl, [...$lineInput, 'planned_amount' => '100.00'])->assertRedirect()->assertSessionHasNoErrors();
+    $original = $expense->approvalRequests()->sole();
+    $decisionUrl = route('investors.approvals.decisions.store', [$this->team, $original]);
+    $this->actingAs($this->investor)->post($decisionUrl, [
+        'status' => $decision->value, 'review_token' => $original->reviewToken(),
+    ])->assertRedirect()->assertSessionHasNoErrors();
+
+    $this->actingAs($this->owner)->patch($updateUrl, [...$lineInput, 'planned_amount' => '125.00'])->assertRedirect()->assertSessionHasNoErrors();
+    $this->patch($updateUrl, [...$lineInput, 'planned_amount' => '110.00'])->assertRedirect()->assertSessionHasNoErrors();
+    expect($expense->approvalRequests()->sole()->status)->toBe($decision);
+
+    $this->patch($updateUrl, [...$lineInput, 'planned_amount' => '50.00'])->assertRedirect()->assertSessionHasNoErrors();
+
+    $fresh = $expense->approvalRequests()->where('status', ApprovalRequestStatus::Pending)->sole();
+    expect($fresh->requested_amount_minor)->toBe(10_000)
+        ->and($expense->fresh()->investor_visibility_status)->toBe(InvestorVisibilityStatus::PendingApproval)
+        ->and($original->fresh()->status)->toBe($decision)
+        ->and($original->fresh()->requested_amount_minor)->toBe(5_000);
+    $this->assertDatabaseHas('workspace_notifications', [
+        'kind' => 'approval.created', 'subject_id' => $fresh->id, 'user_id' => $this->investor->id,
+    ]);
+})->with([ApprovalRequestStatus::Approved, ApprovalRequestStatus::Rejected]);
+
 test('clearing a budget overrun restores the related expense visibility from its remaining approvals or original sharing choice', function (
     InvestorVisibilityStatus $recordedVisibility,
     ?ApprovalRequestStatus $remainingApproval,
