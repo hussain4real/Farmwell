@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { router, usePage } from '@inertiajs/vue3';
+import { useMounted, useStorage } from '@vueuse/core';
 import {
     AlertCircle,
     Check,
@@ -10,9 +11,10 @@ import {
     Send,
     Sparkles,
     Trash2,
+    X,
     XCircle,
 } from 'lucide-vue-next';
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
 import AssistantApprovalCard from '@/components/assistant/AssistantApprovalCard.vue';
 import type {
     AssistantApprovalDecision,
@@ -23,7 +25,7 @@ import type { AssistantInputForm } from '@/components/assistant/AssistantInputCa
 import AssistantMessageContent from '@/components/assistant/AssistantMessageContent.vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import {
     Select,
     SelectContent,
@@ -37,9 +39,11 @@ import {
     SheetDescription,
     SheetHeader,
     SheetTitle,
+    SheetTrigger,
 } from '@/components/ui/sheet';
 import { useAssistantApprovalDecisions } from '@/composables/useAssistantApprovalDecisions';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
+import { cn } from '@/lib/utils';
 import assistant from '@/routes/assistant';
 import assistantApprovals from '@/routes/assistant/approvals';
 import assistantConversations from '@/routes/assistant/conversations';
@@ -87,6 +91,15 @@ const canUseAssistant = computed(
 );
 
 const open = ref(false);
+const mounted = useMounted();
+const showFloatingShortcut = useStorage(
+    'farmwell:assistant-floating-shortcut',
+    true,
+    undefined,
+    { initOnMounted: true },
+);
+const headerLauncher = useTemplateRef<HTMLButtonElement>('headerLauncher');
+let dialogOpener: HTMLButtonElement | null = null;
 const loadingHistory = ref(false);
 const streaming = ref(false);
 const deleting = ref(false);
@@ -697,32 +710,70 @@ function handleComposerKeydown(event: KeyboardEvent): void {
         void sendPrompt();
     }
 }
+
+function rememberLauncher(event: MouseEvent): void {
+    if (event.currentTarget instanceof HTMLButtonElement) {
+        dialogOpener = event.currentTarget;
+    }
+}
+
+function openFromFloatingShortcut(event: MouseEvent): void {
+    rememberLauncher(event);
+    open.value = true;
+}
+
+function restoreLauncherFocus(event: Event): void {
+    const launcher = dialogOpener?.isConnected
+        ? dialogOpener
+        : headerLauncher.value;
+    dialogOpener = null;
+
+    if (launcher) {
+        event.preventDefault();
+        launcher.focus({ preventScroll: true });
+    }
+}
+
+async function dismissFloatingShortcut(): Promise<void> {
+    showFloatingShortcut.value = false;
+    await nextTick();
+    headerLauncher.value?.focus({ preventScroll: true });
+}
 </script>
 
 <template>
-    <div v-if="canUseAssistant" data-slot="farmwell-assistant">
-        <Button
-            type="button"
-            size="lg"
-            class="fixed right-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-40 gap-2 rounded-full shadow-lg md:right-6 md:bottom-6"
-            data-testid="open-farmwell-assistant"
-            @click="open = true"
-        >
-            <Sparkles class="size-4" />
-            <span>Ask Farmwell</span>
-            <Badge
-                v-if="pendingApprovals.length > 0"
-                variant="secondary"
-                class="ml-0.5 size-5 justify-center rounded-full p-0 text-[11px]"
-            >
-                {{ pendingApprovals.length }}
-            </Badge>
-        </Button>
-
+    <div v-if="canUseAssistant" class="shrink-0" data-slot="farmwell-assistant">
         <Sheet v-model:open="open">
+            <SheetTrigger as-child>
+                <button
+                    ref="headerLauncher"
+                    type="button"
+                    aria-label="Ask Farmwell"
+                    title="Ask Farmwell"
+                    :class="
+                        cn(
+                            buttonVariants({ variant: 'ghost', size: 'sm' }),
+                            'relative min-h-11 min-w-11 gap-1.5 px-2 md:min-h-9',
+                        )
+                    "
+                    data-testid="open-farmwell-assistant"
+                    @click="rememberLauncher"
+                >
+                    <Sparkles class="size-4" aria-hidden="true" />
+                    <span>Ask</span>
+                    <Badge
+                        v-if="pendingApprovals.length > 0"
+                        class="absolute -top-0.5 -right-0.5 min-w-4 justify-center rounded-full px-1 py-0 text-[10px]"
+                        aria-hidden="true"
+                    >
+                        {{ pendingApprovals.length }}
+                    </Badge>
+                </button>
+            </SheetTrigger>
             <SheetContent
                 side="right"
                 class="flex h-full w-full flex-col gap-0 p-0 sm:max-w-lg"
+                @close-auto-focus="restoreLauncherFocus"
             >
                 <SheetHeader
                     class="border-b border-border/80 bg-linear-to-b from-primary/[0.07] to-transparent px-4 py-3.5 pr-12"
@@ -805,6 +856,20 @@ function handleComposerKeydown(event: KeyboardEvent): void {
                             </SelectContent>
                         </Select>
                     </div>
+                    <Button
+                        v-if="mounted"
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        class="mt-2 self-start text-xs text-muted-foreground"
+                        @click="showFloatingShortcut = !showFloatingShortcut"
+                    >
+                        {{
+                            showFloatingShortcut
+                                ? 'Hide floating shortcut'
+                                : 'Show floating shortcut'
+                        }}
+                    </Button>
                 </SheetHeader>
 
                 <div
@@ -1061,5 +1126,49 @@ function handleComposerKeydown(event: KeyboardEvent): void {
                 </form>
             </SheetContent>
         </Sheet>
+        <Teleport v-if="mounted && showFloatingShortcut" to="body">
+            <div
+                class="farmwell-assistant-floating fixed right-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-40 flex items-center gap-1.5 md:right-6 md:bottom-6"
+            >
+                <Button
+                    type="button"
+                    size="lg"
+                    class="min-h-11 rounded-full shadow-lg"
+                    aria-label="Ask Farmwell"
+                    aria-haspopup="dialog"
+                    :aria-expanded="open"
+                    data-testid="open-floating-farmwell-assistant"
+                    @click="openFromFloatingShortcut"
+                >
+                    <Sparkles class="size-4" aria-hidden="true" />
+                    <span>Ask Farmwell</span>
+                    <Badge
+                        v-if="pendingApprovals.length > 0"
+                        variant="secondary"
+                        class="ml-0.5 size-5 justify-center rounded-full p-0 text-[11px]"
+                        aria-hidden="true"
+                    >
+                        {{ pendingApprovals.length }}
+                    </Badge>
+                </Button>
+                <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    class="size-11 rounded-full shadow-lg"
+                    aria-label="Hide floating Ask Farmwell shortcut"
+                    @click="dismissFloatingShortcut"
+                >
+                    <X class="size-4" aria-hidden="true" />
+                </Button>
+            </div>
+        </Teleport>
     </div>
 </template>
+
+<style>
+body:has(:focus-visible) .farmwell-assistant-floating:not(:focus-within) {
+    pointer-events: none;
+    opacity: 0;
+}
+</style>

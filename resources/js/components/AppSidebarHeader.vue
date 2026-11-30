@@ -24,6 +24,7 @@ withDefaults(
                 <Breadcrumbs :breadcrumbs="breadcrumbs" />
             </template>
         </div>
+        <slot name="actions" />
         <NotificationBell />
     </header>
 </template>

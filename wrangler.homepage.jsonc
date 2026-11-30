@@ -1,0 +1,15 @@
+{
+    "name": "farmwell-homepage",
+    "main": "cloudflare-homepage.js",
+    "compatibility_date": "2026-11-30",
+    "workers_dev": false,
+    "preview_urls": false,
+    "build": { "command": "npm run build:homepage", "watch_dir": ["resources/css", "resources/fonts", "resources/js/pages"] },
+    "routes": [
+        { "pattern": "farmwell.app/*", "zone_name": "farmwell.app" },
+        { "pattern": "www.farmwell.app/*", "zone_name": "farmwell.app" }
+    ],
+    "rules": [
+        { "type": "Text", "globs": ["**/*.html"], "fallthrough": true }
+    ]
+}

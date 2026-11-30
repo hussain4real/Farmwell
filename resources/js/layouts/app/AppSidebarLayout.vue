@@ -27,14 +27,17 @@ withDefaults(defineProps<Props>(), {
             variant="sidebar"
             class="overflow-x-clip pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-0"
         >
-            <AppSidebarHeader :breadcrumbs="breadcrumbs" />
+            <AppSidebarHeader :breadcrumbs="breadcrumbs">
+                <template #actions>
+                    <FarmwellAssistantDrawer />
+                </template>
+            </AppSidebarHeader>
             <PlatformImpersonationBanner />
             <PlatformAccessBanner />
             <OfflineStatusBar />
             <slot />
         </AppContent>
         <MobileQuickActionBar />
-        <FarmwellAssistantDrawer />
         <Toaster />
     </AppShell>
 </template>
