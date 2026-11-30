@@ -46,7 +46,7 @@ class HandleInertiaRequests extends Middleware
             ...parent::share($request),
             'name' => config('app.name'),
             'auth' => [
-                'user' => $user,
+                'user' => fn () => $user?->withoutRelations(),
             ],
             'canManagePlatform' => fn () => $user?->can('managePlatform') ?? false,
             'sidebarOpen' => ! $request->hasCookie('sidebar_state') || $request->cookie('sidebar_state') === 'true',
@@ -70,13 +70,15 @@ class HandleInertiaRequests extends Middleware
                     return null;
                 }
 
-                $plans = app(ResolveWorkspacePlan::class);
+                $plan = app(ResolveWorkspacePlan::class)->handle($team);
+                $farmCount = $team->farms()->count();
+                $farmLimit = $plan->maxFarms();
 
                 return [
                     'investorMode' => app(ResolveInvestorMode::class)->handle($team),
-                    'needsOnboarding' => $team->farms()->doesntExist(),
-                    'plan' => $plans->handle($team)->summary(),
-                    'canAddFarm' => $plans->canAddFarm($team),
+                    'needsOnboarding' => $farmCount === 0,
+                    'plan' => $plan->summary(),
+                    'canAddFarm' => $farmLimit === null || $farmCount < $farmLimit,
                 ];
             },
             'teams' => fn () => $user?->toUserTeams(includeCurrent: true) ?? [],

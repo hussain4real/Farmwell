@@ -9,10 +9,13 @@ use App\Models\User;
 use App\Support\PlatformAccess;
 use Closure;
 use Illuminate\Http\Request;
+use Inertia\Support\Header;
 use Symfony\Component\HttpFoundation\Response;
 
 class EnsureTeamMembership
 {
+    public const array ReadOptimizedRoutes = ['dashboard', 'finance.budgets.index', 'field-diary.index'];
+
     /**
      * Handle an incoming request.
      *
@@ -27,12 +30,23 @@ class EnsureTeamMembership
         if (app(PlatformAccess::class)->enterRequest($request, $team, app(RecordAuditEvent::class))) {
             return $next($request);
         }
-        abort_unless($user->belongsToTeam($team), 403);
+        $optimizedRead = $request->routeIs(...self::ReadOptimizedRoutes);
+
+        if ($optimizedRead) {
+            $user->loadWorkspaceMemberships();
+            abort_unless($user->teamRole($team) !== null && ! $team->trashed(), 403);
+
+            $team->loadMissing('settings');
+        } else {
+            abort_unless($user->belongsToTeam($team), 403);
+        }
 
         $this->ensureTeamMemberHasRequiredRole($user, $team, $minimumRole);
         $user->activatePermissionsTeam($team);
 
-        if ($request->route('current_team') && ! $request->routeIs('notifications.count') && ! $user->isCurrentTeam($team)) {
+        if ($optimizedRead && $request->hasHeader(Header::PARTIAL_COMPONENT)) {
+            $user->setRelation('currentTeam', $team);
+        } elseif ($request->route('current_team') && ! $request->routeIs('notifications.count') && ! $user->isCurrentTeam($team)) {
             $user->switchTeam($team);
         }
 
