@@ -10,11 +10,12 @@ class ResolveTeamFinanceCurrency
 {
     public function handle(Team $team): string
     {
-        $setting = TeamSetting::query()
-            ->where('team_id', $team->id)
-            ->where('setting_group', 'finance')
-            ->where('setting_key', 'default_currency')
-            ->first();
+        $setting = $team->relationLoaded('settings')
+            ? $team->settings->first(static fn (TeamSetting $item): bool => $item->setting_group === 'finance' && $item->setting_key === 'default_currency')
+            : $team->settings()
+                ->where('setting_group', 'finance')
+                ->where('setting_key', 'default_currency')
+                ->first();
 
         $currency = is_array($setting?->value) ? ($setting->value['currency'] ?? null) : null;
 

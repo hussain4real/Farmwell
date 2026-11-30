@@ -36,7 +36,8 @@ import type {
 type Props = {
     currency: string;
     permissions: FarmOperationPermissions;
-    farms: (Pick<Farm, 'id' | 'name'> & {
+    farmFilters: Pick<Farm, 'id' | 'name'>[];
+    farms?: (Pick<Farm, 'id' | 'name'> & {
         productionUnits: Pick<
             NonNullable<Farm['productionUnits']>[number],
             'id' | 'name'
@@ -46,7 +47,7 @@ type Props = {
             'id' | 'name'
         >[];
     })[];
-    commodities: Pick<Commodity, 'id' | 'name'>[];
+    commodities?: Pick<Commodity, 'id' | 'name'>[];
     latestActivities: FarmActivity[];
     options: Pick<
         FarmOperationOptions,
@@ -85,19 +86,17 @@ const investorMode = computed(
 const drawerOpen = ref(false);
 const farmFilter = ref('all');
 const statusFilter = ref('all');
-const activityFarmId = ref(props.farms[0]?.id ? String(props.farms[0].id) : '');
+const activityFarmId = ref(String(props.farmFilters[0]?.id ?? ''));
 const activityUnitId = ref('');
 const activityCycleId = ref('');
-const activityCommodityId = ref(
-    props.commodities[0]?.id ? String(props.commodities[0].id) : '',
-);
+const activityCommodityId = ref('');
 const activityStatus = ref('completed');
 const activityEvidenceVisibility = ref('private');
 const formKey = ref(0);
 const activityForm = useTemplateRef<FormComponentRef>('activityForm');
 
 const selectedActivityFarm = computed(() =>
-    props.farms.find((farm) => String(farm.id) === activityFarmId.value),
+    props.farms?.find((farm) => String(farm.id) === activityFarmId.value),
 );
 
 const filteredActivities = computed(() =>
@@ -133,9 +132,9 @@ const bumpFormKey = () => {
 };
 
 watch(
-    () => props.farms.map((farm) => farm.id),
+    () => props.farmFilters.map((farm) => farm.id),
     () => {
-        const farmIds = props.farms.map((farm) => String(farm.id));
+        const farmIds = props.farmFilters.map((farm) => String(farm.id));
         const fallback = farmIds[0] ?? '';
 
         if (!farmIds.includes(activityFarmId.value)) {
@@ -148,9 +147,9 @@ watch(
 );
 
 watch(
-    () => props.commodities.map((commodity) => commodity.id),
+    () => props.commodities,
     () => {
-        const ids = props.commodities.map((c) => String(c.id));
+        const ids = props.commodities?.map((c) => String(c.id)) ?? [];
 
         if (!ids.includes(activityCommodityId.value)) {
             activityCommodityId.value = ids[0] ?? '';
@@ -189,7 +188,7 @@ watch(activityFarmId, () => {
                     v-if="
                         permissions.canManageFieldWork &&
                         currentTeamSlug &&
-                        farms.length > 0
+                        farmFilters.length > 0
                     "
                     type="button"
                     class="bg-white text-[#1b4d3e] hover:bg-emerald-50"
@@ -232,7 +231,7 @@ watch(activityFarmId, () => {
             >
                 <option value="all">All farms</option>
                 <option
-                    v-for="farm in farms"
+                    v-for="farm in farmFilters"
                     :key="farm.id"
                     :value="String(farm.id)"
                 >
@@ -331,8 +330,15 @@ watch(activityFarmId, () => {
             wide
             @update:open="drawerOpen = $event"
         >
+            <p
+                v-if="!farms || !commodities"
+                role="status"
+                class="text-sm text-muted-foreground"
+            >
+                Loading field activity form…
+            </p>
             <Form
-                v-if="farms.length > 0 && currentTeamSlug"
+                v-else-if="farms.length > 0 && currentTeamSlug"
                 id="field-diary-activity-form"
                 ref="activityForm"
                 :key="formKey"
@@ -520,7 +526,10 @@ watch(activityFarmId, () => {
                     value="private"
                 />
             </Form>
-            <template v-if="farms.length > 0 && currentTeamSlug" #footer>
+            <template
+                v-if="farms?.length && commodities && currentTeamSlug"
+                #footer
+            >
                 <progress
                     v-if="activityForm?.progress"
                     :value="activityForm.progress.percentage"
