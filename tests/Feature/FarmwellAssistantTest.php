@@ -25,6 +25,7 @@ use App\Enums\ApprovalRequestType;
 use App\Enums\FarmTaskStatus;
 use App\Enums\FarmType;
 use App\Enums\FundingPhaseStatus;
+use App\Enums\InvestorVisibilityStatus;
 use App\Enums\PlatformRole;
 use App\Enums\ProductionCycleStatus;
 use App\Enums\TeamRole;
@@ -34,6 +35,7 @@ use App\Models\ApprovalRequest;
 use App\Models\AuditEvent;
 use App\Models\Budget;
 use App\Models\BudgetLine;
+use App\Models\Commodity;
 use App\Models\DistributionRecord;
 use App\Models\Expense;
 use App\Models\ExpenseCategory;
@@ -42,15 +44,19 @@ use App\Models\Farm;
 use App\Models\FarmActivity;
 use App\Models\FarmTask;
 use App\Models\FundingPhase;
+use App\Models\HarvestRecord;
+use App\Models\HealthEvent;
 use App\Models\InventoryItem;
 use App\Models\InvestorAgreement;
 use App\Models\ProductionCycle;
 use App\Models\ProductionLog;
+use App\Models\ProductionUnit;
 use App\Models\ReportArtifact;
 use App\Models\Team;
 use App\Models\TeamInvitation;
 use App\Models\TeamSetting;
 use App\Models\User;
+use App\Models\WhatsappIntake;
 use App\Models\WorkspaceNotification;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Collection;
@@ -997,8 +1003,10 @@ test('assistant schedules a task and edits a budget only after their confirmatio
     $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
         'message' => 'Schedule the field task and rename my budget.',
     ])->assertOk()));
-    expect(array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'id'))
-        ->toBe(['call_task', 'call_budget']);
+    $cards = $events->firstWhere('type', 'tool_approval_request')['approvals'];
+    expect(array_column($cards, 'id'))->toBe(['call_task', 'call_budget'])
+        ->and($cards[0]['fieldOptions']['assigned_to_id'])->toBe([['id' => $assignee->id, 'name' => $assignee->name]])
+        ->and($cards[1]['fieldOptions']['budget_id'])->toBe([['id' => $budget->id, 'name' => 'Initial budget']]);
     expect($budget->fresh()->name)->toBe('Initial budget');
     $this->assertDatabaseCount('farm_tasks', 0);
     $this->assertDatabaseCount('workspace_notifications', 0);
@@ -1365,7 +1373,224 @@ test('assistant withholds budget confirmation names for unrelated records and us
     $events = collect(parseSsePayloads($this->actingAs($investor)->postJson(route('assistant.messages.store', $team), [
         'message' => 'Show a budget line edit for review.',
     ])->assertOk()));
-    expect($events->firstWhere('type', 'tool_approval_request')['approvals'][0]['fieldOptions'])->toBe([]);
+    expect($events->firstWhere('type', 'tool_approval_request')['approvals'][0]['fieldOptions'])->toBe(['budget_id' => [], 'budget_line_id' => []]);
+});
+
+test('a farm operator reviews a field log by named cycle and field, then approves it with an edit', function () {
+    $team = Team::factory()->pro()->create();
+    $operator = attachTeamMember($team, TeamRole::Operator);
+    $farm = Farm::factory()->for($team)->create(['name' => 'Riverside Farm']);
+    $unit = ProductionUnit::factory()->for($farm)->create(['name' => 'North Field']);
+    $cycle = ProductionCycle::factory()->for($farm)->create(['name' => 'Rainy Season Peppers']);
+    $log = [
+        'farm_id' => $farm->id,
+        'production_unit_id' => $unit->id,
+        'production_cycle_id' => $cycle->id,
+        'activity_type' => 'Irrigation',
+        'activity_date' => '2026-12-01',
+        'description' => 'Watered peppers',
+    ];
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('diary', 'RecordFieldDiaryActivityTool', $log),
+        ]),
+        'Saved your diary entry.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($operator)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Log irrigation for Rainy Season Peppers in North Field.',
+    ])->assertOk()));
+    $card = $events->firstWhere('type', 'tool_approval_request')['approvals'][0];
+    expect($card['fieldOptions']['production_unit_id'])->toBe([['id' => $unit->id, 'name' => 'North Field']])
+        ->and($card['fieldOptions']['production_cycle_id'])->toBe([['id' => $cycle->id, 'name' => 'Rainy Season Peppers']])
+        ->and($card['arguments'])->toBe($log);
+
+    $results = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => ['diary' => ['action' => 'edit', 'arguments' => [...$log, 'description' => 'Watered peppers for 20 minutes']]],
+    ])->assertOk()));
+    expect($results->firstWhere('type', 'tool_result')['workspace_changed'])->toBeTrue();
+    $this->assertDatabaseHas('farm_activities', [
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'production_unit_id' => $unit->id,
+        'production_cycle_id' => $cycle->id,
+        'recorded_by_id' => $operator->id,
+        'description' => 'Watered peppers for 20 minutes',
+    ]);
+});
+
+test('a farm owner sees named finance and inventory cards and can approve or decline them independently', function () {
+    $team = Team::factory()->pro()->create();
+    $farmer = attachTeamMember($team);
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create(['name' => 'Riverside Farm']);
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create();
+    $phase = FundingPhase::factory()->for($team)->for($farm)->for($agreement)->create([
+        'name' => 'Irrigation setup', 'status' => FundingPhaseStatus::Requested,
+        'approved_amount_minor' => 0, 'externally_released_amount_minor' => 0,
+    ]);
+    $request = ApprovalRequest::factory()->for($team)->for($agreement)->create([
+        'request_type' => ApprovalRequestType::FundingRelease,
+        'status' => ApprovalRequestStatus::ClarificationRequested,
+        'subject_type' => $phase->getMorphClass(),
+        'subject_id' => $phase->id,
+    ]);
+    $expense = Expense::factory()->for($team)->for($farm)->create(['description' => 'Seed trays', 'amount_minor' => 3000]);
+    $stock = InventoryItem::factory()->for($team)->for($farm)->create(['name' => 'Starter feed', 'current_quantity' => 20]);
+    $body = 'The materials are for the north field.';
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('expense', 'CorrectExpenseTool', [
+                'expense_id' => $expense->id, 'amount' => '35.00', 'reason' => 'Matched the receipt',
+            ], "Save correction to expense #{$expense->id}"),
+            new PendingApproval('reply', 'ReplyToClarificationTool', [
+                'approval_request_id' => $request->id, 'body' => $body,
+            ], "Send clarification reply on request #{$request->id}"),
+            new PendingApproval('funding', 'UpdateFundingRequestTool', [
+                'funding_phase_id' => $phase->id, 'requested_amount' => '56.00',
+            ], "Save changes to funding phase #{$phase->id}"),
+            new PendingApproval('stock', 'RecordInventoryMovementTool', [
+                'inventory_item_id' => $stock->id, 'movement_type' => 'consumption', 'quantity' => 2, 'movement_date' => '2026-12-01',
+            ]),
+        ]),
+        'The choices were processed.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($farmer)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Correct Seed trays to 35, update Irrigation setup to 56 and reply to the clarification, and prepare a Starter feed movement.',
+    ])->assertOk()));
+    $cards = array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], null, 'id');
+    expect($cards['expense']['fieldOptions']['expense_id'])->toBe([['id' => $expense->id, 'name' => 'Seed trays']])
+        ->and($cards['expense']['reason'])->toBe('Save correction to expense')
+        ->and($cards['reply']['fieldOptions']['approval_request_id'])->toBe([['id' => $request->id, 'name' => 'Funding release · Irrigation setup']])
+        ->and($cards['reply']['reason'])->toBe('Send clarification reply on request')
+        ->and($cards['funding']['fieldOptions']['funding_phase_id'])->toBe([['id' => $phase->id, 'name' => 'Irrigation setup']])
+        ->and($cards['stock']['fieldOptions']['inventory_item_id'])->toBe([['id' => $stock->id, 'name' => 'Starter feed']]);
+
+    $results = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => [
+            'expense' => ['action' => 'approve'],
+            'reply' => ['action' => 'approve'],
+            'funding' => ['action' => 'approve'],
+            'stock' => ['action' => 'reject'],
+        ],
+    ])->assertOk()));
+    expect($results->where('type', 'tool_result')->where('successful', true)->pluck('tool_id')->all())
+        ->toEqualCanonicalizing(['expense', 'reply', 'funding']);
+    expect($expense->refresh()->amount_minor)->toBe(3500);
+    expect($phase->refresh()->requested_amount_minor)->toBe(5600);
+    expect($request->clarificationReplies()->sole()->body)->toBe($body);
+    $this->assertDatabaseCount('inventory_movements', 0);
+});
+
+test('farmer confirmation cards name nested and linked records while keeping access boundaries', function () {
+    $team = Team::factory()->pro()->create();
+    $farmer = attachTeamMember($team);
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $operator = attachTeamMember($team, TeamRole::Operator);
+    $farm = Farm::factory()->for($team)->create();
+    $unit = ProductionUnit::factory()->for($farm)->create(['name' => 'Greenhouse']);
+    $commodity = Commodity::factory()->for($team)->create(['name' => 'Peppers']);
+    $category = ExpenseCategory::factory()->for($team)->create(['name' => 'Seeds']);
+    $cycle = ProductionCycle::factory()->for($farm)->create(['name' => 'Winter cycle']);
+    $log = ProductionLog::factory()->for($team)->for($farm)->for($cycle)->for($unit)->create(['log_date' => '2026-12-01']);
+    $harvest = HarvestRecord::factory()->for($team)->for($farm)->for($commodity)->create(['harvested_on' => '2026-12-01']);
+    $health = HealthEvent::factory()->for($team)->for($farm)->create(['title' => 'Booster appointment']);
+    $intake = WhatsappIntake::factory()->for($farm)->create(['source_date' => '2026-12-01']);
+    $transfer = ExternalTransfer::factory()->for($team)->for($farm)->create(['reference' => 'Packing advance', 'transferred_on' => '2026-12-01']);
+    $task = FarmTask::factory()->for($team)->for($farm)->create(['title' => 'Inspect seedlings']);
+    $activity = FarmActivity::factory()->for($team)->for($farm)->create(['activity_type' => 'Irrigation', 'activity_date' => '2026-12-01']);
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create(['title' => 'Greenhouse partnership']);
+    $expense = Expense::factory()->for($team)->for($farm)->for($agreement)->create(['description' => 'Seed order']);
+    $summary = AiSummary::factory()->for($team)->for($agreement)->create(['type' => 'investor_progress', 'created_at' => '2026-12-01']);
+    $invitation = TeamInvitation::factory()->for($team)->create(['email' => 'grower@example.test']);
+    $notices = collect([$farmer, $operator])->map(fn (User $user) => WorkspaceNotification::create([
+        'team_id' => $team->id, 'user_id' => $user->id, 'kind' => 'task.assigned', 'event_key' => 'task.assigned:'.$user->id,
+        'subject_id' => $task->id, 'context' => [],
+    ]));
+    $cards = [
+        new PendingApproval('cycle', 'CreateProductionCycleTool', [
+            'production_unit_ids' => [$unit->id], 'primary_commodity_id' => $commodity->id, 'commodities' => [['id' => $commodity->id, 'role' => 'primary']],
+        ]),
+        new PendingApproval('log', 'RemoveProductionLogTool', ['production_log_id' => $log->id]),
+        new PendingApproval('budget', 'CreateBudgetTool', ['lines' => [['expense_category_id' => $category->id, 'description' => 'Seeds', 'planned_amount' => '25.00']]]),
+        new PendingApproval('settings', 'UpdateInvestorApprovalSettingsTool', ['required_expense_category_ids' => [$category->id]]),
+        new PendingApproval('finance', 'RecordDetailedExpenseTool', ['farm_activity_id' => $activity->id, 'investor_agreement_id' => $agreement->id]),
+        new PendingApproval('harvest', 'RecordHarvestSaleTool', ['harvest_record_id' => $harvest->id]),
+        new PendingApproval('health', 'UpdateHealthEventTool', ['health_event_id' => $health->id]),
+        new PendingApproval('intake', 'ConvertWhatsAppIntakeTool', ['whatsapp_intake_id' => $intake->id]),
+        new PendingApproval('transfer', 'ReconcileExternalTransferTool', ['external_transfer_id' => $transfer->id]),
+        new PendingApproval('task', 'UpdateFarmTaskStatusTool', ['farm_task_id' => $task->id]),
+        new PendingApproval('investor', 'CreateInvestorAgreementTool', ['investor_id' => $investor->id]),
+        new PendingApproval('comment', 'PostInvestorCommentTool', ['investor_agreement_id' => $agreement->id, 'subject_type' => 'expense', 'subject_id' => $expense->id]),
+        new PendingApproval('summary', 'ReviewFarmSummaryTool', ['ai_summary_id' => $summary->id]),
+        new PendingApproval('invitation', 'CancelWorkspaceInvitationTool', ['invitation_code' => $invitation->code]),
+        new PendingApproval('notice', 'MarkNotificationReadTool', ['notification_id' => $notices[0]->id]),
+        new PendingApproval('other_notice', 'MarkNotificationReadTool', ['notification_id' => $notices[1]->id]),
+    ];
+
+    FarmwellAssistant::fake([AgentResponse::fakeWithPendingApprovals($cards)]);
+    $events = collect(parseSsePayloads($this->actingAs($farmer)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Prepare these changes for review.',
+    ])->assertOk()));
+    $options = array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'fieldOptions', 'id');
+
+    expect($options['cycle']['production_unit_ids.0'][0]['name'])->toBe('Greenhouse')
+        ->and($options['cycle']['primary_commodity_id'][0]['name'])->toBe('Peppers')
+        ->and($options['cycle']['commodities.0.id'][0]['name'])->toBe('Peppers')
+        ->and($options['log']['production_log_id'][0]['name'])->toEndWith(' · 2026-12-01')
+        ->and($options['budget']['lines.0.expense_category_id'][0]['name'])->toBe('Seeds')
+        ->and($options['settings']['required_expense_category_ids.0'][0]['name'])->toBe('Seeds')
+        ->and($options['finance']['farm_activity_id'][0]['name'])->toBe('Irrigation · 2026-12-01')
+        ->and($options['finance']['investor_agreement_id'][0]['name'])->toBe('Greenhouse partnership')
+        ->and($options['harvest']['harvest_record_id'][0]['name'])->toBe('Peppers harvest · 2026-12-01')
+        ->and($options['health']['health_event_id'][0]['name'])->toBe('Booster appointment')
+        ->and($options['intake']['whatsapp_intake_id'][0]['name'])->toBe('WhatsApp intake · 2026-12-01')
+        ->and($options['transfer']['external_transfer_id'][0]['name'])->toBe('Packing advance · 2026-12-01')
+        ->and($options['task']['farm_task_id'][0]['name'])->toBe('Inspect seedlings')
+        ->and($options['investor']['investor_id'][0]['name'])->toBe($investor->name)
+        ->and($options['comment']['subject_id'][0]['name'])->toBe('Seed order')
+        ->and($options['summary']['ai_summary_id'][0]['name'])->toEndWith('summary · 2026-12-01')
+        ->and($options['invitation']['invitation_code'])->toBe([['id' => $invitation->code, 'name' => 'grower@example.test']])
+        ->and($options['notice']['notification_id'][0]['name'])->toStartWith('New farm task assigned to you')
+        ->and($options['other_notice']['notification_id'])->toBe([]);
+});
+
+test('investor-visible confirmations only name the investor’s own agreements and shared comment subjects', function () {
+    $team = Team::factory()->pro()->create();
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $otherInvestor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create(['title' => 'Shared crop agreement']);
+    $otherAgreement = InvestorAgreement::factory()->for($team)->for($farm)->for($otherInvestor, 'investor')->create();
+    $expense = Expense::factory()->for($team)->for($farm)->for($agreement)->create([
+        'description' => 'Shared seeds', 'investor_visibility_status' => InvestorVisibilityStatus::Approved,
+    ]);
+    $private = Expense::factory()->for($team)->for($farm)->for($agreement)->create();
+    $otherRequest = ApprovalRequest::factory()->for($team)->for($otherAgreement)->create();
+
+    FarmwellAssistant::fake([AgentResponse::fakeWithPendingApprovals([
+        new PendingApproval('shared', 'PostInvestorCommentTool', ['investor_agreement_id' => $agreement->id, 'subject_type' => 'expense', 'subject_id' => $expense->id]),
+        new PendingApproval('private', 'PostInvestorCommentTool', ['investor_agreement_id' => $agreement->id, 'subject_type' => 'expense', 'subject_id' => $private->id]),
+        new PendingApproval('other_agreement', 'PostInvestorCommentTool', ['investor_agreement_id' => $otherAgreement->id, 'subject_type' => 'expense', 'subject_id' => $expense->id]),
+        new PendingApproval('other_request', 'DecideApprovalRequestTool', ['approval_request_id' => $otherRequest->id]),
+    ])]);
+    $events = collect(parseSsePayloads($this->actingAs($investor)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Prepare these investor actions for review.',
+    ])->assertOk()));
+    $options = array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'fieldOptions', 'id');
+    expect($options['shared'])->toBe([
+        'investor_agreement_id' => [['id' => $agreement->id, 'name' => 'Shared crop agreement']],
+        'subject_id' => [['id' => $expense->id, 'name' => 'Shared seeds']],
+    ])->and($options['private']['subject_id'])->toBe([])
+        ->and($options['other_agreement']['investor_agreement_id'])->toBe([])
+        ->and($options['other_agreement']['subject_id'])->toBe([])
+        ->and($options['other_request']['approval_request_id'])->toBe([]);
 });
 
 test('assistant queries expose summary text, safe invitation fields and approval data without UI credentials', function () {
