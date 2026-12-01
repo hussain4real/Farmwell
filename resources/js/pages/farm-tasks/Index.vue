@@ -36,6 +36,7 @@ type Props = {
     farms: Farm[];
     tasks: {
         data: FarmTask[];
+        current_page: number;
         prev_page_url: string | null;
         next_page_url: string | null;
     };
@@ -74,6 +75,13 @@ const drawerOpen = ref(false);
 const farmFilter = ref(String(props.filters.farm));
 const statusFilter = ref(props.filters.status);
 const loadingTasks = ref(false);
+const calendarQuery = computed(() => ({
+    calendar_farm: props.filters.farm || undefined,
+    calendar_status:
+        props.filters.status === 'open' ? undefined : props.filters.status,
+    calendar_page:
+        props.tasks.current_page > 1 ? props.tasks.current_page : undefined,
+}));
 const taskFarmId = ref(props.farms[0]?.id ? String(props.farms[0].id) : '');
 const taskUnitId = ref('');
 const taskCycleId = ref('');
@@ -154,6 +162,10 @@ function filterTasks() {
 }
 
 const emptyStateTitle = computed(() => {
+    if (props.tasks.prev_page_url) {
+        return 'No tasks on this page';
+    }
+
     if (props.filters.status === 'open') {
         return 'No open tasks';
     }
@@ -348,8 +360,11 @@ watch(taskFarmId, () => {
                 <Form
                     v-if="permissions.canManageFieldWork && currentTeamSlug"
                     v-bind="
-                        updateFarmTaskStatus.form([currentTeamSlug, task.id])
+                        updateFarmTaskStatus.form([currentTeamSlug, task.id], {
+                            query: calendarQuery,
+                        })
                     "
+                    :options="{ preserveScroll: true }"
                     class="grid gap-2 md:grid-cols-[1fr_1fr_auto]"
                     v-slot="{ errors, processing }"
                 >
@@ -383,9 +398,11 @@ watch(taskFarmId, () => {
             v-else
             :title="emptyStateTitle"
             :description="
-                filters.status === 'open' && !filters.farm
-                    ? 'Schedule vaccinations, weeding, pond sampling, or maintenance reminders.'
-                    : 'Choose another status or farm to see more tasks.'
+                tasks.prev_page_url
+                    ? 'Go back a page to see more tasks.'
+                    : filters.status === 'open' && !filters.farm
+                      ? 'Schedule vaccinations, weeding, pond sampling, or maintenance reminders.'
+                      : 'Choose another status or farm to see more tasks.'
             "
             :icon="ListTodo"
         />
@@ -418,7 +435,11 @@ watch(taskFarmId, () => {
             <Form
                 v-if="farms.length > 0 && currentTeamSlug"
                 :key="formKey"
-                v-bind="storeFarmTask.form(currentTeamSlug)"
+                v-bind="
+                    storeFarmTask.form(currentTeamSlug, {
+                        query: calendarQuery,
+                    })
+                "
                 class="grid gap-4"
                 v-slot="{ errors, processing }"
                 @success="bumpFormKey"

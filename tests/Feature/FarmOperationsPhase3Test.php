@@ -222,6 +222,44 @@ test('farmers can filter completed tasks by farm across pages without seeing oth
         ->assertInertia(fn (Assert $page) => $page->has('tasks.data', 1)->where('tasks.data.0.id', $cancelled->id));
 });
 
+test('updating a task returns farmers to the same task filters and page', function () {
+    [$operator, $team, $farm] = farmwellPhaseThreeContext(TeamRole::Operator);
+    $task = FarmTask::factory()->for($farm)->for($operator, 'createdBy')->create(['status' => FarmTaskStatus::Completed]);
+
+    $this->actingAs($operator)->patch(farmwellPhaseThreeRoute('farm-tasks.status.update', $team, [
+        'farm_task' => $task,
+        'calendar_farm' => $farm->id,
+        'calendar_status' => FarmTaskStatus::Completed->value,
+        'calendar_page' => 2,
+        'unrelated' => 'discard',
+    ]), ['status' => FarmTaskStatus::InProgress->value])
+        ->assertRedirect(farmwellPhaseThreeRoute('farm-tasks.index', $team, [
+            'farm' => $farm->id,
+            'status' => FarmTaskStatus::Completed->value,
+            'page' => 2,
+        ]));
+    expect($task->refresh()->status)->toBe(FarmTaskStatus::InProgress);
+});
+
+test('scheduling a task preserves the active calendar filter', function () {
+    [$operator, $team, $farm] = farmwellPhaseThreeContext(TeamRole::Operator);
+
+    $this->actingAs($operator)->post(farmwellPhaseThreeRoute('farm-tasks.store', $team, [
+        'calendar_farm' => 'invalid',
+        'calendar_status' => 'overdue',
+        'calendar_page' => 1,
+    ]), [
+        'farm_id' => $farm->id,
+        'title' => 'Check the irrigation lines',
+        'due_on' => now()->addDay()->toDateString(),
+    ])->assertRedirect(farmwellPhaseThreeRoute('farm-tasks.index', $team, ['status' => 'overdue']));
+    $this->assertDatabaseHas('farm_tasks', [
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'title' => 'Check the irrigation lines',
+    ]);
+});
+
 test('activities can be recorded with private evidence and downloaded by the tenant', function () {
     Storage::fake('farmwell_private');
 
