@@ -26,9 +26,12 @@ class StoreBudgetLineRequest extends FormRequest
      */
     public function rules(): array
     {
+        $assistantUpdate = $this->attributes->getBoolean('farmwell_assistant_write')
+            && $this->routeIs('finance.budget-lines.update');
+
         return [
             'expense_category_id' => ['nullable', 'integer', $this->categoryRule()],
-            'description' => ['required', 'string', 'max:255'],
+            'description' => [...($assistantUpdate ? ['sometimes'] : []), 'required', 'string', 'max:255'],
             'planned_amount' => ['required', 'numeric', 'min:0', 'max:'.Money::toDecimal(PHP_INT_MAX), 'regex:/^\d+(\.\d{1,2})?$/D'],
             'sort_order' => ['sometimes', 'required', 'integer', 'min:0', 'max:500'],
         ];

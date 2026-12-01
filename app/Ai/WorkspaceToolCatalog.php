@@ -493,11 +493,11 @@ class WorkspaceToolCatalog
                 'planned_amount' => ['type' => 'money', 'required' => true],
                 'sort_order' => ['type' => 'integer'],
             ], []],
-            ['UpdateBudgetLineTool', 'Edit the planned amount, description, category or order of a budget line', 'finance.budget-lines.update', ['manageFinance'], [
+            ['UpdateBudgetLineTool', 'Edit a budget line. Omit the description to keep its saved value', 'finance.budget-lines.update', ['manageFinance'], [
                 'budget_id' => ['type' => 'integer', 'required' => true],
                 'budget_line_id' => ['type' => 'integer', 'required' => true],
                 'expense_category_id' => ['type' => 'integer'],
-                'description' => ['type' => 'string', 'required' => true],
+                'description' => ['type' => 'string'],
                 'planned_amount' => ['type' => 'money', 'required' => true],
                 'sort_order' => ['type' => 'integer'],
             ], []],
