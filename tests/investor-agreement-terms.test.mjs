@@ -1604,3 +1604,76 @@ test('the amount-only budget confirmation names the saved budget and line', asyn
     assert.match(html, />17\.50<\/dd>/);
     assert.doesNotMatch(html, />\s*(5|13)\s*<\/dd>/);
 });
+
+test('confirmation cards render record names for lists, nested rows and invitation codes', async () => {
+    const { default: ApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    );
+    const html = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(ApprovalCard, {
+                    approval: {
+                        id: 'call_cycle',
+                        tool: 'CreateProductionCycleTool',
+                        arguments: {
+                            farm_id: 41,
+                            production_unit_ids: [42, 43],
+                            commodities: [{ id: 44, role: 'primary' }],
+                            unknown_record_id: 45,
+                            production_cycle_id: null,
+                            review_token: 'review-token-local-fixture',
+                        },
+                        fieldOptions: {
+                            farm_id: [{ id: 41, name: 'Riverside Farm' }],
+                            'production_unit_ids.0': [
+                                { id: 42, name: 'North Field' },
+                            ],
+                            'production_unit_ids.1': [
+                                { id: 43, name: 'South Field' },
+                            ],
+                            'commodities.0.id': [{ id: 44, name: 'Peppers' }],
+                        },
+                    },
+                }),
+        }),
+    );
+
+    for (const label of [
+        'Riverside Farm',
+        'North Field',
+        'South Field',
+        'Peppers',
+        'primary',
+        'Unavailable',
+    ]) {
+        assert.ok(html.includes('>' + label + '</dd>'), label);
+    }
+
+    assert.match(html, />—<\/dd>/);
+    assert.doesNotMatch(html, />4[1-5]<\/dd>|review-token-local-fixture/);
+
+    const invitation = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(ApprovalCard, {
+                    approval: {
+                        id: 'call_invitation',
+                        tool: 'CancelWorkspaceInvitationTool',
+                        arguments: { invitation_code: 'private-invite-code' },
+                        fieldOptions: {
+                            invitation_code: [
+                                {
+                                    id: 'private-invite-code',
+                                    name: 'grower@example.test',
+                                },
+                            ],
+                        },
+                    },
+                }),
+        }),
+    );
+
+    assert.match(invitation, />grower@example\.test<\/dd>/);
+    assert.doesNotMatch(invitation, /private-invite-code/);
+});

@@ -9,7 +9,20 @@ use Laravel\Ai\Approvals\PendingApproval;
 
 class PresentPendingApprovals
 {
-    public function __construct(private ResolveTeamFinanceCurrency $resolveCurrency) {}
+    private const ToolsWithNumberedReasons = [
+        'CorrectExpenseTool',
+        'DecideApprovalRequestTool',
+        'RecordDailyLogTool',
+        'RecordFundingReleaseTool',
+        'ReplyToClarificationTool',
+        'UpdateAgreementFundingTool',
+        'UpdateFundingRequestTool',
+    ];
+
+    public function __construct(
+        private ResolveTeamFinanceCurrency $resolveCurrency,
+        private ResolveApprovalRecordNames $resolveNames,
+    ) {}
 
     /**
      * @param  list<PendingApproval>  $approvals
@@ -19,10 +32,10 @@ class PresentPendingApprovals
     {
         $fieldOptions = [];
         $currency = null;
-        $budgetOptions = $this->budgetLineOptions($team, $user, $approvals);
+        $recordNames = $this->resolveNames->handle($team, $user, $approvals);
 
-        return array_map(function (PendingApproval $approval) use ($team, $user, &$fieldOptions, &$currency, $budgetOptions): array {
-            $options = $budgetOptions[$approval->id] ?? [];
+        return array_map(function (PendingApproval $approval) use ($team, $user, &$fieldOptions, &$currency, $recordNames): array {
+            $options = $recordNames[$approval->id] ?? [];
 
             if (array_key_exists('farm_id', $approval->arguments)) {
                 $options['farm_id'] = $fieldOptions['farm_id'] ??= $user->canAny(['viewFieldWork', 'viewFinance'], $team)
@@ -38,64 +51,14 @@ class PresentPendingApprovals
 
             return [
                 ...$approval->toArray(),
+                'reason' => $approval->reason !== null && in_array($approval->tool, self::ToolsWithNumberedReasons, true)
+                    ? preg_replace('/ #\d+\b/', '', $approval->reason)
+                    : $approval->reason,
                 'fieldOptions' => $options,
                 'amountCurrency' => $approval->tool === 'RecordExpenseTool' && $user->can('viewFinance', $team)
                     ? ($currency ??= $this->resolveCurrency->handle($team))
                     : null,
             ];
         }, $approvals);
-    }
-
-    /**
-     * @param  list<PendingApproval>  $approvals
-     * @return array<string, array<string, list<array{id: int, name: string}>>>
-     */
-    private function budgetLineOptions(Team $team, User $user, array $approvals): array
-    {
-        $references = [];
-
-        foreach ($approvals as $approval) {
-            if ($approval->tool === 'UpdateBudgetLineTool') {
-                $references[$approval->id] = [
-                    'budget' => $this->recordId($approval->arguments['budget_id'] ?? null),
-                    'line' => $this->recordId($approval->arguments['budget_line_id'] ?? null),
-                ];
-            }
-        }
-
-        if ($references === [] || ! $user->can('viewFinance', $team)) {
-            return [];
-        }
-
-        $budgets = $team->budgets()
-            ->whereIn('id', array_filter(array_column($references, 'budget')))
-            ->get(['id', 'name'])
-            ->keyBy('id');
-        $lines = $team->budgetLines()
-            ->whereIn('budget_id', $budgets->modelKeys())
-            ->whereIn('id', array_filter(array_column($references, 'line')))
-            ->get(['id', 'budget_id', 'description'])
-            ->keyBy('id');
-
-        return array_map(static function (array $reference) use ($budgets, $lines): array {
-            $budget = $budgets->get($reference['budget']);
-            $line = $lines->get($reference['line']);
-
-            return [
-                'budget_id' => $budget ? [['id' => $budget->id, 'name' => $budget->name]] : [],
-                'budget_line_id' => $line && $line->budget_id === $budget?->id
-                    ? [['id' => $line->id, 'name' => $line->description]]
-                    : [],
-            ];
-        }, $references);
-    }
-
-    private function recordId(mixed $value): ?int
-    {
-        if (! is_int($value) && ! is_string($value)) {
-            return null;
-        }
-
-        return filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) ?: null;
     }
 }
