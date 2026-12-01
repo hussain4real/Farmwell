@@ -1532,3 +1532,33 @@ test('assistant distinguishes a dashboard sample from all records and can fetch 
     expect($sample)->toBe(['page' => 1, 'total_in_snapshot' => 5, 'next_page' => null])
         ->and(array_column($found, 'title'))->toBe(['Completed QA task']);
 });
+
+test('assistant explicitly rejects search on a paginated listing without source search', function (string $resource, string $section) {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $budget = Budget::factory()->for($team)->for($farm)->create();
+    FarmwellAssistant::fake([
+        new ToolCall('unsupported_search', 'QueryWorkspaceTool', [
+            'resource' => $resource,
+            'section' => $section,
+            'budget_id' => $budget->id,
+            'search' => 'missing keyword',
+        ]),
+        'That listing can be browsed by page.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Search these records.',
+    ])->assertOk()));
+    $toolResult = $events->firstWhere('type', 'tool_result');
+    $result = json_decode($toolResult['result'], true, flags: JSON_THROW_ON_ERROR);
+    expect($toolResult['successful'])->toBeFalse()
+        ->and($result)->toBe([
+            'error' => 'Search is unavailable for '.$section.'. Browse its pages to find the record.',
+            'section' => $section,
+        ]);
+})->with([
+    'inbox' => ['notifications', 'notifications'],
+    'budget report' => ['budget_exports', 'exports'],
+]);

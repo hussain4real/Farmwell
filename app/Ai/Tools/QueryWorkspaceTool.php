@@ -32,6 +32,14 @@ class QueryWorkspaceTool implements Tool
         'investor-portal.index' => ['agreements'],
     ];
 
+    /** @var array<string, string> */
+    private const array SourceSearchSections = [
+        'field-diary.index' => 'latestActivities',
+        'farm-tasks.index' => 'upcomingTasks',
+        'finance.expenses.index' => 'expenses',
+        'finance.external-transfers.index' => 'externalTransfers',
+    ];
+
     /** @param array<string, array{string, list<string>, string, list<string>}> $queries */
     public function __construct(protected Team $team, protected User $user, private array $queries) {}
 
@@ -43,7 +51,7 @@ class QueryWorkspaceTool implements Tool
         }
 
         return 'Read current records, totals, report status and form choices from the workspace. Available resources and sections: '
-            .implode('; ', $resources).'. Use section and search for a narrower result. Follow next_page when present. Counts in total_in_snapshot describe the web page sample only.';
+            .implode('; ', $resources).'. Use section and search for a narrower result. Browse reports and notifications by page. The notifications filter supports unread. Follow next_page when present. Counts in total_in_snapshot describe the web page sample only.';
     }
 
     public function handle(Request $request): string
@@ -95,6 +103,13 @@ class QueryWorkspaceTool implements Tool
             }
 
             if (isset($records['data'], $records['current_page'])) {
+                if ($search !== '' && (self::SourceSearchSections[$route] ?? null) !== $section) {
+                    return $this->encodeResult([
+                        'error' => 'Search is unavailable for '.$section.'. Browse its pages to find the record.',
+                        'section' => $section,
+                    ]);
+                }
+
                 $result['data'][$section] = $this->reportLinks($route, $arguments, $records['data']);
                 $pagination[$section] = [
                     'page' => $records['current_page'],
