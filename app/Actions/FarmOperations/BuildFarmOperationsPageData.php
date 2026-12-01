@@ -35,11 +35,14 @@ use App\Models\WhatsappIntake;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\Pivot;
+use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 class BuildFarmOperationsPageData
 {
+    private const array ClosedTaskStatuses = [FarmTaskStatus::Completed, FarmTaskStatus::Cancelled];
+
     public function __construct(
         private BuildDailyOperationalReminders $buildDailyOperationalReminders,
         private BuildFinancePageData $financePageData,
@@ -253,36 +256,64 @@ class BuildFarmOperationsPageData
      *
      * @return array<string, mixed>
      */
-    public function taskCalendar(Team $team, User $user, int $linkedTaskId = 0): array
+    public function taskCalendar(Team $team, User $user, Request $request): array
     {
+        $linkedTaskId = $request->integer('task');
+        $farmId = max(0, $request->integer('farm'));
+        $status = $request->enum('status', FarmTaskStatus::class);
+        $filter = $status?->value ?? ($request->query('status') === 'overdue' ? 'overdue' : 'open');
+        $today = today()->toDateString();
+
         return [
             'permissions' => $user->toTeamPermissions($team),
-            'farms' => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)),
-            'upcomingTasks' => function () use ($team, $linkedTaskId) {
-                $payload = fn (FarmTask $task): array => $this->taskPayload($task);
-                if (request()->attributes->getBoolean('farmwell_assistant_query')) {
-                    $search = request()->string('search')->toString();
-                    $pattern = '%'.$search.'%';
+            'farms' => fn () => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)),
+            'upcomingTasks' => Inertia::optional(function () use ($team, $request, $linkedTaskId) {
+                $search = $request->string('search')->toString();
+                $pattern = '%'.$search.'%';
 
-                    return $this->taskRecords($team, $linkedTaskId)
-                        ->when($search !== '', fn ($tasks) => $tasks->where(fn ($records) => $records
-                            ->whereLike('title', $pattern)
-                            ->orWhereLike('activity_type', $pattern)
-                            ->orWhereLike('description', $pattern)))
-                        ->paginate(request()->integer('limit', 10))->through($payload);
-                }
+                return $this->taskRecords($team, $linkedTaskId)
+                    ->when($search !== '', fn ($tasks) => $tasks->where(fn ($records) => $records
+                        ->whereLike('title', $pattern)
+                        ->orWhereLike('activity_type', $pattern)
+                        ->orWhereLike('description', $pattern)))
+                    ->paginate($request->integer('limit', 10))
+                    ->through(fn (FarmTask $task): array => $this->taskPayload($task));
+            }),
+            'tasks' => function () use ($team, $linkedTaskId, $farmId, $status, $filter, $today) {
+                $tasks = $this->taskRecords($team, status: $status)
+                    ->when($farmId > 0, fn ($query) => $query->where('farm_id', $farmId))
+                    ->when($filter === 'overdue', fn ($query) => $query->where('due_on', '<', $today))
+                    ->simplePaginate(25)
+                    ->appends([
+                        'farm' => $farmId > 0 ? $farmId : null,
+                        'status' => $filter !== 'open' ? $filter : null,
+                    ]);
 
-                $tasks = $this->upcomingTasks($team, 25);
-                if ($linkedTaskId > 0 && ! $tasks->contains($linkedTaskId)) {
+                if ($linkedTaskId > 0 && $farmId === 0 && $filter === 'open' && ! $tasks->getCollection()->contains($linkedTaskId)) {
                     $linked = $this->taskRecords($team, $linkedTaskId)->first();
                     if ($linked !== null) {
-                        $tasks->prepend($linked);
+                        $tasks->getCollection()->prepend($linked);
                     }
                 }
 
-                return $tasks->map($payload);
+                return $tasks->through(fn (FarmTask $task): array => $this->taskPayload($task));
             },
-            'assignees' => $user->can('manageFieldWork', $team)
+            'filters' => ['farm' => $farmId, 'status' => $filter],
+            'taskCounts' => function () use ($team, $today): array {
+                $counts = $team->farmTasks()->whereNotIn('status', self::ClosedTaskStatuses)
+                    ->toBase()
+                    ->selectRaw('count(*) as open, count(case when due_on < ? then 1 end) as overdue, count(case when status = ? then 1 end) as delayed', [
+                        $today, FarmTaskStatus::Delayed->value,
+                    ])->first();
+
+                return [
+                    'open' => (int) ($counts->open ?? 0),
+                    'overdue' => (int) ($counts->overdue ?? 0),
+                    'delayed' => (int) ($counts->delayed ?? 0),
+                ];
+            },
+            'today' => $today,
+            'assignees' => fn () => $user->can('manageFieldWork', $team)
                 ? $team->members()->orderBy('name')->get(['users.id', 'users.name'])
                     ->filter(fn (User $member): bool => $member->can('viewFieldWork', $team))
                     ->map(fn (User $member): array => ['id' => $member->id, 'name' => $member->name])
@@ -426,14 +457,21 @@ class BuildFarmOperationsPageData
     }
 
     /** @return HasMany<FarmTask, Team> */
-    private function taskRecords(Team $team, int $linkedTaskId = 0): HasMany
+    private function taskRecords(Team $team, int $linkedTaskId = 0, ?FarmTaskStatus $status = null): HasMany
     {
-        return $team->farmTasks()
-            ->with(['farm', 'productionUnit', 'productionCycle', 'assignedTo'])
-            ->when($linkedTaskId > 0,
-                fn ($tasks) => $tasks->whereKey($linkedTaskId),
-                fn ($tasks) => $tasks->whereNotIn('status', [FarmTaskStatus::Completed->value, FarmTaskStatus::Cancelled->value]))
-            ->orderBy('due_on')
+        $tasks = $team->farmTasks()->with(['farm', 'productionUnit', 'productionCycle', 'assignedTo']);
+
+        if ($linkedTaskId > 0) {
+            return $tasks->whereKey($linkedTaskId);
+        }
+
+        return $tasks
+            ->when($status !== null,
+                fn ($query) => $query->where('status', $status),
+                fn ($query) => $query->whereNotIn('status', self::ClosedTaskStatuses))
+            ->when($status === FarmTaskStatus::Completed,
+                fn ($query) => $query->orderByRaw('completed_at is null')->orderByDesc('completed_at'),
+                fn ($query) => $query->orderBy('due_on'))
             ->latest()
             ->orderByDesc('id');
     }

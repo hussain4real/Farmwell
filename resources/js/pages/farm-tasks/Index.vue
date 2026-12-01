@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Form, Head, usePage } from '@inertiajs/vue3';
+import { Form, Head, Link, router, usePage } from '@inertiajs/vue3';
 import { ListTodo, Plus } from 'lucide-vue-next';
 import { computed, nextTick, ref, watch } from 'vue';
 import EmptyState from '@/components/farm/EmptyState.vue';
@@ -34,7 +34,15 @@ import type {
 type Props = {
     permissions: FarmOperationPermissions;
     farms: Farm[];
-    upcomingTasks: FarmTask[];
+    tasks: {
+        data: FarmTask[];
+        current_page: number;
+        prev_page_url: string | null;
+        next_page_url: string | null;
+    };
+    filters: { farm: number; status: string };
+    taskCounts: { open: number; overdue: number; delayed: number };
+    today: string;
     assignees: { id: number; name: string }[];
     options: Pick<FarmOperationOptions, 'taskStatuses'>;
 };
@@ -64,8 +72,16 @@ defineOptions({
 const currentTeam = computed(() => page.props.currentTeam as Team | null);
 const currentTeamSlug = computed(() => currentTeam.value?.slug ?? '');
 const drawerOpen = ref(false);
-const farmFilter = ref('all');
-const statusFilter = ref('all');
+const farmFilter = ref(String(props.filters.farm));
+const statusFilter = ref(props.filters.status);
+const loadingTasks = ref(false);
+const calendarQuery = computed(() => ({
+    calendar_farm: props.filters.farm || undefined,
+    calendar_status:
+        props.filters.status === 'open' ? undefined : props.filters.status,
+    calendar_page:
+        props.tasks.current_page > 1 ? props.tasks.current_page : undefined,
+}));
 const taskFarmId = ref(props.farms[0]?.id ? String(props.farms[0].id) : '');
 const taskUnitId = ref('');
 const taskCycleId = ref('');
@@ -93,9 +109,7 @@ watch(
             'task',
         );
 
-        if (id && props.upcomingTasks.some((task) => String(task.id) === id)) {
-            farmFilter.value = 'all';
-            statusFilter.value = 'all';
+        if (id) {
             await nextTick();
             document.getElementById('farm-task-' + id)?.focus();
         }
@@ -107,44 +121,64 @@ const selectedTaskFarm = computed(() =>
     props.farms.find((farm) => String(farm.id) === taskFarmId.value),
 );
 
-const todayIso = new Date().toISOString().slice(0, 10);
-
 function isTaskOverdue(task: FarmTask): boolean {
     return (
         task.status !== 'completed' &&
         task.status !== 'cancelled' &&
-        task.dueOn < todayIso
+        task.dueOn < props.today
     );
 }
 
-const filteredTasks = computed(() =>
-    props.upcomingTasks.filter((t) => {
-        const matchesFarm =
-            farmFilter.value === 'all' || String(t.farmId) === farmFilter.value;
-        const matchesStatus =
-            statusFilter.value === 'all' ||
-            (statusFilter.value === 'overdue'
-                ? isTaskOverdue(t)
-                : t.status === statusFilter.value);
-
-        return matchesFarm && matchesStatus;
-    }),
+watch(
+    () => props.filters,
+    (filters) => {
+        farmFilter.value = String(filters.farm);
+        statusFilter.value = filters.status;
+    },
 );
 
-const openTasksCount = computed(
-    () =>
-        props.upcomingTasks.filter(
-            (t) => t.status !== 'completed' && t.status !== 'cancelled',
-        ).length,
-);
+function filterTasks() {
+    router.get(
+        farmTasksIndex.url(currentTeamSlug.value),
+        {
+            farm: farmFilter.value === '0' ? undefined : farmFilter.value,
+            status:
+                statusFilter.value === 'open' ? undefined : statusFilter.value,
+        },
+        {
+            only: ['tasks', 'filters', 'today'],
+            preserveScroll: true,
+            preserveState: true,
+            onStart: () => {
+                loadingTasks.value = true;
+            },
+            onFinish: () => {
+                loadingTasks.value = false;
+                farmFilter.value = String(props.filters.farm);
+                statusFilter.value = props.filters.status;
+            },
+        },
+    );
+}
 
-const overdueTasksCount = computed(
-    () => props.upcomingTasks.filter(isTaskOverdue).length,
-);
+const emptyStateTitle = computed(() => {
+    if (props.tasks.prev_page_url) {
+        return 'No tasks on this page';
+    }
 
-const delayedTasksCount = computed(
-    () => props.upcomingTasks.filter((t) => t.status === 'delayed').length,
-);
+    if (props.filters.status === 'open') {
+        return 'No open tasks';
+    }
+
+    const status =
+        props.filters.status === 'overdue'
+            ? 'Overdue'
+            : props.options.taskStatuses.find(
+                  (option) => option.value === props.filters.status,
+              )?.label;
+
+    return status ? `No ${status.toLowerCase()} tasks` : 'No matching tasks';
+});
 
 const bumpFormKey = () => {
     reminderLocal.value = '';
@@ -200,13 +234,13 @@ watch(taskFarmId, () => {
                 <div class="px-4 py-3 sm:px-6">
                     <p class="text-xs text-emerald-100/75">Open tasks</p>
                     <p class="mt-0.5 text-lg font-semibold tabular-nums">
-                        {{ openTasksCount }}
+                        {{ taskCounts.open }}
                     </p>
                 </div>
                 <div class="border-s border-white/15 px-4 py-3 sm:px-6">
                     <p class="text-xs text-emerald-100/75">Overdue</p>
                     <p class="mt-0.5 text-lg font-semibold tabular-nums">
-                        {{ overdueTasksCount }}
+                        {{ taskCounts.overdue }}
                     </p>
                 </div>
                 <div
@@ -214,19 +248,24 @@ watch(taskFarmId, () => {
                 >
                     <p class="text-xs text-emerald-100/75">Delayed</p>
                     <p class="mt-0.5 text-lg font-semibold tabular-nums">
-                        {{ delayedTasksCount }}
+                        {{ taskCounts.delayed }}
                     </p>
                 </div>
             </template>
         </PageHero>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div
+            class="flex flex-wrap items-center gap-2"
+            aria-label="Task filters"
+            role="search"
+        >
             <select
                 v-model="farmFilter"
                 aria-label="Filter tasks by farm"
                 class="h-9 rounded-md border bg-card px-3 text-sm"
+                @change="filterTasks"
             >
-                <option value="all">All farms</option>
+                <option value="0">All farms</option>
                 <option
                     v-for="farm in farms"
                     :key="farm.id"
@@ -239,8 +278,9 @@ watch(taskFarmId, () => {
                 v-model="statusFilter"
                 aria-label="Filter tasks by status"
                 class="h-9 rounded-md border bg-card px-3 text-sm"
+                @change="filterTasks"
             >
-                <option value="all">All statuses</option>
+                <option value="open">Open tasks</option>
                 <option value="overdue">Overdue</option>
                 <option
                     v-for="option in options.taskStatuses"
@@ -252,9 +292,25 @@ watch(taskFarmId, () => {
             </select>
         </div>
 
-        <section v-if="filteredTasks.length > 0" class="grid gap-3">
+        <p class="sr-only" role="status">
+            {{
+                loadingTasks
+                    ? 'Loading tasks'
+                    : tasks.data.length === 0
+                      ? emptyStateTitle
+                      : tasks.data.length === 1
+                        ? '1 task shown'
+                        : `${tasks.data.length} tasks shown`
+            }}
+        </p>
+
+        <section
+            v-if="tasks.data.length > 0"
+            :aria-busy="loadingTasks"
+            class="grid gap-3"
+        >
             <article
-                v-for="task in filteredTasks"
+                v-for="task in tasks.data"
                 :key="task.id"
                 :id="`farm-task-${task.id}`"
                 tabindex="-1"
@@ -304,8 +360,11 @@ watch(taskFarmId, () => {
                 <Form
                     v-if="permissions.canManageFieldWork && currentTeamSlug"
                     v-bind="
-                        updateFarmTaskStatus.form([currentTeamSlug, task.id])
+                        updateFarmTaskStatus.form([currentTeamSlug, task.id], {
+                            query: calendarQuery,
+                        })
                     "
+                    :options="{ preserveScroll: true }"
                     class="grid gap-2 md:grid-cols-[1fr_1fr_auto]"
                     v-slot="{ errors, processing }"
                 >
@@ -337,10 +396,35 @@ watch(taskFarmId, () => {
 
         <EmptyState
             v-else
-            title="No open tasks"
-            description="Schedule vaccinations, weeding, pond sampling, or maintenance reminders."
+            :title="emptyStateTitle"
+            :description="
+                tasks.prev_page_url
+                    ? 'Go back a page to see more tasks.'
+                    : filters.status === 'open' && !filters.farm
+                      ? 'Schedule vaccinations, weeding, pond sampling, or maintenance reminders.'
+                      : 'Choose another status or farm to see more tasks.'
+            "
             :icon="ListTodo"
         />
+
+        <nav
+            v-if="tasks.prev_page_url || tasks.next_page_url"
+            class="flex gap-4 text-sm underline"
+            aria-label="Task pages"
+        >
+            <Link
+                v-if="tasks.prev_page_url"
+                :href="tasks.prev_page_url"
+                rel="prev"
+                >Previous</Link
+            >
+            <Link
+                v-if="tasks.next_page_url"
+                :href="tasks.next_page_url"
+                rel="next"
+                >Next</Link
+            >
+        </nav>
 
         <SlideOverForm
             :open="drawerOpen"
@@ -351,7 +435,11 @@ watch(taskFarmId, () => {
             <Form
                 v-if="farms.length > 0 && currentTeamSlug"
                 :key="formKey"
-                v-bind="storeFarmTask.form(currentTeamSlug)"
+                v-bind="
+                    storeFarmTask.form(currentTeamSlug, {
+                        query: calendarQuery,
+                    })
+                "
                 class="grid gap-4"
                 v-slot="{ errors, processing }"
                 @success="bumpFormKey"
