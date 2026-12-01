@@ -7,16 +7,20 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatCurrency } from '@/lib/currency';
 
-type NamedOption = { id: number; name: string };
-type ReferenceField =
-    'farm_id' | 'expense_category_id' | 'budget_id' | 'budget_line_id';
+type NamedOption = { id: number | string; name: string };
+type ArgumentField = {
+    path: string;
+    label: string;
+    value: unknown;
+    reference: boolean;
+};
 
 export type PendingApprovalItem = {
     id: string;
     tool: string;
     arguments: Record<string, unknown>;
     reason?: string | null;
-    fieldOptions?: Partial<Record<ReferenceField, NamedOption[]>>;
+    fieldOptions?: Record<string, NamedOption[] | undefined>;
     amountCurrency?: string | null;
 };
 
@@ -51,48 +55,101 @@ const TOOL_LABELS: Record<string, string> = {
 };
 
 const REFERENCE_LABELS: Record<string, string> = {
-    farm_id: 'Farm',
-    expense_category_id: 'Expense category',
+    id: 'Record',
+    assigned_to_id: 'Assignee',
     budget_id: 'Budget',
     budget_line_id: 'Budget line',
+    expense_category_id: 'Expense category',
+    farm_id: 'Farm',
+    invitation_code: 'Invitation',
+    source_unit_id: 'Source production unit',
+    target_unit_id: 'Target production unit',
+    target_cycle_id: 'Target production cycle',
+    whatsapp_intake_id: 'WhatsApp intake',
 };
 
 const editing = ref(false);
 const draftValues = ref<Record<string, string>>({});
 
-function referenceOptions(key: string): NamedOption[] | undefined {
-    if (
-        key === 'farm_id' ||
-        key === 'expense_category_id' ||
-        (props.approval.tool === 'UpdateBudgetLineTool' &&
-            (key === 'budget_id' || key === 'budget_line_id'))
-    ) {
-        return props.approval.fieldOptions?.[key] ?? [];
+function isReference(key: string): boolean {
+    return /(?:^id$|_ids?$|^invitation_code$)/.test(key);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasReferences(value: unknown): boolean {
+    return (
+        (isObject(value) || Array.isArray(value)) &&
+        Object.entries(value).some(
+            ([key, child]) =>
+                key === 'review_token' ||
+                isReference(key) ||
+                hasReferences(child),
+        )
+    );
+}
+
+function argumentFields(
+    values: Record<string, unknown> | unknown[],
+    parentPath = '',
+    parentLabel = '',
+    referenceList = false,
+): ArgumentField[] {
+    return Object.entries(values).flatMap(([key, value]) => {
+        if (key === 'review_token') {
+            return [];
+        }
+
+        const path = parentPath ? parentPath + '.' + key : key;
+        const reference = referenceList || isReference(key);
+        const fieldLabel =
+            key === 'id' && path.startsWith('commodities.')
+                ? 'Commodity'
+                : (REFERENCE_LABELS[key] ??
+                  key.replace(/_ids?$/, '').replace(/_/g, ' '));
+        const label = Array.isArray(values)
+            ? parentLabel + ' ' + (Number(key) + 1)
+            : [parentLabel, fieldLabel].filter(Boolean).join(' · ');
+
+        if (
+            (reference || hasReferences(value)) &&
+            (isObject(value) || Array.isArray(value)) &&
+            Object.keys(value).length > 0
+        ) {
+            return argumentFields(value, path, label, reference);
+        }
+
+        return [{ path, label, value, reference }];
+    });
+}
+
+function referenceOptions(field: ArgumentField): NamedOption[] | undefined {
+    if (field.reference && !Array.isArray(field.value)) {
+        return props.approval.fieldOptions?.[field.path] ?? [];
     }
 }
 
 function resetDrafts(args: Record<string, unknown>): void {
     const next: Record<string, string> = {};
 
-    for (const [key, value] of Object.entries(args)) {
-        const options = referenceOptions(key);
-
-        if (key === 'review_token') {
-            continue;
-        }
+    for (const field of argumentFields(args)) {
+        const { path, value } = field;
+        const options = referenceOptions(field);
 
         if (options) {
-            next[key] = options.some(
+            next[path] = options.some(
                 (option) => String(option.id) === String(value),
             )
                 ? String(value)
                 : '';
         } else if (value === null || value === undefined) {
-            next[key] = '';
+            next[path] = '';
         } else if (typeof value === 'object') {
-            next[key] = JSON.stringify(value);
+            next[path] = JSON.stringify(value);
         } else {
-            next[key] = String(value);
+            next[path] = String(value);
         }
     }
 
@@ -126,84 +183,124 @@ const selectionLabels = {
 };
 
 const argumentEntries = computed(() =>
-    Object.entries(
+    argumentFields(
         props.selected?.action === 'edit'
             ? props.selected.arguments
             : props.approval.arguments,
-    )
-        .filter(([key]) => key !== 'review_token')
-        .map(([key, value]) => {
-            const options = referenceOptions(key);
-            const currency =
-                key === 'amount' ? props.approval.amountCurrency : null;
-            const label = options
-                ? REFERENCE_LABELS[key]
-                : key.replace(/_/g, ' ');
-            const display = options
-                ? (options.find((option) => String(option.id) === String(value))
-                      ?.name ?? 'Unavailable')
-                : value === null || value === undefined || value === ''
-                  ? '—'
-                  : currency
-                    ? formatCurrency(String(value), currency)
-                    : typeof value === 'object'
-                      ? JSON.stringify(value)
-                      : String(value);
+    ).map((field) => {
+        const { path, value, reference } = field;
+        const options = referenceOptions(field);
+        const currency =
+            path === 'amount' ? props.approval.amountCurrency : null;
+        const display =
+            value === null || value === undefined || value === ''
+                ? '—'
+                : options
+                  ? (options.find(
+                        (option) => String(option.id) === String(value),
+                    )?.name ?? 'Unavailable')
+                  : reference
+                    ? 'None'
+                    : currency
+                      ? formatCurrency(String(value), currency)
+                      : typeof value === 'object'
+                        ? JSON.stringify(value)
+                        : String(value);
 
-            return { key, label, display, options, currency };
-        }),
+        return { ...field, display, options, currency };
+    }),
 );
 
 const hasUnresolvedReference = computed(() =>
     argumentEntries.value.some(
-        (entry) => entry.options && !draftValues.value[entry.key],
+        (entry) =>
+            entry.options &&
+            entry.value !== null &&
+            entry.value !== undefined &&
+            entry.value !== '' &&
+            !draftValues.value[entry.path],
     ),
 );
 
-function coerceEditedArguments(): Record<string, unknown> {
-    const original = props.approval.arguments ?? {};
-    const parsed: Record<string, unknown> = { ...original };
+function editedValue(field: ArgumentField): unknown {
+    const previous = field.value;
+    const raw = draftValues.value[field.path] ?? '';
+    const trimmed = raw.trim();
+    const options = referenceOptions(field);
 
-    for (const [key, raw] of Object.entries(draftValues.value)) {
-        const previous = original[key];
-        const trimmed = raw.trim();
-
-        if (referenceOptions(key)) {
-            parsed[key] = Number(raw);
-            continue;
-        }
-
-        if (typeof previous === 'number') {
-            const numeric = Number(trimmed);
-            parsed[key] =
-                trimmed !== '' && Number.isFinite(numeric) ? numeric : previous;
-            continue;
-        }
-
-        if (typeof previous === 'boolean') {
-            parsed[key] = trimmed.toLowerCase() === 'true' || trimmed === '1';
-            continue;
-        }
-
-        if (previous === null && trimmed === '') {
-            parsed[key] = null;
-            continue;
-        }
-
-        if (typeof previous === 'object' && previous !== null) {
-            try {
-                parsed[key] = JSON.parse(raw);
-            } catch {
-                parsed[key] = previous;
-            }
-
-            continue;
-        }
-
-        parsed[key] = raw;
+    if (options) {
+        return (
+            options.find((option) => String(option.id) === raw)?.id ?? previous
+        );
     }
 
-    return parsed;
+    if (field.reference) {
+        return previous;
+    }
+
+    if (typeof previous === 'number') {
+        const numeric = Number(trimmed);
+
+        return trimmed !== '' && Number.isFinite(numeric) ? numeric : previous;
+    }
+
+    if (typeof previous === 'boolean') {
+        return trimmed.toLowerCase() === 'true' || trimmed === '1';
+    }
+
+    if (previous === null && trimmed === '') {
+        return null;
+    }
+
+    if (typeof previous === 'object' && previous !== null) {
+        try {
+            return JSON.parse(raw);
+        } catch {
+            return previous;
+        }
+    }
+
+    return raw;
+}
+
+function coerceEditedArguments(): Record<string, unknown> {
+    const original = props.approval.arguments;
+    const edits = new Map(
+        argumentFields(original).map((field) => [
+            field.path,
+            editedValue(field),
+        ]),
+    );
+
+    function applyEdits(value: unknown, path: string): unknown {
+        if (edits.has(path)) {
+            return edits.get(path);
+        }
+
+        if (Array.isArray(value)) {
+            return value.map((item, index) =>
+                applyEdits(item, path + '.' + index),
+            );
+        }
+
+        if (isObject(value)) {
+            return Object.fromEntries(
+                Object.entries(value).map(([key, child]) => [
+                    key,
+                    applyEdits(child, path + '.' + key),
+                ]),
+            );
+        }
+
+        return value;
+    }
+
+    return Object.fromEntries(
+        Object.entries(original).map(([key, value]) => [
+            key,
+            applyEdits(value, key),
+        ]),
+    );
 }
 
 function submitApprove(): void {
@@ -265,10 +362,12 @@ function submitReject(): void {
         >
             <div
                 v-for="entry in argumentEntries"
-                :key="entry.key"
+                :key="entry.path"
                 class="flex items-start justify-between gap-3"
             >
-                <dt class="shrink-0 text-muted-foreground capitalize">
+                <dt
+                    class="max-w-[45%] shrink-0 wrap-break-word text-muted-foreground capitalize"
+                >
                     {{ entry.label }}
                 </dt>
                 <dd
@@ -285,20 +384,24 @@ function submitReject(): void {
         >
             <div
                 v-for="entry in argumentEntries"
-                :key="entry.key"
+                :key="entry.path"
                 class="space-y-1"
             >
                 <Label
-                    :for="`approval-${approval.id}-${entry.key}`"
+                    :for="
+                        entry.options?.length || !entry.reference
+                            ? `approval-${approval.id}-${entry.path}`
+                            : undefined
+                    "
                     class="text-xs text-muted-foreground capitalize"
                 >
                     {{ entry.label
                     }}{{ entry.currency ? ` (${entry.currency})` : '' }}
                 </Label>
                 <select
-                    v-if="entry.options"
-                    :id="`approval-${approval.id}-${entry.key}`"
-                    v-model="draftValues[entry.key]"
+                    v-if="entry.options?.length"
+                    :id="`approval-${approval.id}-${entry.path}`"
+                    v-model="draftValues[entry.path]"
                     class="h-9 w-full rounded-md border bg-background px-2 text-xs"
                     :disabled="disabled"
                 >
@@ -314,12 +417,13 @@ function submitReject(): void {
                     </option>
                 </select>
                 <Input
-                    v-else
-                    :id="`approval-${approval.id}-${entry.key}`"
-                    v-model="draftValues[entry.key]"
+                    v-else-if="!entry.reference"
+                    :id="`approval-${approval.id}-${entry.path}`"
+                    v-model="draftValues[entry.path]"
                     class="h-8 text-xs"
                     :disabled="disabled"
                 />
+                <p v-else class="text-xs">{{ entry.display }}</p>
             </div>
         </div>
 
