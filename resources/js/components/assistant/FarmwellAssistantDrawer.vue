@@ -79,6 +79,9 @@ const WRITE_TOOLS = new Set([
     'RecordDailyLogTool',
     'RecordFarmActivityTool',
     'DecideApprovalRequestTool',
+    'CorrectExpenseTool',
+    'ReplyToClarificationTool',
+    'UpdateFundingRequestTool',
 ]);
 
 const page = usePage();
@@ -535,6 +538,7 @@ async function handleAssistantResponse(
     }
 
     let mutatingToolSucceeded = false;
+    let workspaceRedirect: string | null = null;
     let receivedApprovalRequest = false;
     let completedStream = false;
     const reader = response.body.getReader();
@@ -646,8 +650,16 @@ async function handleAssistantResponse(
                     }
                 }
 
-                if (successful && WRITE_TOOLS.has(toolName)) {
+                if (
+                    successful &&
+                    (event.workspace_changed === true ||
+                        WRITE_TOOLS.has(toolName))
+                ) {
                     mutatingToolSucceeded = true;
+
+                    if (typeof event.workspace_redirect === 'string') {
+                        workspaceRedirect = event.workspace_redirect;
+                    }
                 }
             } else if (type === 'tool_approval_request') {
                 receivedApprovalRequest = true;
@@ -681,6 +693,12 @@ async function handleAssistantResponse(
         !errorMessage.value
     ) {
         pendingApprovals.value = [];
+    }
+
+    if (workspaceRedirect) {
+        router.visit(workspaceRedirect);
+
+        return;
     }
 
     if (activeConversationId.value) {

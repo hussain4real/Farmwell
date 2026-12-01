@@ -24,6 +24,7 @@ use App\Models\User;
 use App\Support\Money;
 use App\Support\PlatformAccess;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Inertia\Inertia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
@@ -43,7 +44,7 @@ class BuildFinancePageData
      */
     public function dashboard(Team $team, User $user): array
     {
-        if (! PlatformAccess::activeFor($user, $team)) {
+        if (! request()->attributes->get('farmwell_assistant_query') && ! PlatformAccess::activeFor($user, $team)) {
             $this->ensureDefaultExpenseCategories->handle($team);
         }
 
@@ -69,7 +70,7 @@ class BuildFinancePageData
             'farmFilters' => fn () => $team->farms()->orderBy('name')->get(['id', 'name']),
             'farms' => Inertia::defer(fn () => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)), 'budget-form'),
             'categories' => Inertia::defer(function () use ($team, $user) {
-                if (! PlatformAccess::activeFor($user, $team)) {
+                if (! request()->attributes->get('farmwell_assistant_query') && ! PlatformAccess::activeFor($user, $team)) {
                     $this->ensureDefaultExpenseCategories->handle($team);
                 }
 
@@ -102,9 +103,12 @@ class BuildFinancePageData
      */
     public function expenses(Team $team, User $user, string $search = ''): array
     {
-        if (! PlatformAccess::activeFor($user, $team)) {
+        $assistantQuery = request()->attributes->getBoolean('farmwell_assistant_query');
+        if (! $assistantQuery && ! PlatformAccess::activeFor($user, $team)) {
             $this->ensureDefaultExpenseCategories->handle($team);
         }
+
+        $expensePayload = fn (Expense $expense): array => $this->expensePayload($expense, $team);
 
         return [
             'permissions' => $user->toTeamPermissions($team),
@@ -117,7 +121,9 @@ class BuildFinancePageData
             'investorAgreements' => $this->investorAgreements($team)->map(fn (InvestorAgreement $agreement) => $this->investorAgreementPayload($agreement)),
             'activities' => $this->activities($team)->map(fn (FarmActivity $activity) => $this->activityPayload($activity)),
             'expenseSearch' => $search,
-            'expenses' => $this->latestExpenses($team, 25, $search)->map(fn (Expense $expense) => $this->expensePayload($expense, $team)),
+            'expenses' => fn () => $assistantQuery
+                ? $this->expenseRecords($team, $search)->paginate(request()->integer('limit', 10))->through($expensePayload)
+                : $this->latestExpenses($team, 25, $search)->map($expensePayload),
             'variance' => $this->calculateBudgetVariance->handle($team),
             'options' => $this->options(),
         ];
@@ -128,6 +134,8 @@ class BuildFinancePageData
      */
     public function externalTransfers(Team $team, User $user): array
     {
+        $transferPayload = fn (ExternalTransfer $transfer): array => $this->externalTransferPayload($transfer, $team);
+
         return [
             'permissions' => $user->toTeamPermissions($team),
             'currency' => $this->resolveTeamFinanceCurrency->handle($team),
@@ -136,7 +144,10 @@ class BuildFinancePageData
             'fundingPhases' => $this->fundingPhasesQuery($team)->map(fn (FundingPhase $phase) => $this->fundingPhaseSummaryPayload($phase)),
             'expenses' => $this->latestExpenses($team, 25)->map(fn (Expense $expense) => $this->expenseSummaryPayload($expense)),
             'investorAgreements' => $this->investorAgreements($team)->map(fn (InvestorAgreement $agreement) => $this->investorAgreementPayload($agreement)),
-            'externalTransfers' => $this->latestExternalTransfers($team, 25)->map(fn (ExternalTransfer $transfer) => $this->externalTransferPayload($transfer, $team)),
+            'externalTransfers' => fn () => request()->attributes->getBoolean('farmwell_assistant_query')
+                ? $this->transferRecords($team, request()->string('search')->toString())
+                    ->paginate(request()->integer('limit', 10))->through($transferPayload)
+                : $this->latestExternalTransfers($team, 25)->map($transferPayload),
             'options' => $this->options(),
         ];
     }
@@ -250,14 +261,19 @@ class BuildFinancePageData
      */
     private function latestExpenses(Team $team, int $limit, string $search = ''): Collection
     {
+        return $this->expenseRecords($team, $search)->limit($limit)->get();
+    }
+
+    /** @return HasMany<Expense, Team> */
+    private function expenseRecords(Team $team, string $search): HasMany
+    {
         return $team->expenses()
             ->matchingRecord($search)
             ->with(['farm', 'productionCycle', 'expenseCategory', 'budget', 'fundingPhase', 'farmActivity', 'investorAgreement.investor', 'media'])
             ->withExists(['inventoryMovements', 'externalTransfers'])
             ->latest('incurred_on')
             ->latest()
-            ->limit($limit)
-            ->get();
+            ->orderByDesc('id');
     }
 
     /**
@@ -265,12 +281,24 @@ class BuildFinancePageData
      */
     private function latestExternalTransfers(Team $team, int $limit): Collection
     {
+        return $this->transferRecords($team, '')->limit($limit)->get();
+    }
+
+    /** @return HasMany<ExternalTransfer, Team> */
+    private function transferRecords(Team $team, string $search): HasMany
+    {
+        $pattern = '%'.$search.'%';
+
         return $team->externalTransfers()
             ->with(['farm', 'productionCycle', 'budget', 'fundingPhase', 'expense', 'investorAgreement.investor', 'reconciliations', 'media'])
+            ->when($search !== '', fn ($transfers) => $transfers->where(fn ($records) => $records
+                ->whereLike('reference', $pattern)
+                ->orWhereLike('transfer_type', $pattern)
+                ->orWhereLike('counterparty_name', $pattern)
+                ->orWhereLike('notes', $pattern)))
             ->latest('transferred_on')
             ->latest()
-            ->limit($limit)
-            ->get();
+            ->orderByDesc('id');
     }
 
     /**

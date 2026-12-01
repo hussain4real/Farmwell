@@ -25,6 +25,7 @@ use Laravel\Ai\Models\ConversationMessage;
 use Laravel\Ai\Responses\StreamableAgentResponse;
 use Laravel\Ai\Storage\DatabaseConversationStore;
 use Laravel\Ai\Streaming\Events\ToolApprovalRequest;
+use Laravel\Ai\Streaming\Events\ToolResult;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
@@ -66,18 +67,15 @@ class AssistantController extends Controller
 
                     foreach ($message->tool_calls as $call) {
                         $name = $call['name'] ?? '';
+                        $result = $this->toolPayload($call['result'] ?? null);
 
                         if ($name === 'AskUserInputTool') {
-                            $rawResult = $call['result'] ?? null;
-                            $decoded = is_string($rawResult) ? json_decode($rawResult, true) : $rawResult;
-
                             if (
-                                is_array($decoded)
-                                && ($decoded['ui_type'] ?? null) === 'input_form'
-                                && is_array($decoded['fields'] ?? null)
-                                && $decoded['fields'] !== []
+                                ($result['ui_type'] ?? null) === 'input_form'
+                                && is_array($result['fields'] ?? null)
+                                && $result['fields'] !== []
                             ) {
-                                $inputForm = $decoded;
+                                $inputForm = $result;
                             }
 
                             continue;
@@ -86,7 +84,7 @@ class AssistantController extends Controller
                         $visibleToolCalls[] = [
                             'id' => $call['id'] ?? '',
                             'name' => $name,
-                            'successful' => empty($call['failed']) && empty($call['denied']),
+                            'successful' => empty($call['failed']) && empty($call['denied']) && ! isset($result['error']),
                             'denied' => ! empty($call['denied']),
                             'answered' => PendingApproval::isAnswered($call),
                         ];
@@ -239,12 +237,14 @@ class AssistantController extends Controller
         return response()->stream(function () use ($stream, $team, $user): void {
             try {
                 foreach ($stream as $event) {
-                    $data = $event instanceof ToolApprovalRequest
-                        ? json_encode([
+                    $data = match (true) {
+                        $event instanceof ToolApprovalRequest => json_encode([
                             ...$event->toArray(),
                             'approvals' => $this->presentApprovals->handle($team, $user, $event->pendingApprovals->values()->all()),
-                        ], JSON_THROW_ON_ERROR)
-                        : (string) $event;
+                        ], JSON_THROW_ON_ERROR),
+                        $event instanceof ToolResult => $this->presentToolResult($event),
+                        default => (string) $event,
+                    };
 
                     echo 'data: '.$data."\n\n";
                 }
@@ -278,6 +278,27 @@ class AssistantController extends Controller
         ]);
     }
 
+    private function presentToolResult(ToolResult $event): string
+    {
+        $result = $this->toolPayload($event->toolResult->result);
+        $successful = $event->successful && ! isset($result['error']);
+
+        return json_encode([
+            ...$event->toArray(),
+            'successful' => $successful,
+            'workspace_changed' => $successful && ($result['saved'] ?? false) === true,
+            'workspace_redirect' => $successful ? ($result['workspace_redirect'] ?? null) : null,
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    /** @return array<string, mixed> */
+    private function toolPayload(mixed $result): array
+    {
+        $decoded = is_string($result) ? json_decode($result, true) : $result;
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
     /**
      * @return list<string>
      */
@@ -297,12 +318,15 @@ class AssistantController extends Controller
                 'What is our current funding balance and recent spend?',
                 'Request a funding release for this farm',
                 'Record a new farm expense for today',
+                'Show my budgets and help me edit a budget line',
+                'What farm tasks are due this week?',
             ];
         }
 
         return [
             'Give me a quick overview of active cycles, stock, and open tasks',
             'Log today\'s daily production metrics',
+            'What farm tasks are due this week?',
         ];
     }
 }

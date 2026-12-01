@@ -33,6 +33,7 @@ use App\Models\Team;
 use App\Models\User;
 use App\Models\WhatsappIntake;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\Pivot;
 use Inertia\Inertia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
@@ -225,7 +226,21 @@ class BuildFarmOperationsPageData
                     'productionCycles' => $farm->productionCycles->map(fn (ProductionCycle $cycle) => $cycle->only(['id', 'name'])),
                 ]), 'field-diary-form'),
             'commodities' => Inertia::defer(fn () => $team->commodities()->orderBy('name')->get(['id', 'name'])->map(fn (Commodity $commodity) => $commodity->only(['id', 'name'])), 'field-diary-form'),
-            'latestActivities' => fn () => $this->latestActivities($team, 12)->map(fn (FarmActivity $activity) => $this->activityPayload($activity, $team)),
+            'latestActivities' => function () use ($team) {
+                $payload = fn (FarmActivity $activity): array => $this->activityPayload($activity, $team);
+
+                if (! request()->attributes->getBoolean('farmwell_assistant_query')) {
+                    return $this->latestActivities($team, 12)->map($payload);
+                }
+
+                $search = request()->string('search')->toString();
+                $pattern = '%'.$search.'%';
+
+                return $this->activityRecords($team)
+                    ->when($search !== '', fn ($activities) => $activities->where(fn ($records) => $records
+                        ->whereLike('activity_type', $pattern)->orWhereLike('description', $pattern)))
+                    ->paginate(request()->integer('limit', 10))->through($payload);
+            },
             'options' => [
                 'activityStatuses' => FarmActivityStatus::options(),
                 'evidenceVisibilities' => $this->evidenceVisibilityOptions(),
@@ -240,18 +255,33 @@ class BuildFarmOperationsPageData
      */
     public function taskCalendar(Team $team, User $user, int $linkedTaskId = 0): array
     {
-        $tasks = $this->upcomingTasks($team, 25);
-        if ($linkedTaskId > 0 && ! $tasks->contains($linkedTaskId)) {
-            $linked = $team->farmTasks()->with(['farm', 'productionUnit', 'productionCycle', 'assignedTo'])->find($linkedTaskId);
-            if ($linked !== null) {
-                $tasks->prepend($linked);
-            }
-        }
-
         return [
             'permissions' => $user->toTeamPermissions($team),
             'farms' => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)),
-            'upcomingTasks' => $tasks->map(fn (FarmTask $task) => $this->taskPayload($task)),
+            'upcomingTasks' => function () use ($team, $linkedTaskId) {
+                $payload = fn (FarmTask $task): array => $this->taskPayload($task);
+                if (request()->attributes->getBoolean('farmwell_assistant_query')) {
+                    $search = request()->string('search')->toString();
+                    $pattern = '%'.$search.'%';
+
+                    return $this->taskRecords($team, $linkedTaskId)
+                        ->when($search !== '', fn ($tasks) => $tasks->where(fn ($records) => $records
+                            ->whereLike('title', $pattern)
+                            ->orWhereLike('activity_type', $pattern)
+                            ->orWhereLike('description', $pattern)))
+                        ->paginate(request()->integer('limit', 10))->through($payload);
+                }
+
+                $tasks = $this->upcomingTasks($team, 25);
+                if ($linkedTaskId > 0 && ! $tasks->contains($linkedTaskId)) {
+                    $linked = $this->taskRecords($team, $linkedTaskId)->first();
+                    if ($linked !== null) {
+                        $tasks->prepend($linked);
+                    }
+                }
+
+                return $tasks->map($payload);
+            },
             'assignees' => $user->can('manageFieldWork', $team)
                 ? $team->members()->orderBy('name')->get(['users.id', 'users.name'])
                     ->filter(fn (User $member): bool => $member->can('viewFieldWork', $team))
@@ -369,6 +399,12 @@ class BuildFarmOperationsPageData
      */
     private function latestActivities(Team $team, int $limit): Collection
     {
+        return $this->activityRecords($team)->limit($limit)->get();
+    }
+
+    /** @return HasMany<FarmActivity, Team> */
+    private function activityRecords(Team $team): HasMany
+    {
         return $team->farmActivities()
             ->withAggregate('farm as farm_name', 'name')
             ->withAggregate('productionUnit as production_unit_name', 'name')
@@ -378,8 +414,7 @@ class BuildFarmOperationsPageData
             ->with('media')
             ->latest('activity_date')
             ->latest()
-            ->limit($limit)
-            ->get();
+            ->orderByDesc('id');
     }
 
     /**
@@ -387,13 +422,20 @@ class BuildFarmOperationsPageData
      */
     private function upcomingTasks(Team $team, int $limit): Collection
     {
+        return $this->taskRecords($team)->limit($limit)->get();
+    }
+
+    /** @return HasMany<FarmTask, Team> */
+    private function taskRecords(Team $team, int $linkedTaskId = 0): HasMany
+    {
         return $team->farmTasks()
             ->with(['farm', 'productionUnit', 'productionCycle', 'assignedTo'])
-            ->whereNotIn('status', [FarmTaskStatus::Completed->value, FarmTaskStatus::Cancelled->value])
+            ->when($linkedTaskId > 0,
+                fn ($tasks) => $tasks->whereKey($linkedTaskId),
+                fn ($tasks) => $tasks->whereNotIn('status', [FarmTaskStatus::Completed->value, FarmTaskStatus::Cancelled->value]))
             ->orderBy('due_on')
             ->latest()
-            ->limit($limit)
-            ->get();
+            ->orderByDesc('id');
     }
 
     /**
