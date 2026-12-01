@@ -43,7 +43,7 @@ class BuildFinancePageData
      */
     public function dashboard(Team $team, User $user): array
     {
-        if (! PlatformAccess::activeFor($user, $team)) {
+        if (! request()->attributes->get('farmwell_assistant_query') && ! PlatformAccess::activeFor($user, $team)) {
             $this->ensureDefaultExpenseCategories->handle($team);
         }
 
@@ -69,7 +69,7 @@ class BuildFinancePageData
             'farmFilters' => fn () => $team->farms()->orderBy('name')->get(['id', 'name']),
             'farms' => Inertia::defer(fn () => $this->farms($team)->map(fn (Farm $farm) => $this->farmPayload($farm)), 'budget-form'),
             'categories' => Inertia::defer(function () use ($team, $user) {
-                if (! PlatformAccess::activeFor($user, $team)) {
+                if (! request()->attributes->get('farmwell_assistant_query') && ! PlatformAccess::activeFor($user, $team)) {
                     $this->ensureDefaultExpenseCategories->handle($team);
                 }
 
@@ -102,7 +102,7 @@ class BuildFinancePageData
      */
     public function expenses(Team $team, User $user, string $search = ''): array
     {
-        if (! PlatformAccess::activeFor($user, $team)) {
+        if (! request()->attributes->get('farmwell_assistant_query') && ! PlatformAccess::activeFor($user, $team)) {
             $this->ensureDefaultExpenseCategories->handle($team);
         }
 
