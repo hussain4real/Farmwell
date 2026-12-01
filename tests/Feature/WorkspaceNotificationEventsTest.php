@@ -56,7 +56,7 @@ test('assigned task alerts and local-time reminders reach their recipients once'
     $this->assertDatabaseMissing('workspace_notifications', ['subject_id' => $finished->id]);
 
     $this->get(route('farm-tasks.index', ['current_team' => $this->team, 'task' => $finished->id]))
-        ->assertInertia(fn (Assert $page) => $page->where('upcomingTasks.0.id', $finished->id)->has('assignees', 2));
+        ->assertInertia(fn (Assert $page) => $page->where('tasks.data.0.id', $finished->id)->has('assignees', 2));
 });
 
 test('the daily digest and due task scans skip frozen workspaces', function () {
