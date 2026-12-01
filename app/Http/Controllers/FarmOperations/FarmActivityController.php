@@ -20,7 +20,7 @@ class FarmActivityController extends Controller
         $user = $request->user();
         assert($user instanceof User);
 
-        $recordFarmActivity->handle(
+        $activity = $recordFarmActivity->handle(
             team: $currentTeam,
             actor: $user,
             attributes: $request->activityAttributes(),
@@ -28,6 +28,15 @@ class FarmActivityController extends Controller
             evidenceCaption: $request->evidenceCaption(),
             evidenceVisibility: $request->evidenceVisibility(),
         );
+
+        if ($request->attributes->getBoolean('farmwell_assistant_write')) {
+            request()->attributes->set('farmwell_assistant_saved_record', [
+                'description' => $activity->description,
+                'activity_type' => $activity->activity_type,
+                'activity_date' => $activity->activity_date->toDateString(),
+                'status' => $activity->status->value,
+            ]);
+        }
 
         Inertia::flash('toast', ['type' => 'success', 'message' => __('Activity recorded.')]);
 

@@ -60,6 +60,7 @@ use App\Models\WhatsappIntake;
 use App\Models\WorkspaceNotification;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -1419,6 +1420,78 @@ test('a farm operator reviews a field log by named cycle and field, then approve
         'recorded_by_id' => $operator->id,
         'description' => 'Watered peppers for 20 minutes',
     ]);
+});
+
+test('the model receives the saved diary text and nested budget amount after confirmation edits', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $category = ExpenseCategory::factory()->for($team)->create();
+    $diary = [
+        'farm_id' => $farm->id, 'activity_date' => '2026-12-01',
+        'activity_type' => 'Irrigation', 'description' => 'Watered peppers', 'status' => 'completed',
+    ];
+    $line = ['expense_category_id' => $category->id, 'description' => 'Seeds', 'planned_amount' => '10.00'];
+    $budget = ['farm_id' => $farm->id, 'name' => 'Recap QA draft', 'lines' => [$line]];
+
+    $sse = fn (array $events): string => collect($events)
+        ->map(fn (array $event): string => 'data: '.json_encode($event, JSON_THROW_ON_ERROR)."\n\n")
+        ->implode('');
+    $calls = [
+        ['id' => 'fc_diary', 'call_id' => 'call_diary', 'name' => 'RecordFieldDiaryActivityTool', 'arguments' => json_encode($diary, JSON_THROW_ON_ERROR)],
+        ['id' => 'fc_budget', 'call_id' => 'call_budget', 'name' => 'CreateBudgetTool', 'arguments' => json_encode($budget, JSON_THROW_ON_ERROR)],
+    ];
+    $proposal = [];
+
+    foreach ($calls as $index => $call) {
+        $proposal[] = ['type' => 'response.output_item.added', 'output_index' => $index, 'item' => ['type' => 'function_call', ...$call]];
+        $proposal[] = ['type' => 'response.function_call_arguments.done', 'item_id' => $call['id'], 'arguments' => $call['arguments']];
+    }
+
+    $proposal[] = ['type' => 'response.completed', 'response' => [
+        'id' => 'resp_proposal', 'status' => 'completed', 'output' => [['type' => 'function_call']],
+    ]];
+
+    config([
+        'ai.default' => 'openai', 'ai.providers.openai.key' => 'test-key',
+        'ai.providers.openai.url' => 'https://api.openai.com/v1', 'ai.providers.openai.store' => false,
+    ]);
+    Http::preventStrayRequests();
+    Http::fakeSequence('https://api.openai.com/v1/responses')
+        ->push($sse($proposal), 200, ['Content-Type' => 'text/event-stream'])
+        ->push([
+            'id' => 'resp_title', 'status' => 'completed',
+            'output' => [['type' => 'message', 'content' => [['type' => 'output_text', 'text' => 'Diary and Budget QA']]]],
+        ])
+        ->push($sse([
+            ['type' => 'response.output_text.delta', 'delta' => 'The approved changes are saved.'],
+            ['type' => 'response.completed', 'response' => ['id' => 'resp_recap', 'status' => 'completed', 'output' => [['type' => 'message']]]],
+        ]), 200, ['Content-Type' => 'text/event-stream']);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Prepare an irrigation entry for Watered peppers and a draft budget with one seed line for NGN 10.00.',
+    ])->assertOk()));
+    expect(array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'id'))->toBe(['fc_diary', 'fc_budget']);
+
+    $results = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), ['decisions' => [
+        'fc_diary' => ['action' => 'edit', 'arguments' => [...$diary, 'description' => 'Watered peppers for 20 minutes']],
+        'fc_budget' => ['action' => 'edit', 'arguments' => [...$budget, 'lines' => [[...$line, 'planned_amount' => '12']]]],
+    ]])->assertOk()));
+
+    expect($results->where('type', 'tool_result')->pluck('workspace_changed')->all())->toBe([true, true])
+        ->and($results->pluck('type')->all())->not->toContain('error');
+    $this->assertDatabaseHas('farm_activities', ['team_id' => $team->id, 'description' => 'Watered peppers for 20 minutes']);
+    $this->assertDatabaseHas('budget_lines', ['team_id' => $team->id, 'description' => 'Seeds', 'planned_amount_minor' => 1200]);
+
+    Http::assertSentCount(3);
+    $outputs = collect(Http::recorded()->last()[0]->data()['input'])
+        ->where('type', 'function_call_output')
+        ->mapWithKeys(fn (array $item): array => [$item['call_id'] => json_decode($item['output'], true, flags: JSON_THROW_ON_ERROR)]);
+    expect($outputs->keys()->all())->toBe(['call_diary', 'call_budget']);
+    expect($outputs['call_diary']['saved_record']['description'] ?? null)->toBe('Watered peppers for 20 minutes')
+        ->and($outputs['call_budget']['saved_record']['lines'] ?? null)->toBe([['description' => 'Seeds', 'planned_amount' => '12.00']]);
 });
 
 test('a farm owner sees named finance and inventory cards and can approve or decline them independently', function () {
