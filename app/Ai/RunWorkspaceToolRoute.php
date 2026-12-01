@@ -122,6 +122,10 @@ class RunWorkspaceToolRoute
 
             if ($handled && $component === null && ($response->isSuccessful() || $response instanceof RedirectResponse)) {
                 $result = ['saved' => true];
+                $savedRecord = $request->attributes->get('farmwell_assistant_saved_record');
+                if (is_array($savedRecord)) {
+                    $result['saved_record'] = $savedRecord;
+                }
 
                 if ($name === 'teams.update') {
                     $previousSlug = $team->slug;
