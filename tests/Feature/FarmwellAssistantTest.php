@@ -2,6 +2,7 @@
 
 use App\Actions\Finance\RecordExpense;
 use App\Ai\Agents\FarmwellAssistant;
+use App\Ai\RunWorkspaceToolRoute;
 use App\Ai\Tools\AskUserInputTool;
 use App\Ai\Tools\CorrectExpenseTool;
 use App\Ai\Tools\CreateFundingPhaseTool;
@@ -10,6 +11,7 @@ use App\Ai\Tools\GetFinanceSummaryTool;
 use App\Ai\Tools\GetInvestorSummaryTool;
 use App\Ai\Tools\GetWorkspaceOverviewTool;
 use App\Ai\Tools\ListPendingApprovalsTool;
+use App\Ai\Tools\QueryWorkspaceTool;
 use App\Ai\Tools\RecordDailyLogTool;
 use App\Ai\Tools\RecordExpenseTool;
 use App\Ai\Tools\RecordFarmActivityTool;
@@ -17,6 +19,7 @@ use App\Ai\Tools\RecordFundingReleaseTool;
 use App\Ai\Tools\ReplyToClarificationTool;
 use App\Ai\Tools\UpdateAgreementFundingTool;
 use App\Ai\Tools\UpdateFundingRequestTool;
+use App\Ai\Tools\WorkspaceActionTool;
 use App\Enums\ApprovalRequestStatus;
 use App\Enums\ApprovalRequestType;
 use App\Enums\FarmTaskStatus;
@@ -26,11 +29,15 @@ use App\Enums\PlatformRole;
 use App\Enums\ProductionCycleStatus;
 use App\Enums\TeamRole;
 use App\Http\Middleware\SignalQueuedWork;
+use App\Models\AiSummary;
 use App\Models\ApprovalRequest;
 use App\Models\AuditEvent;
+use App\Models\Budget;
+use App\Models\BudgetLine;
 use App\Models\DistributionRecord;
 use App\Models\Expense;
 use App\Models\ExpenseCategory;
+use App\Models\ExternalTransfer;
 use App\Models\Farm;
 use App\Models\FarmActivity;
 use App\Models\FarmTask;
@@ -39,12 +46,15 @@ use App\Models\InventoryItem;
 use App\Models\InvestorAgreement;
 use App\Models\ProductionCycle;
 use App\Models\ProductionLog;
+use App\Models\ReportArtifact;
 use App\Models\Team;
+use App\Models\TeamInvitation;
 use App\Models\TeamSetting;
 use App\Models\User;
 use App\Models\WorkspaceNotification;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Laravel\Ai\Approvals\Approval;
@@ -54,7 +64,9 @@ use Laravel\Ai\Exceptions\ApprovalMismatchException;
 use Laravel\Ai\Models\Conversation;
 use Laravel\Ai\Models\ConversationMessage;
 use Laravel\Ai\Responses\AgentResponse;
+use Laravel\Ai\Responses\Data\ToolCall;
 use Laravel\Ai\Tools\Request as ToolRequest;
+use Laravel\Ai\Tools\ToolNameResolver;
 
 function attachTeamMember(Team $team, TeamRole $role = TeamRole::Owner): User
 {
@@ -131,6 +143,7 @@ test('assistant instructions and tools adapt strictly to user role', function ()
     $otherInvestor = attachTeamMember($team, TeamRole::Investor);
 
     $farm = Farm::factory()->for($team)->create(['name' => 'Pond North', 'farm_type' => FarmType::Aquaculture]);
+    $otherFarm = Farm::factory()->for($team)->create(['name' => 'Unrelated pond']);
     ExpenseCategory::factory()->for($team)->create(['name' => 'Fish Feed']);
 
     InvestorAgreement::factory()->create([
@@ -141,15 +154,16 @@ test('assistant instructions and tools adapt strictly to user role', function ()
     ]);
     InvestorAgreement::factory()->create([
         'team_id' => $team->id,
-        'farm_id' => $farm->id,
+        'farm_id' => $otherFarm->id,
         'investor_id' => $otherInvestor->id,
         'title' => 'Private Other Investor Agreement',
     ]);
 
     $ownerAssistant = new FarmwellAssistant($team, $owner);
-    $ownerTools = array_map('get_class', [...$ownerAssistant->tools()]);
+    $ownerTools = collect($ownerAssistant->tools())->reject(fn (Tool $tool): bool => $tool instanceof WorkspaceActionTool)->map('get_class')->all();
     expect($ownerTools)->toEqualCanonicalizing([
         AskUserInputTool::class,
+        QueryWorkspaceTool::class,
         GetWorkspaceOverviewTool::class,
         GetFinanceSummaryTool::class,
         GetInvestorSummaryTool::class,
@@ -166,8 +180,9 @@ test('assistant instructions and tools adapt strictly to user role', function ()
     ]);
 
     $operatorAssistant = new FarmwellAssistant($team, $operator);
-    expect(array_map('get_class', [...$operatorAssistant->tools()]))->toEqualCanonicalizing([
+    expect(collect($operatorAssistant->tools())->reject(fn (Tool $tool): bool => $tool instanceof WorkspaceActionTool)->map('get_class')->all())->toEqualCanonicalizing([
         AskUserInputTool::class,
+        QueryWorkspaceTool::class,
         GetWorkspaceOverviewTool::class,
         RecordDailyLogTool::class,
         RecordFarmActivityTool::class,
@@ -177,15 +192,21 @@ test('assistant instructions and tools adapt strictly to user role', function ()
 
     $investorAssistant = new FarmwellAssistant($team, $investor);
     $investorTools = [...$investorAssistant->tools()];
-    expect(array_map('get_class', $investorTools))->toEqualCanonicalizing([
+    expect(collect($investorTools)->reject(fn (Tool $tool): bool => $tool instanceof WorkspaceActionTool)->map('get_class')->all())->toEqualCanonicalizing([
         AskUserInputTool::class,
+        QueryWorkspaceTool::class,
         GetInvestorSummaryTool::class,
         ListPendingApprovalsTool::class,
         DecideApprovalRequestTool::class,
     ])->and($investorAssistant->instructions())
         ->toContain('Investor Visible Agreement')
-        ->not->toContain('Private Other Investor Agreement')
+        ->not->toContain('Private Other Investor Agreement', 'Unrelated pond')
         ->not->toContain('Fish Feed');
+
+    $toolNames = fn (FarmwellAssistant $agent): array => collect($agent->tools())->map(fn (Tool $tool): string => ToolNameResolver::resolve($tool))->all();
+    expect($toolNames($ownerAssistant))->toContain('UpdateBudgetTool', 'ScheduleFarmTaskTool', 'InviteWorkspaceMemberTool')
+        ->and($toolNames($operatorAssistant))->toContain('ScheduleFarmTaskTool')->not->toContain('UpdateBudgetTool', 'InviteWorkspaceMemberTool')
+        ->and($toolNames($investorAssistant))->not->toContain('UpdateBudgetTool', 'ScheduleFarmTaskTool');
 
     $schemaFactory = new JsonSchemaTypeFactory;
     foreach ([...$ownerAssistant->tools(), ...$investorTools] as $tool) {
@@ -924,4 +945,620 @@ test('a paused assistant turn waits for both cards and records the confirmed dec
         ['action' => 'reject', 'reason' => 'Declined by user.'],
         ApprovalRequestStatus::ClarificationRequested,
     ],
+]);
+
+test('assistant reads the same visible named budgets through a real SDK tool call', function () {
+    $team = Team::factory()->pro()->create();
+    $farm = Farm::factory()->for($team)->create(['name' => 'Naivasha Horticulture Farm']);
+    $owner = attachTeamMember($team);
+    Budget::factory()->for($team)->for($farm)->create(['name' => 'Seedling budget']);
+    $otherTeam = Team::factory()->create();
+    Budget::factory()->for($otherTeam)->for(Farm::factory()->for($otherTeam))->create(['name' => 'Other farm confidential budget']);
+
+    FarmwellAssistant::fake([
+        new ToolCall('call_budgets', 'QueryWorkspaceTool', ['resource' => 'budgets', 'section' => 'budgets']),
+        'Here is your budget.',
+    ]);
+
+    $events = parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show me my budgets',
+    ])->assertOk());
+
+    $results = collect($events)->firstWhere('type', 'tool_result');
+    expect(json_encode($results, JSON_THROW_ON_ERROR))->toContain('Seedling budget', 'Naivasha Horticulture Farm')
+        ->not->toContain('Other farm confidential budget', 'permissions');
+});
+
+test('assistant schedules a task and edits a budget only after their confirmation cards are approved', function (bool $approveTask) {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $assignee = attachTeamMember($team, TeamRole::Operator);
+    $farm = Farm::factory()->for($team)->create();
+    $budget = Budget::factory()->for($team)->for($farm)->create(['name' => 'Initial budget', 'notes' => 'Keep these notes']);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('call_task', 'ScheduleFarmTaskTool', [
+                'farm_id' => $farm->id,
+                'title' => 'Inspect seedlings',
+                'assigned_to_id' => $assignee->id,
+                'due_on' => '2026-12-06',
+                'reminder_at' => '2026-12-06T09:30:00+03:00',
+            ]),
+            new PendingApproval('call_budget', 'UpdateBudgetTool', [
+                'budget_id' => $budget->id,
+                'name' => 'Seedling budget',
+                'status' => $budget->status->value,
+            ]),
+        ]),
+        'Both choices were processed.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Schedule the field task and rename my budget.',
+    ])->assertOk()));
+    expect(array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'id'))
+        ->toBe(['call_task', 'call_budget']);
+    expect($budget->fresh()->name)->toBe('Initial budget');
+    $this->assertDatabaseCount('farm_tasks', 0);
+    $this->assertDatabaseCount('workspace_notifications', 0);
+
+    $submitted = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => [
+            'call_task' => ['action' => $approveTask ? 'approve' : 'reject'],
+            'call_budget' => ['action' => 'approve'],
+        ],
+    ])->assertOk()));
+
+    expect($submitted->pluck('type')->all())->not->toContain('approval_mismatch', 'error')
+        ->and($budget->fresh()->name)->toBe('Seedling budget')
+        ->and($budget->fresh()->notes)->toBe('Keep these notes');
+    $changes = $submitted->where('type', 'tool_result')->where('workspace_changed', true)->pluck('tool_id');
+    expect($changes->all())->toEqualCanonicalizing($approveTask ? ['call_task', 'call_budget'] : ['call_budget']);
+
+    if ($approveTask) {
+        $task = FarmTask::query()->where('title', 'Inspect seedlings')->sole();
+        expect($task->assigned_to_id)->toBe($assignee->id)
+            ->and($task->reminder_at->utc()->format('H:i'))->toBe('06:30');
+        $this->assertDatabaseHas('workspace_notifications', ['kind' => 'task.assigned', 'user_id' => $assignee->id]);
+    } else {
+        $this->assertDatabaseCount('farm_tasks', 0);
+        $this->assertDatabaseCount('workspace_notifications', 0);
+    }
+})->with([true, false]);
+
+test('assistant writes keep the web form validation and reject records outside the workspace', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $otherTeam = Team::factory()->create();
+    $foreignBudget = Budget::factory()->for($otherTeam)->for(Farm::factory()->for($otherTeam))->create(['name' => 'Other workspace budget']);
+    $outsider = attachTeamMember($otherTeam, TeamRole::Operator);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('call_invalid', 'ScheduleFarmTaskTool', [
+                'farm_id' => $farm->id, 'title' => 'Invalid assignee', 'assigned_to_id' => $outsider->id, 'due_on' => '2026-12-06',
+            ]),
+            new PendingApproval('call_foreign', 'UpdateBudgetTool', [
+                'budget_id' => $foreignBudget->id, 'name' => 'Should not be written', 'status' => $foreignBudget->status->value,
+            ]),
+        ]),
+        'Those changes could not be made.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Assign the task and edit a budget.',
+    ])->assertOk()));
+    $submitted = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => ['call_invalid' => ['action' => 'approve'], 'call_foreign' => ['action' => 'approve']],
+    ])->assertOk()));
+
+    expect(json_encode($submitted->where('type', 'tool_result')->values(), JSON_THROW_ON_ERROR))
+        ->toContain('The assigned user must belong to this team', 'The record is unavailable or you do not have permission')
+        ->and($foreignBudget->fresh()->name)->toBe('Other workspace budget');
+    expect($submitted->where('type', 'tool_result')->pluck('successful')->all())->toBe([false, false])
+        ->and($submitted->where('type', 'tool_result')->pluck('workspace_changed')->all())->toBe([false, false]);
+    $this->assertDatabaseCount('farm_tasks', 0);
+    $this->assertDatabaseCount('workspace_notifications', 0);
+});
+
+test('assistant queries reject unsupported resources, sections and missing record selections', function () {
+    $team = Team::factory()->pro()->create();
+    $operator = attachTeamMember($team, TeamRole::Operator);
+    FarmwellAssistant::fake([
+        new ToolCall('call_forbidden', 'QueryWorkspaceTool', ['resource' => 'budgets']),
+        new ToolCall('call_section', 'QueryWorkspaceTool', ['resource' => 'tasks', 'section' => 'auth']),
+        new ToolCall('call_without_farm', 'QueryWorkspaceTool', ['resource' => 'farm']),
+        'Please choose a farm.',
+    ]);
+
+    $results = collect(parseSsePayloads($this->actingAs($operator)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Look up records.',
+    ])->assertOk()))->where('type', 'tool_result');
+
+    expect(json_encode($results, JSON_THROW_ON_ERROR))->toContain(
+        'You do not have access to this workspace resource.',
+        'That section is unavailable for this resource.',
+        'A valid farm_id is required.',
+    );
+});
+
+test('assistant reads cycle PDF links, filters named records and keeps private props out of results', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $cycle = ProductionCycle::factory()->for($team)->for($farm)->create();
+    Budget::factory()->for($team)->for($farm)->create(['name' => 'Seeds early', 'created_at' => '2026-11-01']);
+    Budget::factory()->for($team)->for($farm)->create(['name' => 'Seeds late', 'created_at' => '2026-11-15']);
+    Budget::factory()->for($team)->for($farm)->create(['name' => 'Fertilizer']);
+    Expense::factory()->for($team)->for($farm)->create(['description' => 'Purchased carrots']);
+    Expense::factory()->for($team)->for($farm)->create(['description' => 'Purchased boots']);
+
+    FarmwellAssistant::fake([
+        new ToolCall('cycle_pdf', 'QueryWorkspaceTool', ['resource' => 'production_cycle', 'section' => 'cycle', 'farm_id' => $farm->id, 'production_cycle_id' => $cycle->id]),
+        new ToolCall('budgets_search', 'QueryWorkspaceTool', ['resource' => 'budgets', 'search' => 'seeds', 'limit' => 1, 'page' => 2]),
+        new ToolCall('expenses_search', 'QueryWorkspaceTool', ['resource' => 'expenses', 'section' => 'expenses', 'search' => 'carrots']),
+        'Here are the matching records.',
+    ]);
+
+    $results = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show the cycle, budgets for seeds, and carrots expenses.',
+    ])->assertOk()))->where('type', 'tool_result')->values();
+
+    expect(json_decode($results[0]['result'], true, flags: JSON_THROW_ON_ERROR)['summary_pdf'])
+        ->toBe(route('farms.production-cycles.summary-pdf', [$team, $farm, $cycle], absolute: false));
+    expect(json_encode($results[1], JSON_THROW_ON_ERROR))
+        ->toContain('Seeds early')
+        ->not->toContain('Seeds late', 'Fertilizer');
+    expect(json_encode($results[2], JSON_THROW_ON_ERROR))->toContain('Purchased carrots')->not->toContain('Purchased boots');
+});
+
+test('assistant returns report download links scoped to the visible budget', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $budget = Budget::factory()->for($team)->for($farm)->create();
+    $artifact = [
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'generated_by_id' => $owner->id,
+        'type' => 'budget_variance',
+        'period_start' => '2026-10-01',
+        'period_end' => '2026-11-01',
+        'filters' => ['budget_id' => $budget->id],
+        'document' => '',
+    ];
+    $ready = ReportArtifact::create([...$artifact, 'status' => 'ready']);
+    $queued = ReportArtifact::create([...$artifact, 'status' => 'queued']);
+
+    FarmwellAssistant::fake([
+        new ToolCall('exports', 'QueryWorkspaceTool', ['resource' => 'budget_exports', 'budget_id' => $budget->id]),
+        new ToolCall('inbox', 'QueryWorkspaceTool', ['resource' => 'notifications']),
+        'Here are the reports.',
+    ]);
+
+    $results = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show budget reports and my inbox.',
+    ])->assertOk()))->where('type', 'tool_result')->values();
+
+    $exports = collect(json_decode($results[0]['result'], true, flags: JSON_THROW_ON_ERROR)['data']['exports'])->keyBy('id');
+    expect($exports[$ready->id]['download_url'])->toBe(route('finance.budget-exports.download', [$team, $budget, $ready->id], absolute: false))
+        ->and($exports[$queued->id])->not->toHaveKey('download_url');
+    expect(json_encode($results[1], JSON_THROW_ON_ERROR))->toContain('notifications');
+});
+
+test('assistant approval preserves workspace settings controls and report throttling', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $budget = Budget::factory()->for($team)->for($farm)->create();
+    $limitKey = md5('report-generation'.$owner->id);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('no_digest', 'UpdateDailyFarmDigestTool', ['value' => ['enabled' => false]]),
+            new PendingApproval('invalid_nested', 'UpdateInvestorTransparencyTool', ['value' => ['enabled' => true, 'plan' => 'investor_pilot']]),
+            new PendingApproval('invalid_scalar', 'UpdateDailyFarmDigestTool', ['value' => 'enabled']),
+            new PendingApproval('export', 'GenerateBudgetExportTool', ['budget_id' => $budget->id, 'period_start' => '2026-10-01', 'period_end' => '2026-11-01']),
+        ]),
+        'The digest setting was updated.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Turn off daily digests and generate a budget export.',
+    ])->assertOk()));
+
+    for ($attempt = 0; $attempt < 10; $attempt++) {
+        RateLimiter::hit($limitKey);
+    }
+
+    $submitted = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => [
+            'no_digest' => ['action' => 'approve'],
+            'invalid_nested' => ['action' => 'approve'],
+            'invalid_scalar' => ['action' => 'approve'],
+            'export' => ['action' => 'approve'],
+        ],
+    ])->assertOk()));
+
+    expect(json_encode($submitted->where('type', 'tool_result')->values(), JSON_THROW_ON_ERROR))
+        ->toContain('The operation contains unsupported form fields.', 'Too many requests. Try again shortly.');
+    $setting = TeamSetting::query()->whereBelongsTo($team)->where('setting_key', 'daily_reminders')->sole();
+    expect($setting->value['enabled'])->toBeFalse();
+    $this->assertDatabaseMissing('team_settings', ['team_id' => $team->id, 'setting_key' => 'investor_mode']);
+    $this->assertDatabaseCount('report_artifacts', 0);
+});
+
+test('assistant lets a manager decide a plan change and keeps funding decisions with the investor', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create();
+    $plan = ApprovalRequest::factory()->for($team)->for($agreement)->create([
+        'status' => ApprovalRequestStatus::Pending, 'request_type' => ApprovalRequestType::PlanChange,
+    ]);
+    $funding = ApprovalRequest::factory()->for($team)->for($agreement)->create([
+        'status' => ApprovalRequestStatus::Pending, 'request_type' => ApprovalRequestType::FundingRelease,
+    ]);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('review_plan', 'DecideWorkspaceApprovalTool', [
+                'approval_request_id' => $plan->id, 'status' => 'approved', 'review_token' => $plan->reviewToken(),
+            ]),
+            new PendingApproval('review_funding', 'DecideWorkspaceApprovalTool', [
+                'approval_request_id' => $funding->id, 'status' => 'approved', 'review_token' => $funding->reviewToken(),
+            ]),
+        ]),
+        'I checked both requests.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Make the decisions available to me.',
+    ])->assertOk()));
+    $this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), ['decisions' => ['review_plan' => ['action' => 'approve'], 'review_funding' => ['action' => 'approve']]])->assertOk()->streamedContent();
+
+    expect($plan->fresh()->status)->toBe(ApprovalRequestStatus::Approved)
+        ->and($funding->fresh()->status)->toBe(ApprovalRequestStatus::Pending);
+});
+
+test('assistant updates a budget line and a member securely and refuses to cancel a different workspace invitation', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $operator = attachTeamMember($team, TeamRole::Operator);
+    $farm = Farm::factory()->for($team)->create();
+    $budget = Budget::factory()->for($team)->for($farm)->create();
+    $line = BudgetLine::factory()->for($budget)->create();
+    $otherInvitation = TeamInvitation::factory()->create();
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('line', 'UpdateBudgetLineTool', [
+                'budget_id' => $budget->id, 'budget_line_id' => $line->id, 'description' => 'Planting tools', 'planned_amount' => 75, 'sort_order' => 1,
+            ]),
+            new PendingApproval('member', 'UpdateWorkspaceMemberRoleTool', ['member_id' => $operator->id, 'role' => 'admin']),
+            new PendingApproval('invitation', 'CancelWorkspaceInvitationTool', ['invitation_code' => $otherInvitation->code]),
+        ]),
+        'I processed the choices.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Update those records.',
+    ])->assertOk()));
+    $submitted = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => ['line' => ['action' => 'approve'], 'member' => ['action' => 'approve'], 'invitation' => ['action' => 'approve']],
+    ])->assertOk()));
+
+    expect($line->fresh()->description)->toBe('Planting tools')
+        ->and($line->fresh()->planned_amount_minor)->toBe(7500)
+        ->and($operator->fresh()->teamRole($team))->toBe(TeamRole::Admin)
+        ->and($otherInvitation->fresh())->not->toBeNull();
+    expect($submitted->firstWhere('tool_id', 'invitation')['result'])->toContain('The record is unavailable or you do not have permission.');
+});
+
+test('assistant queries expose summary text, safe invitation fields and approval data without UI credentials', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create();
+    ApprovalRequest::factory()->for($team)->for($agreement)->create(['status' => ApprovalRequestStatus::Pending]);
+    TeamInvitation::factory()->for($team)->create(['email' => 'new-operator@example.test']);
+    AiSummary::factory()->for($team)->for($agreement)->create(['generated_text' => 'Our mealworm harvest summary']);
+
+    FarmwellAssistant::fake([
+        new ToolCall('requests', 'QueryWorkspaceTool', ['resource' => 'approvals', 'section' => 'approvalRequests']),
+        new ToolCall('team', 'QueryWorkspaceTool', ['resource' => 'workspace_team', 'section' => 'invitations']),
+        new ToolCall('summaries', 'QueryWorkspaceTool', ['resource' => 'summaries', 'section' => 'summaries']),
+        'Here are those records.',
+    ]);
+
+    $results = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show requests, open invitations and summaries.',
+    ])->assertOk()))->where('type', 'tool_result')->values();
+
+    expect($results[0]['result'])->toContain('approvalRequests', 'Pending')->not->toContain('reviewToken');
+    expect($results[1]['result'])->toContain('new-operator@example.test')->not->toContain('phone_url');
+    expect($results[2]['result'])->toContain('Our mealworm harvest summary')->not->toContain('source_snapshot', 'generated_html');
+});
+
+test('assistant workspace operations reject tools called outside the authenticated workspace request', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $operator = attachTeamMember($team, TeamRole::Operator);
+    $this->actingAs($owner);
+    $result = app(RunWorkspaceToolRoute::class)->handle($team, $owner, 'dashboard', []);
+
+    expect($result)->toBe(['error' => 'You do not have access to this workspace.']);
+
+    $tool = new WorkspaceActionTool($team, $operator, 'UpdateBudgetTool', 'Update a budget', 'finance.budgets.update', ['manageFinance'], []);
+    expect($tool->handle(new ToolRequest))->toContain('You do not have permission for this operation.');
+});
+
+test('assistant returns statement download links for the signed-in investor only', function () {
+    $team = Team::factory()->pro()->create();
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $otherInvestor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create();
+    $otherAgreement = InvestorAgreement::factory()->for($team)->for($farm)->for($otherInvestor, 'investor')->create();
+    $statement = ReportArtifact::create([
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'generated_by_id' => $investor->id,
+        'investor_agreement_id' => $agreement->id,
+        'type' => 'investor_statement',
+        'period_start' => '2026-10-01',
+        'period_end' => '2026-11-01',
+        'document' => '',
+        'status' => 'ready',
+    ]);
+
+    FarmwellAssistant::fake([
+        new ToolCall('own', 'QueryWorkspaceTool', ['resource' => 'investor_statements', 'investor_agreement_id' => $agreement->id]),
+        new ToolCall('foreign', 'QueryWorkspaceTool', ['resource' => 'investor_statements', 'investor_agreement_id' => $otherAgreement->id]),
+        'I found your statement.',
+    ]);
+
+    $results = collect(parseSsePayloads($this->actingAs($investor)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show these statements.',
+    ])->assertOk()))->where('type', 'tool_result')->values();
+
+    expect(json_decode($results[0]['result'], true, flags: JSON_THROW_ON_ERROR)['data']['statements'][0]['download_url'])
+        ->toBe(route('investor-statements.download', [$team, $agreement, $statement->id], absolute: false));
+    expect($results[1]['result'])->toContain('The record is unavailable or you do not have permission.');
+});
+
+test('assistant queries return an error if the source page no longer matches the expected component', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+
+    $result = null;
+    FarmwellAssistant::fake(function () use ($team, $owner, &$result): string {
+        $result = app(RunWorkspaceToolRoute::class)->handle($team, $owner, 'dashboard', [], component: 'UnknownPage', props: ['stats']);
+
+        return 'I could not read that page.';
+    });
+
+    $this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show the dashboard.',
+    ])->assertOk()->streamedContent();
+    expect($result)->toBe(['error' => 'The operation could not be completed.']);
+});
+
+test('assistant can read email preferences and changes only the signed-in account after approval', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $otherMember = attachTeamMember($team, TeamRole::Operator);
+    FarmwellAssistant::fake([
+        new ToolCall('preferences', 'QueryWorkspaceTool', ['resource' => 'notification_preferences']),
+        new ToolCall('finance', 'QueryWorkspaceTool', ['resource' => 'finance', 'section' => 'summary']),
+        new ToolCall('categories', 'QueryWorkspaceTool', ['resource' => 'budgets', 'section' => 'categories']),
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('disable_finance', 'UpdateNotificationPreferencesTool', [
+                'finance_email_enabled' => false,
+                'operations_email_enabled' => true,
+            ]),
+        ]),
+        'Finance email alerts are off.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show my finance summary and categories and turn off finance email alerts.',
+    ])->assertOk()));
+
+    expect($events->where('type', 'tool_result')->firstWhere('tool_id', 'preferences')['result'])->toContain('"financeEmailEnabled":true')->not->toContain('deviceEndpointHash');
+    expect($owner->fresh()->finance_email_enabled)->toBeTrue();
+    $this->assertDatabaseMissing('expense_categories', ['team_id' => $team->id]);
+
+    $this->postJson(route('assistant.approvals.store', [$team, $events->firstWhere('type', 'conversation')['conversation_id']]), [
+        'decisions' => ['disable_finance' => ['action' => 'approve']],
+    ])->assertOk()->streamedContent();
+    expect($owner->fresh()->finance_email_enabled)->toBeFalse()
+        ->and($owner->fresh()->operations_email_enabled)->toBeTrue()
+        ->and($otherMember->fresh()->finance_email_enabled)->toBeTrue();
+});
+
+test('farmers can query each operational page with its authorized records and form choices', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create(['name' => 'Central Farm']);
+    $resources = [
+        'dashboard' => 'stats',
+        'onboarding' => 'templates',
+        'farms' => 'commodities',
+        'farm' => 'farm',
+        'field_diary' => 'latestActivities',
+        'tasks' => 'assignees',
+        'whatsapp_intake' => 'pendingIntakes',
+        'inventory' => 'items',
+        'health' => 'events',
+        'funding_phases' => 'fundingPhases',
+        'external_transfers' => 'externalTransfers',
+        'harvests' => 'harvestRecords',
+        'investors' => 'agreements',
+        'activity_exports' => 'exports',
+        'harvest_exports' => 'exports',
+        'sales_exports' => 'exports',
+        'distribution_exports' => 'exports',
+        'workspace_team' => 'members',
+    ];
+    $results = [];
+
+    FarmwellAssistant::fake(function () use ($team, $owner, $farm, $resources, &$results): string {
+        $query = collect((new FarmwellAssistant($team, $owner))->tools())->first(fn (Tool $tool): bool => $tool instanceof QueryWorkspaceTool);
+
+        foreach ($resources as $resource => $section) {
+            $arguments = ['resource' => $resource, 'section' => $section];
+            if ($resource === 'farm') {
+                $arguments['farm_id'] = $farm->id;
+            }
+
+            $results[$resource] = json_decode($query->handle(new ToolRequest($arguments)), true, flags: JSON_THROW_ON_ERROR);
+        }
+
+        return 'Farm data retrieved.';
+    });
+
+    $this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Find my farm records.',
+    ])->assertOk()->streamedContent();
+
+    foreach ($resources as $resource => $section) {
+        expect($results[$resource] ?? null, $resource)->toHaveKey('data.'.$section);
+    }
+});
+
+test('assistant returns the new settings URL when a confirmed rename changes the workspace slug', function () {
+    $team = Team::factory()->pro()->create(['name' => 'Old Fields', 'slug' => 'old-fields']);
+    $owner = attachTeamMember($team);
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('rename', 'RenameWorkspaceTool', ['name' => 'Green Fields']),
+        ]),
+        'The workspace has been renamed.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Rename the workspace to Green Fields.',
+    ])->assertOk()));
+    $this->assertDatabaseHas('teams', ['id' => $team->id, 'slug' => 'old-fields']);
+
+    $results = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), ['decisions' => ['rename' => ['action' => 'approve']]])->assertOk()));
+    $result = $results->firstWhere('type', 'tool_result');
+    expect($team->fresh()->slug)->toBe('green-fields')
+        ->and($result['workspace_redirect'])->toBe('/settings/teams/green-fields');
+});
+
+test('assistant paginates and searches the complete authorized source past the web list limit', function (
+    string $resource, string $section, string $model, string $textField, string $dateField, string $actorField,
+) {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $attributes = [
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        $dateField => '2026-12-06',
+        'created_at' => '2026-12-01T07:00:00Z',
+        $actorField => $owner->id,
+    ];
+
+    $first = $model::factory()->create([...$attributes, $textField => 'QA matching oldest']);
+    $model::factory()->count(26)->create([...$attributes, $textField => 'QA matching later']);
+    $model::factory()->create([...$attributes, $textField => 'Unrelated record']);
+    $otherTeam = Team::factory()->create();
+    $otherFarm = Farm::factory()->for($otherTeam)->create();
+    $model::factory()->create([...$attributes, 'team_id' => $otherTeam->id, 'farm_id' => $otherFarm->id, $textField => 'QA matching private']);
+
+    FarmwellAssistant::fake([
+        new ToolCall('older_page', 'QueryWorkspaceTool', [
+            'resource' => $resource, 'section' => $section, 'search' => 'QA matching', 'page' => 3, 'limit' => 10,
+        ]),
+        'I found more matching records.',
+    ]);
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Find the older matching records.',
+    ])->assertOk()));
+    $result = json_decode($events->firstWhere('type', 'tool_result')['result'], true, flags: JSON_THROW_ON_ERROR);
+
+    expect($result['pagination'][$section])->toBe(['page' => 3, 'total' => 27, 'next_page' => null])
+        ->and($result['data'][$section])->toHaveCount(7)
+        ->and(array_column($result['data'][$section], 'id'))->toContain($first->id)
+        ->and(json_encode($result['data'], JSON_THROW_ON_ERROR))->not->toContain('QA matching private', 'Unrelated record');
+})->with([
+    'expenses' => ['expenses', 'expenses', Expense::class, 'description', 'incurred_on', 'recorded_by_id'],
+    'transfers' => ['external_transfers', 'externalTransfers', ExternalTransfer::class, 'reference', 'transferred_on', 'recorded_by_id'],
+    'open tasks' => ['tasks', 'upcomingTasks', FarmTask::class, 'title', 'due_on', 'created_by_id'],
+    'diary' => ['field_diary', 'latestActivities', FarmActivity::class, 'description', 'activity_date', 'recorded_by_id'],
+]);
+
+test('assistant distinguishes a dashboard sample from all records and can fetch an exact completed task', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    FarmTask::factory()->for($farm)->count(7)->create(['created_by_id' => $owner->id, 'status' => FarmTaskStatus::Planned]);
+    $completed = FarmTask::factory()->for($farm)->create([
+        'created_by_id' => $owner->id,
+        'status' => FarmTaskStatus::Completed,
+        'title' => 'Completed QA task',
+    ]);
+
+    FarmwellAssistant::fake([
+        new ToolCall('dashboard_tasks', 'QueryWorkspaceTool', ['resource' => 'dashboard', 'section' => 'upcomingTasks']),
+        new ToolCall('exact_task', 'QueryWorkspaceTool', ['resource' => 'tasks', 'section' => 'upcomingTasks', 'task' => $completed->id]),
+        'Here are the tasks.',
+    ]);
+    $results = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show the dashboard tasks and find the completed test task.',
+    ])->assertOk()))->where('type', 'tool_result')->values();
+
+    $sample = json_decode($results[0]['result'], true, flags: JSON_THROW_ON_ERROR)['pagination']['upcomingTasks'];
+    $found = json_decode($results[1]['result'], true, flags: JSON_THROW_ON_ERROR)['data']['upcomingTasks'];
+    expect($sample)->toBe(['page' => 1, 'total_in_snapshot' => 5, 'next_page' => null])
+        ->and(array_column($found, 'title'))->toBe(['Completed QA task']);
+});
+
+test('assistant explicitly rejects search on a paginated listing without source search', function (string $resource, string $section) {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $budget = Budget::factory()->for($team)->for($farm)->create();
+    FarmwellAssistant::fake([
+        new ToolCall('unsupported_search', 'QueryWorkspaceTool', [
+            'resource' => $resource,
+            'section' => $section,
+            'budget_id' => $budget->id,
+            'search' => 'missing keyword',
+        ]),
+        'That listing can be browsed by page.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Search these records.',
+    ])->assertOk()));
+    $toolResult = $events->firstWhere('type', 'tool_result');
+    $result = json_decode($toolResult['result'], true, flags: JSON_THROW_ON_ERROR);
+    expect($toolResult['successful'])->toBeFalse()
+        ->and($result)->toBe([
+            'error' => 'Search is unavailable for '.$section.'. Browse its pages to find the record.',
+            'section' => $section,
+        ]);
+})->with([
+    'inbox' => ['notifications', 'notifications'],
+    'budget report' => ['budget_exports', 'exports'],
 ]);
