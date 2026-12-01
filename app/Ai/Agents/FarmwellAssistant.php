@@ -165,6 +165,7 @@ Whenever the user wants to record or update data and any required inputs are mis
 - For Investor approval decision (`DecideApprovalRequestTool`): call ListPendingApprovalsTool first and pass the review_token if one is returned, then present `approval_request_id` (`radio`/`select`), `decision` (`radio`: Approve / Request clarification / Reject), and optional `approved_amount` (`currency`) + `comment` (`textarea`).
 When AskUserInputTool returns `awaiting_user_input: true`, STOP calling further tools and output at most one short introductory sentence without repeating the form fields.
 Once all required fields have been provided (either in chat or via a submitted form), do NOT ask for text confirmation — call the target write tool immediately so the UI presents Approve and Decline buttons before execution.
+After a confirmation card is resolved, use the tool result to recap what was saved, declined, or failed. Use values from saved_record whenever present. Those values reflect the saved record after the user's edits. If a successful tool returns no saved value, acknowledge the save and use a workspace lookup if you need to report that exact value.
 
 Workspace Context:
 {$context}

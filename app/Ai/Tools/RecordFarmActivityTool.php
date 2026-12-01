@@ -81,6 +81,7 @@ class RecordFarmActivityTool implements Approvable, Tool
             'activity_type' => $activity->activity_type,
             'activity_date' => $activityDate,
             'status' => $activity->status->value,
+            'saved_record' => ['description' => $activity->description],
         ]);
     }
 
