@@ -21,6 +21,7 @@ use App\Ai\Tools\RecordFundingReleaseTool;
 use App\Ai\Tools\ReplyToClarificationTool;
 use App\Ai\Tools\UpdateAgreementFundingTool;
 use App\Ai\Tools\UpdateFundingRequestTool;
+use App\Ai\WorkspaceToolCatalog;
 use App\Enums\AiUsageFeature;
 use App\Enums\ProductionCycleStatus;
 use App\Enums\TeamRole;
@@ -75,14 +76,9 @@ class FarmwellAssistant implements Agent, Conversational, HasTools, HasUsageCont
         $role = $this->user->teamRole($this->team);
         $currency = app(ResolveTeamFinanceCurrency::class)->handle($this->team);
         $plan = app(ResolveWorkspacePlan::class)->handle($this->team);
+        $gate = Gate::forUser($this->user);
 
-        $farms = Farm::query()
-            ->where('team_id', $this->team->id)
-            ->orderBy('name')
-            ->get(['id', 'name', 'farm_type']);
-
-        $agreements = Gate::forUser($this->user)->allows('viewInvestorAgreements', $this->team)
-            || Gate::forUser($this->user)->allows('viewInvestorPortal', $this->team)
+        $agreements = $gate->any(['viewInvestorAgreements', 'viewInvestorPortal'], $this->team)
             ? InvestorAgreement::query()
                 ->where('team_id', $this->team->id)
                 ->when($role === TeamRole::Investor, fn ($query) => $query->where('investor_id', $this->user->id))
@@ -90,12 +86,18 @@ class FarmwellAssistant implements Agent, Conversational, HasTools, HasUsageCont
                 ->get(['id', 'title', 'farm_id', 'currency'])
             : collect();
 
-        $categories = Gate::forUser($this->user)->allows('viewFinance', $this->team)
+        $farms = Farm::query()
+            ->where('team_id', $this->team->id)
+            ->when(! $gate->any(['viewFieldWork', 'viewFinance', 'viewInvestorAgreements'], $this->team),
+                fn ($query) => $query->whereIn('id', $agreements->pluck('farm_id')))
+            ->orderBy('name')
+            ->get(['id', 'name', 'farm_type']);
+
+        $categories = $gate->allows('viewFinance', $this->team)
             ? ExpenseCategory::query()->where('team_id', $this->team->id)->orderBy('name')->get(['id', 'name'])
             : collect();
 
-        $cycles = Gate::forUser($this->user)->allows('viewFieldWork', $this->team)
-            || Gate::forUser($this->user)->allows('viewFinance', $this->team)
+        $cycles = $gate->any(['viewFieldWork', 'viewFinance'], $this->team)
             ? ProductionCycle::query()
                 ->where('team_id', $this->team->id)
                 ->whereIn('status', [
@@ -144,6 +146,8 @@ Never invent numbers, IDs, dates, balances, or claim an action succeeded unless 
 Use farm and expense category names in replies and form labels. Keep their record IDs in tool arguments and form option values.
 Complete Farmwell tasks directly through your tools instead of writing placeholder letters, emails, or forms containing bracketed blanks such as [amount], [date], or [activities] (unless the user explicitly asks you to compose an email or WhatsApp message).
 First resolve unambiguous defaults from the Workspace Context (farm, investor agreement, today's date, expense category, production cycles) instead of running redundant read tools when context already answers them.
+Use QueryWorkspaceTool for specific live farm, production, diary, task, inventory, health, finance, harvest, investor, report, team and inbox records. Prefer a specific section and use the returned page information before saying a record is missing. Tool results link to the corresponding Farmwell screen. Use the available write tools for those workflows. Read the current record before editing when its details are needed, preserve existing fields unless the user asks to change them, and use the real record name in the chat. For task reminders, collect the intended local time and timezone when unclear and pass the time with its UTC offset.
+Reports and evidence are opened via their authorized Farmwell links. For file uploads, browser device permissions, passwords and account security, guide the user to the relevant authenticated Farmwell screen.
 Whenever the user wants to record or update data and any required inputs are missing, ALWAYS call AskUserInputTool to render an interactive rich form card instead of asking in free-text prose:
 - Include ONLY the missing fields (do not re-ask for fields already given or uniquely resolved from Workspace Context, and explain the matched farm/agreement concisely in `description`).
 - Choose the richest control type per field: use `radio` when there are 2-5 exclusive choices (e.g., few categories/farms/decisions), `select` when there are 6+ choices (or optional cycle selection), `multiselect` when multiple items can apply, `currency` for monetary amounts, `date` for dates, `number` for weights/quantities/counts, `text` for short names, and `textarea` for descriptions/notes.
@@ -157,6 +161,7 @@ Whenever the user wants to record or update data and any required inputs are mis
 - For Update agreement funding (`UpdateAgreementFundingTool`): required `investor_agreement_id` (`radio`/`select`), `amount_funded` (`currency`).
 - For Daily log (`RecordDailyLogTool`): required `farm_id`, `log_date` (`date`, default today), and relevant metric fields (`number`).
 - For Field diary activity (`RecordFarmActivityTool`): required `farm_id`, `activity_type` (`radio`/`text`), `description` (`textarea`), `activity_date` (`date`, default today).
+- For a decision managed by the workspace, use DecideWorkspaceApprovalTool after ListPendingApprovalsTool. The assigned investor decides funding releases.
 - For Investor approval decision (`DecideApprovalRequestTool`): call ListPendingApprovalsTool first and pass the review_token if one is returned, then present `approval_request_id` (`radio`/`select`), `decision` (`radio`: Approve / Request clarification / Reject), and optional `approved_amount` (`currency`) + `comment` (`textarea`).
 When AskUserInputTool returns `awaiting_user_input: true`, STOP calling further tools and output at most one short introductory sentence without repeating the form fields.
 Once all required fields have been provided (either in chat or via a submitted form), do NOT ask for text confirmation — call the target write tool immediately so the UI presents Approve and Decline buttons before execution.
@@ -219,6 +224,6 @@ PROMPT;
             $tools[] = new DecideApprovalRequestTool($this->team, $this->user);
         }
 
-        return $tools;
+        return [...$tools, ...app(WorkspaceToolCatalog::class)->for($this->team, $this->user)];
     }
 }
