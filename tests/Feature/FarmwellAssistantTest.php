@@ -1268,7 +1268,7 @@ test('assistant updates a budget line and a member securely and refuses to cance
     expect($submitted->firstWhere('tool_id', 'invitation')['result'])->toContain('The record is unavailable or you do not have permission.');
 });
 
-test('assistant preserves the saved description when a farmer approves an amount-only budget line change', function () {
+test('assistant shows the saved budget and line names and preserves them when approving an amount-only change', function () {
     $team = Team::factory()->pro()->create(['name' => 'Farmwell Notification Test']);
     $owner = attachTeamMember($team);
     $farm = Farm::factory()->for($team)->create(['name' => 'Notification test plot']);
@@ -1302,11 +1302,21 @@ test('assistant preserves the saved description when a farmer approves an amount
         'message' => 'Please prepare two separate confirmation cards. First, change the planned amount of the existing Synthetic seed line in the draft budget Assistant QA 1 Dec 2026 to NGN 17.50, keeping the line name and Seeds/Stock category. Second, schedule an unassigned test task named Assistant QA Decline Marker 103 on Notification test plot, due on 2026-12-07, with no reminder and no investor visibility.',
     ])->assertOk()));
 
-    expect(array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'id'))->toBe(['call_line', 'call_task']);
+    $approvals = $events->firstWhere('type', 'tool_approval_request')['approvals'];
+    $conversationId = $events->firstWhere('type', 'conversation')['conversation_id'];
+    expect(array_column($approvals, 'id'))->toBe(['call_line', 'call_task']);
+    expect($approvals[0]['fieldOptions'])->toBe([
+        'budget_id' => [['id' => $budget->id, 'name' => 'Assistant QA 1 Dec 2026']],
+        'budget_line_id' => [['id' => $line->id, 'name' => 'Synthetic seed line']],
+    ]);
     expect($line->refresh()->planned_amount_minor)->toBe(1250);
 
+    $this->getJson(route('assistant.index', ['current_team' => $team, 'conversation_id' => $conversationId]))
+        ->assertOk()
+        ->assertJsonPath('pendingApprovals.0.fieldOptions', $approvals[0]['fieldOptions']);
+
     $submitted = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
-        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+        $team, $conversationId,
     ]), [
         'decisions' => ['call_line' => ['action' => 'approve'], 'call_task' => ['action' => 'reject']],
     ])->assertOk()));
@@ -1318,6 +1328,44 @@ test('assistant preserves the saved description when a farmer approves an amount
         ->and($line->expense_category_id)->toBe($category->id)
         ->and($line->sort_order)->toBe(3);
     $this->assertDatabaseCount('farm_tasks', 0);
+});
+
+test('assistant withholds budget confirmation names for unrelated records and users without finance access', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $budget = Budget::factory()->for($team)->create(['name' => 'Visible budget']);
+    $line = BudgetLine::factory()->for($budget)->create();
+    $otherBudget = Budget::factory()->for($team)->create();
+    $otherLine = BudgetLine::factory()->for($otherBudget)->create();
+    $foreignLine = BudgetLine::factory()->create();
+    $approval = fn (string $id, mixed $budgetId, mixed $lineId): PendingApproval => new PendingApproval($id, 'UpdateBudgetLineTool', [
+        'budget_id' => $budgetId, 'budget_line_id' => $lineId, 'planned_amount' => '17.50',
+    ]);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            $approval('valid', $otherBudget->id, $otherLine->id),
+            $approval('mismatched', $budget->id, $otherLine->id),
+            $approval('foreign', $foreignLine->budget_id, $foreignLine->id),
+            $approval('invalid', true, '999999999999999999999999'),
+        ]),
+        AgentResponse::fakeWithPendingApprovals([$approval('restricted', $budget->id, $line->id)]),
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show the budget line edits for review.',
+    ])->assertOk()));
+    $options = array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'fieldOptions', 'id');
+    expect($options['valid']['budget_line_id'])->toBe([['id' => $otherLine->id, 'name' => $otherLine->description]])
+        ->and($options['mismatched'])->toBe(['budget_id' => [['id' => $budget->id, 'name' => 'Visible budget']], 'budget_line_id' => []])
+        ->and($options['foreign'])->toBe(['budget_id' => [], 'budget_line_id' => []])
+        ->and($options['invalid'])->toBe(['budget_id' => [], 'budget_line_id' => []]);
+
+    $events = collect(parseSsePayloads($this->actingAs($investor)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show a budget line edit for review.',
+    ])->assertOk()));
+    expect($events->firstWhere('type', 'tool_approval_request')['approvals'][0]['fieldOptions'])->toBe([]);
 });
 
 test('assistant queries expose summary text, safe invitation fields and approval data without UI credentials', function () {

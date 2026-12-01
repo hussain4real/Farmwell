@@ -1563,3 +1563,44 @@ test('the assistant keeps a selected card visible with its edited amount and cha
     assert.doesNotMatch(html, /245000\.00/);
     assert.match(html, /Change choice/);
 });
+
+test('the amount-only budget confirmation names the saved budget and line', async () => {
+    const { default: ApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    );
+    const html = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(ApprovalCard, {
+                    approval: {
+                        id: 'call_line',
+                        tool: 'UpdateBudgetLineTool',
+                        arguments: {
+                            budget_id: 5,
+                            budget_line_id: 13,
+                            planned_amount: '17.50',
+                        },
+                        fieldOptions: {
+                            budget_id: [
+                                { id: 5, name: 'Assistant QA 1 Dec 2026' },
+                            ],
+                            budget_line_id: [
+                                { id: 13, name: 'Synthetic seed line' },
+                            ],
+                        },
+                    },
+                }),
+        }),
+    );
+
+    assert.match(
+        html,
+        />Budget<\/dt>\s*<dd[^>]*>Assistant QA 1 Dec 2026<\/dd>/,
+    );
+    assert.match(
+        html,
+        />Budget line<\/dt>\s*<dd[^>]*>Synthetic seed line<\/dd>/,
+    );
+    assert.match(html, />17\.50<\/dd>/);
+    assert.doesNotMatch(html, />\s*(5|13)\s*<\/dd>/);
+});
