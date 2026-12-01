@@ -91,6 +91,8 @@ class RunWorkspaceToolRoute
             $request->headers->set(Header::INERTIA, 'true');
             $request->headers->set(Header::PARTIAL_COMPONENT, $component);
             $request->headers->set(Header::PARTIAL_ONLY, implode(',', $props));
+        } else {
+            $request->attributes->set('farmwell_assistant_write', true);
         }
 
         try {

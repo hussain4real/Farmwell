@@ -70,16 +70,21 @@ class InvestorAgreementController extends Controller
             $investorAgreement->currency,
         );
 
+        $attributes = [
+            ...Arr::except($validated, ['amount_committed', 'amount_funded']),
+            'currency' => $currency,
+            'amount_committed_minor' => Money::toMinorUnit((string) $validated['amount_committed']),
+        ];
+
+        if (! $request->attributes->getBoolean('farmwell_assistant_write') || isset($validated['amount_funded'])) {
+            $attributes['amount_funded_minor'] = Money::toMinorUnit((string) ($validated['amount_funded'] ?? '0'));
+        }
+
         $updateInvestorAgreement->handle(
             team: $currentTeam,
             agreement: $investorAgreement,
             actor: $user,
-            attributes: [
-                ...Arr::except($validated, ['amount_committed', 'amount_funded']),
-                'currency' => $currency,
-                'amount_committed_minor' => Money::toMinorUnit((string) $validated['amount_committed']),
-                'amount_funded_minor' => Money::toMinorUnit((string) ($validated['amount_funded'] ?? '0')),
-            ],
+            attributes: $attributes,
         );
 
         Inertia::flash('toast', ['type' => 'success', 'message' => __('Investor agreement updated.')]);
