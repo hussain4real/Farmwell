@@ -37,6 +37,7 @@ use App\Models\BudgetLine;
 use App\Models\DistributionRecord;
 use App\Models\Expense;
 use App\Models\ExpenseCategory;
+use App\Models\ExternalTransfer;
 use App\Models\Farm;
 use App\Models\FarmActivity;
 use App\Models\FarmTask;
@@ -1461,4 +1462,73 @@ test('assistant returns the new settings URL when a confirmed rename changes the
     $result = $results->firstWhere('type', 'tool_result');
     expect($team->fresh()->slug)->toBe('green-fields')
         ->and($result['workspace_redirect'])->toBe('/settings/teams/green-fields');
+});
+
+test('assistant paginates and searches the complete authorized source past the web list limit', function (
+    string $resource, string $section, string $model, string $textField, string $dateField, string $actorField,
+) {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    $attributes = [
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        $dateField => '2026-12-06',
+        'created_at' => '2026-12-01T07:00:00Z',
+        $actorField => $owner->id,
+    ];
+
+    $first = $model::factory()->create([...$attributes, $textField => 'QA matching oldest']);
+    $model::factory()->count(26)->create([...$attributes, $textField => 'QA matching later']);
+    $model::factory()->create([...$attributes, $textField => 'Unrelated record']);
+    $otherTeam = Team::factory()->create();
+    $otherFarm = Farm::factory()->for($otherTeam)->create();
+    $model::factory()->create([...$attributes, 'team_id' => $otherTeam->id, 'farm_id' => $otherFarm->id, $textField => 'QA matching private']);
+
+    FarmwellAssistant::fake([
+        new ToolCall('older_page', 'QueryWorkspaceTool', [
+            'resource' => $resource, 'section' => $section, 'search' => 'QA matching', 'page' => 3, 'limit' => 10,
+        ]),
+        'I found more matching records.',
+    ]);
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Find the older matching records.',
+    ])->assertOk()));
+    $result = json_decode($events->firstWhere('type', 'tool_result')['result'], true, flags: JSON_THROW_ON_ERROR);
+
+    expect($result['pagination'][$section])->toBe(['page' => 3, 'total' => 27, 'next_page' => null])
+        ->and($result['data'][$section])->toHaveCount(7)
+        ->and(array_column($result['data'][$section], 'id'))->toContain($first->id)
+        ->and(json_encode($result['data'], JSON_THROW_ON_ERROR))->not->toContain('QA matching private', 'Unrelated record');
+})->with([
+    'expenses' => ['expenses', 'expenses', Expense::class, 'description', 'incurred_on', 'recorded_by_id'],
+    'transfers' => ['external_transfers', 'externalTransfers', ExternalTransfer::class, 'reference', 'transferred_on', 'recorded_by_id'],
+    'open tasks' => ['tasks', 'upcomingTasks', FarmTask::class, 'title', 'due_on', 'created_by_id'],
+    'diary' => ['field_diary', 'latestActivities', FarmActivity::class, 'description', 'activity_date', 'recorded_by_id'],
+]);
+
+test('assistant distinguishes a dashboard sample from all records and can fetch an exact completed task', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create();
+    FarmTask::factory()->for($farm)->count(7)->create(['created_by_id' => $owner->id, 'status' => FarmTaskStatus::Planned]);
+    $completed = FarmTask::factory()->for($farm)->create([
+        'created_by_id' => $owner->id,
+        'status' => FarmTaskStatus::Completed,
+        'title' => 'Completed QA task',
+    ]);
+
+    FarmwellAssistant::fake([
+        new ToolCall('dashboard_tasks', 'QueryWorkspaceTool', ['resource' => 'dashboard', 'section' => 'upcomingTasks']),
+        new ToolCall('exact_task', 'QueryWorkspaceTool', ['resource' => 'tasks', 'section' => 'upcomingTasks', 'task' => $completed->id]),
+        'Here are the tasks.',
+    ]);
+    $results = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Show the dashboard tasks and find the completed test task.',
+    ])->assertOk()))->where('type', 'tool_result')->values();
+
+    $sample = json_decode($results[0]['result'], true, flags: JSON_THROW_ON_ERROR)['pagination']['upcomingTasks'];
+    $found = json_decode($results[1]['result'], true, flags: JSON_THROW_ON_ERROR)['data']['upcomingTasks'];
+    expect($sample)->toBe(['page' => 1, 'total_in_snapshot' => 5, 'next_page' => null])
+        ->and(array_column($found, 'title'))->toBe(['Completed QA task']);
 });

@@ -16,6 +16,22 @@ class QueryWorkspaceTool implements Tool
 {
     use InteractsWithFarmwellContext;
 
+    /** @var array<string, list<string>> */
+    private const array SnapshotSections = [
+        'dashboard' => ['latestActivities', 'upcomingTasks'],
+        'farms.index' => ['latestPlanChanges'],
+        'farms.show' => ['recentLogs', 'recentActivities', 'openTasks', 'healthEvents'],
+        'farms.production-cycles.show' => ['logs', 'inventoryMovements', 'planChanges'],
+        'whatsapp-intakes.index' => ['pendingIntakes'],
+        'inventory.index' => ['movements'],
+        'health.index' => ['events'],
+        'finance.index' => ['recentExpenses', 'recentTransfers'],
+        'finance.expenses.index' => ['activities'],
+        'finance.external-transfers.index' => ['expenses'],
+        'harvests.index' => ['harvestRecords', 'saleRecords', 'distributionRecords'],
+        'investor-portal.index' => ['agreements'],
+    ];
+
     /** @param array<string, array{string, list<string>, string, list<string>}> $queries */
     public function __construct(protected Team $team, protected User $user, private array $queries) {}
 
@@ -27,7 +43,7 @@ class QueryWorkspaceTool implements Tool
         }
 
         return 'Read current records, totals, report status and form choices from the workspace. Available resources and sections: '
-            .implode('; ', $resources).'. Use section and search for a narrower result. Repeat with the next page if results are paginated.';
+            .implode('; ', $resources).'. Use section and search for a narrower result. Follow next_page when present. Counts in total_in_snapshot describe the web page sample only.';
     }
 
     public function handle(Request $request): string
@@ -47,17 +63,15 @@ class QueryWorkspaceTool implements Tool
         }
 
         $page = max(1, min(10000, $request->integer('page', 1)));
+        $limit = max(1, min(20, $request->integer('limit', 10)));
         $search = Str::limit($request->string('search')->trim()->toString(), 150, '');
-        $nativePagination = in_array('exports', $sections, true) || in_array('statements', $sections, true)
-            || in_array('notifications', $sections, true);
 
-        $arguments = $request->all(['farm_id', 'production_cycle_id', 'budget_id', 'investor_agreement_id', 'task', 'filter']);
-        if ($nativePagination) {
-            $arguments['page'] = $page;
-        }
-        if ($route === 'finance.expenses.index' && $search !== '') {
-            $arguments['search'] = $search;
-        }
+        $arguments = [
+            ...$request->all(['farm_id', 'production_cycle_id', 'budget_id', 'investor_agreement_id', 'task', 'filter']),
+            'page' => $page,
+            'limit' => $limit,
+            'search' => $search,
+        ];
 
         $result = app(RunWorkspaceToolRoute::class)->handle($this->team, $this->user, $route, $arguments, component: $component, props: $sections);
         if (! isset($result['data'])) {
@@ -72,8 +86,7 @@ class QueryWorkspaceTool implements Tool
             ], absolute: false);
         }
 
-        $limit = max(1, min(20, $request->integer('limit', 10)));
-        $needle = $route === 'finance.expenses.index' ? '' : Str::lower($search);
+        $needle = Str::lower($search);
         $pagination = [];
 
         foreach ($result['data'] as $section => $records) {
@@ -81,7 +94,7 @@ class QueryWorkspaceTool implements Tool
                 continue;
             }
 
-            if ($nativePagination && isset($records['data'], $records['current_page'])) {
+            if (isset($records['data'], $records['current_page'])) {
                 $result['data'][$section] = $this->reportLinks($route, $arguments, $records['data']);
                 $pagination[$section] = [
                     'page' => $records['current_page'],
@@ -113,7 +126,12 @@ class QueryWorkspaceTool implements Tool
 
             $offset = ($page - 1) * $limit;
             $result['data'][$section] = array_slice($records, $offset, $limit);
-            $pagination[$section] = ['page' => $page, 'total' => count($records), 'next_page' => count($records) > $offset + $limit ? $page + 1 : null];
+            $totalKey = in_array($section, self::SnapshotSections[$route] ?? [], true) ? 'total_in_snapshot' : 'total';
+            $pagination[$section] = [
+                'page' => $page,
+                $totalKey => count($records),
+                'next_page' => count($records) > $offset + $limit ? $page + 1 : null,
+            ];
         }
 
         if ($pagination !== []) {
@@ -169,7 +187,7 @@ class QueryWorkspaceTool implements Tool
             'filter' => $schema->string()->enum(['all', 'unread'])->description('Inbox filter for notifications.'),
             'search' => $schema->string()->description('Search records by name or other displayed text.'),
             'page' => $schema->integer()->min(1),
-            'limit' => $schema->integer()->min(1)->max(20)->description('Number of items from each non-paginated list.'),
+            'limit' => $schema->integer()->min(1)->max(20)->description('Number of items per page where supported.'),
         ];
     }
 }
