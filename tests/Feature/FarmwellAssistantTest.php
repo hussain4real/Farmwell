@@ -1268,6 +1268,58 @@ test('assistant updates a budget line and a member securely and refuses to cance
     expect($submitted->firstWhere('tool_id', 'invitation')['result'])->toContain('The record is unavailable or you do not have permission.');
 });
 
+test('assistant preserves the saved description when a farmer approves an amount-only budget line change', function () {
+    $team = Team::factory()->pro()->create(['name' => 'Farmwell Notification Test']);
+    $owner = attachTeamMember($team);
+    $farm = Farm::factory()->for($team)->create(['name' => 'Notification test plot']);
+    $budget = Budget::factory()->for($team)->for($farm)->create(['name' => 'Assistant QA 1 Dec 2026']);
+    $category = ExpenseCategory::factory()->for($team)->create(['name' => 'Seeds/Stock']);
+    $line = BudgetLine::factory()->for($budget)->create([
+        'expense_category_id' => $category->id,
+        'description' => 'Synthetic seed line',
+        'planned_amount_minor' => 1250,
+        'sort_order' => 3,
+    ]);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('call_line', 'UpdateBudgetLineTool', [
+                'budget_id' => $budget->id,
+                'budget_line_id' => $line->id,
+                'planned_amount' => '17.50',
+            ]),
+            new PendingApproval('call_task', 'ScheduleFarmTaskTool', [
+                'farm_id' => $farm->id,
+                'title' => 'Assistant QA Decline Marker 103',
+                'due_on' => '2026-12-07',
+                'investor_visible' => false,
+            ]),
+        ]),
+        'Both choices were processed.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Please prepare two separate confirmation cards. First, change the planned amount of the existing Synthetic seed line in the draft budget Assistant QA 1 Dec 2026 to NGN 17.50, keeping the line name and Seeds/Stock category. Second, schedule an unassigned test task named Assistant QA Decline Marker 103 on Notification test plot, due on 2026-12-07, with no reminder and no investor visibility.',
+    ])->assertOk()));
+
+    expect(array_column($events->firstWhere('type', 'tool_approval_request')['approvals'], 'id'))->toBe(['call_line', 'call_task']);
+    expect($line->refresh()->planned_amount_minor)->toBe(1250);
+
+    $submitted = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => ['call_line' => ['action' => 'approve'], 'call_task' => ['action' => 'reject']],
+    ])->assertOk()));
+
+    $changes = $submitted->where('type', 'tool_result')->where('workspace_changed', true)->pluck('tool_id');
+    expect($changes->all())->toBe(['call_line']);
+    expect($line->refresh()->planned_amount_minor)->toBe(1750)
+        ->and($line->description)->toBe('Synthetic seed line')
+        ->and($line->expense_category_id)->toBe($category->id)
+        ->and($line->sort_order)->toBe(3);
+    $this->assertDatabaseCount('farm_tasks', 0);
+});
+
 test('assistant queries expose summary text, safe invitation fields and approval data without UI credentials', function () {
     $team = Team::factory()->pro()->create();
     $owner = attachTeamMember($team);
