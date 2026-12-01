@@ -8,15 +8,15 @@ import { Label } from '@/components/ui/label';
 import { formatCurrency } from '@/lib/currency';
 
 type NamedOption = { id: number; name: string };
+type ReferenceField =
+    'farm_id' | 'expense_category_id' | 'budget_id' | 'budget_line_id';
 
 export type PendingApprovalItem = {
     id: string;
     tool: string;
     arguments: Record<string, unknown>;
     reason?: string | null;
-    fieldOptions?: Partial<
-        Record<'farm_id' | 'expense_category_id', NamedOption[]>
-    >;
+    fieldOptions?: Partial<Record<ReferenceField, NamedOption[]>>;
     amountCurrency?: string | null;
 };
 
@@ -50,11 +50,23 @@ const TOOL_LABELS: Record<string, string> = {
     DecideApprovalRequestTool: 'Decide Approval Request',
 };
 
+const REFERENCE_LABELS: Record<string, string> = {
+    farm_id: 'Farm',
+    expense_category_id: 'Expense category',
+    budget_id: 'Budget',
+    budget_line_id: 'Budget line',
+};
+
 const editing = ref(false);
 const draftValues = ref<Record<string, string>>({});
 
 function referenceOptions(key: string): NamedOption[] | undefined {
-    if (key === 'farm_id' || key === 'expense_category_id') {
+    if (
+        key === 'farm_id' ||
+        key === 'expense_category_id' ||
+        (props.approval.tool === 'UpdateBudgetLineTool' &&
+            (key === 'budget_id' || key === 'budget_line_id'))
+    ) {
         return props.approval.fieldOptions?.[key] ?? [];
     }
 }
@@ -124,12 +136,9 @@ const argumentEntries = computed(() =>
             const options = referenceOptions(key);
             const currency =
                 key === 'amount' ? props.approval.amountCurrency : null;
-            const label =
-                key === 'farm_id'
-                    ? 'Farm'
-                    : key === 'expense_category_id'
-                      ? 'Expense category'
-                      : key.replace(/_/g, ' ');
+            const label = options
+                ? REFERENCE_LABELS[key]
+                : key.replace(/_/g, ' ');
             const display = options
                 ? (options.find((option) => String(option.id) === String(value))
                       ?.name ?? 'Unavailable')
