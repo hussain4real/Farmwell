@@ -643,7 +643,7 @@ class WorkspaceToolCatalog
                 'subject_type' => ['type' => 'string'],
                 'subject_id' => ['type' => 'integer'],
             ], []],
-            ['UpdateInvestorApprovalSettingsTool', 'Change the approval threshold or categories requiring investor approval', 'investors.approval-settings.update', ['manageApprovalRequests'], [
+            ['UpdateInvestorApprovalSettingsTool', 'Update the approval threshold or categories requiring investor approval. Omit currency and category IDs to keep their current values. An explicit empty category list clears the category selection', 'investors.approval-settings.update', ['manageApprovalRequests'], [
                 'currency' => ['type' => 'string'],
                 'threshold_amount' => ['type' => 'money', 'required' => true],
                 'required_expense_category_ids' => ['type' => 'ids'],

@@ -1562,3 +1562,57 @@ test('assistant explicitly rejects search on a paginated listing without source 
     'inbox' => ['notifications', 'notifications'],
     'budget report' => ['budget_exports', 'exports'],
 ]);
+
+test('assistant investor edits preserve omitted values and apply explicit replacements', function (bool $replace) {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $investor = attachTeamMember($team, TeamRole::Investor);
+    $farm = Farm::factory()->for($team)->create();
+    $category = ExpenseCategory::factory()->for($team)->create(['requires_investor_approval' => true]);
+    $agreement = InvestorAgreement::factory()->for($team)->for($farm)->for($investor, 'investor')->create([
+        'currency' => 'KES',
+        'amount_committed_minor' => 250_000,
+        'amount_funded_minor' => 125_000,
+    ]);
+    $setting = TeamSetting::query()->create([
+        'team_id' => $team->id,
+        'setting_group' => 'approvals',
+        'setting_key' => 'investor_expense_threshold',
+        'value' => ['currency' => 'KES', 'threshold_amount_minor' => 50_000],
+    ]);
+
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('change_threshold', 'UpdateInvestorApprovalSettingsTool', [
+                'threshold_amount' => '1750.00',
+                ...($replace ? ['currency' => 'GHS', 'required_expense_category_ids' => []] : []),
+            ]),
+            new PendingApproval('rename_agreement', 'UpdateInvestorAgreementTool', [
+                'investor_agreement_id' => $agreement->id,
+                'title' => 'Updated QA agreement',
+                'status' => $agreement->status->value,
+                'amount_committed' => '2500.00',
+                'capital_recovery_rule' => $agreement->capital_recovery_rule->value,
+                'investor_profit_share_percentage' => 50,
+                'farm_profit_share_percentage' => 50,
+                ...($replace ? ['amount_funded' => '0.00'] : []),
+            ]),
+        ]),
+        'I applied the confirmed changes.',
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Update these test investor settings.',
+    ])->assertOk()));
+    $results = collect(parseSsePayloads($this->postJson(route('assistant.approvals.store', [
+        $team, $events->firstWhere('type', 'conversation')['conversation_id'],
+    ]), [
+        'decisions' => ['change_threshold' => ['action' => 'approve'], 'rename_agreement' => ['action' => 'approve']],
+    ])->assertOk()));
+
+    expect($results->where('type', 'tool_result')->pluck('workspace_changed')->all())->toBe([true, true])
+        ->and($setting->fresh()->value)->toBe(['currency' => $replace ? 'GHS' : 'KES', 'threshold_amount_minor' => 175_000])
+        ->and($category->fresh()->requires_investor_approval)->toBe(! $replace)
+        ->and($agreement->fresh()->title)->toBe('Updated QA agreement')
+        ->and($agreement->fresh()->amount_funded_minor)->toBe($replace ? 0 : 125_000);
+})->with(['preserve omissions' => [false], 'replace supplied values' => [true]]);
