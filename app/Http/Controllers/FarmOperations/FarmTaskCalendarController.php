@@ -23,6 +23,6 @@ class FarmTaskCalendarController extends Controller
         $user = $request->user();
         assert($user instanceof User);
 
-        return Inertia::render('farm-tasks/Index', $pageData->taskCalendar($currentTeam, $user, $request->integer('task')));
+        return Inertia::render('farm-tasks/Index', $pageData->taskCalendar($currentTeam, $user, $request));
     }
 }
