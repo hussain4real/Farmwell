@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -1719,7 +1723,7 @@ test('web and queue containers run isolated migrations at startup unless rehears
     assert.equal(liveWeb[0].entrypoint[1], '-c');
     assert.match(
         liveWeb[0].entrypoint[2],
-        /^php artisan migrate --force --isolated --no-interaction && exec apache2-foreground/,
+        /php artisan migrate --force --isolated=75 --no-interaction[\s\S]*&& exec apache2-foreground/,
     );
 
     const rehearsalWeb = await startWeb('true');
@@ -1733,7 +1737,7 @@ test('web and queue containers run isolated migrations at startup unless rehears
     assert.equal(liveQueue[0][1], '-c');
     assert.match(
         liveQueue[0][2],
-        /php artisan migrate --force --isolated --no-interaction >&2\n[\s\S]*php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
+        /php artisan migrate --force --isolated=75 --no-interaction >&2[\s\S]*php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
     );
 
     const rehearsalQueue = await runQueue('true');
@@ -1743,4 +1747,71 @@ test('web and queue containers run isolated migrations at startup unless rehears
         rehearsalQueue[0][2],
         /php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
     );
+
+    const migrateWaitLoop = vm.runInNewContext(
+        `${source}\nmigrationStartupCommand;`,
+        {
+            URL,
+            DurableObject: class {},
+        },
+    )(false);
+    const binDir = mkdtempSync(join(tmpdir(), 'farmwell-migrate-wait-'));
+
+    try {
+        writeFileSync(join(binDir, 'sleep'), '#!/bin/sh\nexit 0\n', {
+            mode: 0o755,
+        });
+        const counterFile = join(binDir, 'attempts');
+        writeFileSync(
+            join(binDir, 'php'),
+            `#!/bin/sh
+if [ "$1" = "artisan" ] && [ "$2" = "migrate" ]; then
+    n=0
+    if [ -f "${counterFile}" ]; then n=$(cat "${counterFile}"); fi
+    n=$((n + 1))
+    printf '%s' "$n" > "${counterFile}"
+    if [ "$n" -lt 3 ]; then exit 75; fi
+    exit 0
+fi
+exit 0
+`,
+            { mode: 0o755 },
+        );
+
+        const ran = execFileSync(
+            'sh',
+            ['-c', `set -e\n${migrateWaitLoop}\necho started`],
+            {
+                env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+                encoding: 'utf8',
+            },
+        );
+        assert.equal(ran.trim(), 'started');
+
+        writeFileSync(
+            join(binDir, 'php'),
+            '#!/bin/sh\necho "db error" >&2\nexit 1\n',
+            { mode: 0o755 },
+        );
+        assert.throws(
+            () =>
+                execFileSync(
+                    'sh',
+                    ['-c', `set -e\n${migrateWaitLoop}\necho started`],
+                    {
+                        env: {
+                            ...process.env,
+                            PATH: `${binDir}:${process.env.PATH}`,
+                        },
+                        encoding: 'utf8',
+                        stdio: 'pipe',
+                    },
+                ),
+            (error) =>
+                error.status === 1 &&
+                String(error.stdout ?? '').trim() === '',
+        );
+    } finally {
+        rmSync(binDir, { recursive: true, force: true });
+    }
 });
