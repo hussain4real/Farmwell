@@ -146,4 +146,5 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.FARMWELL_CLOUDFLARE_API_TOKEN }}
           FARMWELL_ACCESS_CLIENT_ID: ${{ secrets.FARMWELL_ACCESS_CLIENT_ID }}
           FARMWELL_ACCESS_CLIENT_SECRET: ${{ secrets.FARMWELL_ACCESS_CLIENT_SECRET }}
+          FARMWELL_MIGRATION_DB_URL: ${{ secrets.FARMWELL_MIGRATION_DB_URL }}
         run: bash .github/scripts/deploy-farmwell.sh

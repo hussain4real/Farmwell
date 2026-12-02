@@ -82,6 +82,36 @@ if [[ "$current" != "$GITHUB_SHA" ]]; then
     exit 0
 fi
 
+run_migrations() {
+    if [[ -z "${FARMWELL_MIGRATION_DB_URL:-}" ]]; then
+        echo 'Skipping automatic migrations: FARMWELL_MIGRATION_DB_URL is not configured in this environment.' >> "$GITHUB_STEP_SUMMARY"
+        return 0
+    fi
+
+    docker build -t farmwell-release-migrate .
+    (
+        export DB_URL="$FARMWELL_MIGRATION_DB_URL"
+        docker run --rm \
+            -e APP_ENV=production \
+            -e APP_DEBUG=false \
+            -e APP_KEY='base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' \
+            -e DB_CONNECTION=pgsql \
+            -e DB_URL \
+            -e DB_SSLMODE=require \
+            -e PGSSLROOTCERT=/etc/ssl/certs/farmwell-supabase.crt \
+            -e CACHE_STORE=array \
+            -e SESSION_DRIVER=array \
+            -e QUEUE_CONNECTION=sync \
+            -e LOG_CHANNEL=stderr \
+            farmwell-release-migrate \
+            php artisan migrate --force --no-interaction
+    )
+    docker image rm farmwell-release-migrate >/dev/null 2>&1 || true
+    printf '\nDatabase migrations applied before deploy.\n' >> "$GITHUB_STEP_SUMMARY"
+}
+
+run_migrations
+
 tag=git-$GITHUB_SHA
 "$RUNNER_TEMP/farmwell-wrangler/node_modules/.bin/wrangler" deploy \
     --config "$config" --keep-vars --tag "$tag" --message "Farmwell $branch $GITHUB_SHA"
