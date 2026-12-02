@@ -1637,3 +1637,110 @@ test('FarmwellWeb requests internal diagnostics, logs 500 details, and strips X-
         },
     );
 });
+
+test('web and queue containers run isolated migrations at startup unless rehearsal mode is active', async () => {
+    const { FarmwellWeb: WebClass, FarmwellQueue: QueueClass } =
+        vm.runInNewContext(
+            `${source}\n({ FarmwellWeb, FarmwellQueue });`,
+            {
+                AbortSignal,
+                TextDecoder,
+                URL,
+                Date: { now: () => 1000 },
+                DurableObject: class {
+                    constructor(ctx, env) {
+                        this.ctx = ctx;
+                        this.env = env;
+                    }
+                },
+                scheduler: { wait: async () => {} },
+            },
+        );
+
+    const startWeb = async (rehearsalMode) => {
+        const started = [];
+        const container = {
+            running: false,
+            images: { base: 'image' },
+            start(opts) {
+                this.running = true;
+                started.push(opts);
+            },
+            setInactivityTimeout: async () => {},
+            monitor: () => new Promise(() => {}),
+            getTcpPort: () => ({
+                fetch: async () => new Response('ok', { status: 200 }),
+            }),
+        };
+        const web = new WebClass(
+            { container, waitUntil() {} },
+            {
+                DB_URL: 'postgres://db.example/test',
+                REHEARSAL_MODE: rehearsalMode,
+            },
+        );
+
+        await web.ready();
+
+        return started;
+    };
+
+    const runQueue = async (rehearsalMode) => {
+        const execCalls = [];
+        const queue = new QueueClass(
+            {
+                storage: queueStorage(),
+                container: {
+                    images: { base: 'image' },
+                    running: false,
+                    start() {},
+                    destroy: async () => {},
+                    exec: async (command) => {
+                        execCalls.push(command);
+
+                        return queueOutput();
+                    },
+                },
+            },
+            {
+                DB_URL: 'postgres://db.example/test',
+                REHEARSAL_MODE: rehearsalMode,
+            },
+        );
+
+        await queue.run();
+
+        return execCalls;
+    };
+
+    const liveWeb = await startWeb('false');
+    assert.equal(liveWeb.length, 1);
+    assert.equal(liveWeb[0].entrypoint[0], 'sh');
+    assert.equal(liveWeb[0].entrypoint[1], '-c');
+    assert.match(
+        liveWeb[0].entrypoint[2],
+        /^php artisan migrate --force --isolated --no-interaction && exec apache2-foreground/,
+    );
+
+    const rehearsalWeb = await startWeb('true');
+    assert.equal(rehearsalWeb.length, 1);
+    assert.doesNotMatch(rehearsalWeb[0].entrypoint[2], /artisan migrate/);
+    assert.match(rehearsalWeb[0].entrypoint[2], /^exec apache2-foreground/);
+
+    const liveQueue = await runQueue('false');
+    assert.equal(liveQueue.length, 1);
+    assert.equal(liveQueue[0][0], 'sh');
+    assert.equal(liveQueue[0][1], '-c');
+    assert.match(
+        liveQueue[0][2],
+        /php artisan migrate --force --isolated --no-interaction >&2\n[\s\S]*php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
+    );
+
+    const rehearsalQueue = await runQueue('true');
+    assert.equal(rehearsalQueue.length, 1);
+    assert.doesNotMatch(rehearsalQueue[0][2], /artisan migrate/);
+    assert.match(
+        rehearsalQueue[0][2],
+        /php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
+    );
+});

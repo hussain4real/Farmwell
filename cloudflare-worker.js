@@ -149,6 +149,10 @@ export class FarmwellWeb extends DurableObject {
         let httpReadyAt = cold ? undefined : startedAt;
 
         if (cold) {
+            const webCommand = this.env.REHEARSAL_MODE === 'true'
+                ? 'exec apache2-foreground >>/tmp/farmwell-apache.log 2>&1'
+                : 'php artisan migrate --force --isolated --no-interaction && exec apache2-foreground >>/tmp/farmwell-apache.log 2>&1';
+
             container.start({
                 image: container.images.base,
                 instance: this.env.WEB_CONTAINER_INSTANCE ?? 'basic',
@@ -170,7 +174,7 @@ export class FarmwellWeb extends DurableObject {
                     KUDISMS_OTP_APP_CODE: this.env.KUDISMS_OTP_APP_CODE ?? '',
                     KUDISMS_OTP_TEMPLATE_CODE: this.env.KUDISMS_OTP_TEMPLATE_CODE ?? '',
                 },
-                entrypoint: ['sh', '-c', 'exec apache2-foreground >>/tmp/farmwell-apache.log 2>&1'],
+                entrypoint: ['sh', '-c', webCommand],
             });
         }
 
@@ -375,6 +379,7 @@ export class FarmwellQueue extends DurableObject {
                 const command = [
                     'set -e',
                     'exec 2>/proc/1/fd/2',
+                    ...(this.env.REHEARSAL_MODE === 'true' ? [] : ['php artisan migrate --force --isolated --no-interaction >&2']),
                     'if [ "$2" = 7 ] && [ "$(date -u +%H:%M)" != 07:00 ]; then php artisan farmwell:send-daily-reminders --no-interaction >&2; fi',
                     'if [ "$2" = 2 ] && [ "$(date -u +%H:%M)" != 02:00 ]; then php artisan ai:sync-model-prices --no-interaction >&2; fi',
                     'php artisan schedule:run --no-interaction >&2',
