@@ -116,6 +116,10 @@ Route::prefix('{current_team}')
         Route::prefix('assistant')->name('assistant.')->middleware('throttle:ai-assistant')->controller(AssistantController::class)->group(function () {
             Route::get('/', 'index')->name('index');
             Route::post('/messages', 'send')->name('messages.store');
+            Route::get('/messages/{message}/attachments/{index}', 'attachment')
+                ->whereNumber('index')
+                ->name('attachments.show');
+            Route::get('/conversations/{conversation}/suggestions', 'suggestions')->name('suggestions.index');
             Route::post('/conversations/{conversation}/approvals', 'resolveApprovals')->name('approvals.store');
             Route::delete('/conversations/{conversation}', 'destroy')->name('conversations.destroy');
         });

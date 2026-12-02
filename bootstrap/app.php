@@ -68,6 +68,8 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request, Throwable $exception): bool => $request->is('api/*')
                 || ($request->routeIs('settings.notifications.subscribe', 'settings.notifications.unsubscribe', 'notifications.count') && $request->expectsJson())
+                || ($request->routeIs('assistant.messages.store', 'assistant.approvals.store', 'assistant.suggestions.index', 'assistant.conversations.destroy') && $request->acceptsJson())
+                || ($request->routeIs('assistant.index') && $request->expectsJson() && $request->header('X-Inertia') === null)
                 || ($exception instanceof ValidationException && $request->routeIs('login.store') && $request->wantsJson()),
         );
         $exceptions->respond(function (SymfonyResponse $response, Throwable $exception, Request $request): SymfonyResponse {
