@@ -2313,3 +2313,33 @@ test('assistant follow-up suggestions handle pending approvals, active input for
             ],
         ]);
 });
+
+test('assistant rolls back earlier stored attachments if a later upload in the batch fails', function () {
+    $fakeDisk = Storage::fake('farmwell_private');
+    $diskSpy = Mockery::mock($fakeDisk)->makePartial();
+    $uploads = 0;
+    $diskSpy->shouldReceive('putFileAs')
+        ->andReturnUsing(function (...$args) use ($fakeDisk, &$uploads): false|string {
+            if (++$uploads === 2) {
+                throw new RuntimeException('R2 upload failed');
+            }
+
+            return $fakeDisk->putFileAs(...$args);
+        });
+    Storage::set('farmwell_private', $diskSpy);
+
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+
+    $this->actingAs($owner)->post(route('assistant.messages.store', $team), [
+        'message' => 'Upload both',
+        'attachments' => [
+            UploadedFile::fake()->image('receipt-1.jpg', 50, 50),
+            UploadedFile::fake()->create('receipt-2.pdf', 10, 'application/pdf'),
+        ],
+    ], [
+        'Accept' => 'application/json',
+    ])->assertStatus(500);
+
+    expect($fakeDisk->allFiles())->toBe([]);
+});

@@ -378,20 +378,28 @@ class AssistantController extends Controller
         }
 
         $attachments = [];
+        $storedPaths = [];
         $directory = "assistant-attachments/{$team->id}/{$membership->id}";
 
-        foreach ($rawFiles as $file) {
-            assert($file instanceof UploadedFile);
+        try {
+            foreach ($rawFiles as $file) {
+                assert($file instanceof UploadedFile);
 
-            $extension = strtolower($file->getClientOriginalExtension() ?: $file->extension() ?: 'bin');
-            $filename = Str::uuid7()->toString().'.'.$extension;
-            $storedPath = (string) $file->storeAs($directory, $filename, self::ATTACHMENT_DISK);
-            $originalName = $file->getClientOriginalName() ?: $filename;
-            $mime = (string) ($file->getMimeType() ?: $file->getClientMimeType());
+                $extension = strtolower($file->getClientOriginalExtension() ?: $file->extension() ?: 'bin');
+                $filename = Str::uuid7()->toString().'.'.$extension;
+                $storedPath = (string) $file->storeAs($directory, $filename, self::ATTACHMENT_DISK);
+                $storedPaths[] = $storedPath;
+                $originalName = $file->getClientOriginalName() ?: $filename;
+                $mime = (string) ($file->getMimeType() ?: $file->getClientMimeType());
 
-            $attachments[] = str_starts_with($mime, 'image/')
-                ? Image::fromStorage($storedPath, self::ATTACHMENT_DISK)->as($originalName)
-                : Document::fromStorage($storedPath, self::ATTACHMENT_DISK)->as($originalName);
+                $attachments[] = str_starts_with($mime, 'image/')
+                    ? Image::fromStorage($storedPath, self::ATTACHMENT_DISK)->as($originalName)
+                    : Document::fromStorage($storedPath, self::ATTACHMENT_DISK)->as($originalName);
+            }
+        } catch (Throwable $exception) {
+            Storage::disk(self::ATTACHMENT_DISK)->delete($storedPaths);
+
+            throw $exception;
         }
 
         return $attachments;
