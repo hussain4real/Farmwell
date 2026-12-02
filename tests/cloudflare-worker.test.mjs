@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -1636,4 +1640,178 @@ test('FarmwellWeb requests internal diagnostics, logs 500 details, and strips X-
             error: 'RuntimeException at Test.php:10: Boom',
         },
     );
+});
+
+test('web and queue containers run isolated migrations at startup unless rehearsal mode is active', async () => {
+    const { FarmwellWeb: WebClass, FarmwellQueue: QueueClass } =
+        vm.runInNewContext(
+            `${source}\n({ FarmwellWeb, FarmwellQueue });`,
+            {
+                AbortSignal,
+                TextDecoder,
+                URL,
+                Date: { now: () => 1000 },
+                DurableObject: class {
+                    constructor(ctx, env) {
+                        this.ctx = ctx;
+                        this.env = env;
+                    }
+                },
+                scheduler: { wait: async () => {} },
+            },
+        );
+
+    const startWeb = async (rehearsalMode) => {
+        const started = [];
+        const container = {
+            running: false,
+            images: { base: 'image' },
+            start(opts) {
+                this.running = true;
+                started.push(opts);
+            },
+            setInactivityTimeout: async () => {},
+            monitor: () => new Promise(() => {}),
+            getTcpPort: () => ({
+                fetch: async () => new Response('ok', { status: 200 }),
+            }),
+        };
+        const web = new WebClass(
+            { container, waitUntil() {} },
+            {
+                DB_URL: 'postgres://db.example/test',
+                REHEARSAL_MODE: rehearsalMode,
+            },
+        );
+
+        await web.ready();
+
+        return started;
+    };
+
+    const runQueue = async (rehearsalMode) => {
+        const execCalls = [];
+        const queue = new QueueClass(
+            {
+                storage: queueStorage(),
+                container: {
+                    images: { base: 'image' },
+                    running: false,
+                    start() {},
+                    destroy: async () => {},
+                    exec: async (command) => {
+                        execCalls.push(command);
+
+                        return queueOutput();
+                    },
+                },
+            },
+            {
+                DB_URL: 'postgres://db.example/test',
+                REHEARSAL_MODE: rehearsalMode,
+            },
+        );
+
+        await queue.run();
+
+        return execCalls;
+    };
+
+    const liveWeb = await startWeb('false');
+    assert.equal(liveWeb.length, 1);
+    assert.equal(liveWeb[0].entrypoint[0], 'sh');
+    assert.equal(liveWeb[0].entrypoint[1], '-c');
+    assert.match(
+        liveWeb[0].entrypoint[2],
+        /php artisan migrate --force --isolated=75 --no-interaction[\s\S]*&& exec apache2-foreground/,
+    );
+
+    const rehearsalWeb = await startWeb('true');
+    assert.equal(rehearsalWeb.length, 1);
+    assert.doesNotMatch(rehearsalWeb[0].entrypoint[2], /artisan migrate/);
+    assert.match(rehearsalWeb[0].entrypoint[2], /^exec apache2-foreground/);
+
+    const liveQueue = await runQueue('false');
+    assert.equal(liveQueue.length, 1);
+    assert.equal(liveQueue[0][0], 'sh');
+    assert.equal(liveQueue[0][1], '-c');
+    assert.match(
+        liveQueue[0][2],
+        /php artisan migrate --force --isolated=75 --no-interaction >&2[\s\S]*php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
+    );
+
+    const rehearsalQueue = await runQueue('true');
+    assert.equal(rehearsalQueue.length, 1);
+    assert.doesNotMatch(rehearsalQueue[0][2], /artisan migrate/);
+    assert.match(
+        rehearsalQueue[0][2],
+        /php artisan schedule:run --no-interaction >&2\nphp artisan queue:work/,
+    );
+
+    const migrateWaitLoop = vm.runInNewContext(
+        `${source}\nmigrationStartupCommand;`,
+        {
+            URL,
+            DurableObject: class {},
+        },
+    )(false);
+    const binDir = mkdtempSync(join(tmpdir(), 'farmwell-migrate-wait-'));
+
+    try {
+        writeFileSync(join(binDir, 'sleep'), '#!/bin/sh\nexit 0\n', {
+            mode: 0o755,
+        });
+        const counterFile = join(binDir, 'attempts');
+        writeFileSync(
+            join(binDir, 'php'),
+            `#!/bin/sh
+if [ "$1" = "artisan" ] && [ "$2" = "migrate" ]; then
+    n=0
+    if [ -f "${counterFile}" ]; then n=$(cat "${counterFile}"); fi
+    n=$((n + 1))
+    printf '%s' "$n" > "${counterFile}"
+    if [ "$n" -lt 3 ]; then exit 75; fi
+    exit 0
+fi
+exit 0
+`,
+            { mode: 0o755 },
+        );
+
+        const ran = execFileSync(
+            'sh',
+            ['-c', `set -e\n${migrateWaitLoop}\necho started`],
+            {
+                env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+                encoding: 'utf8',
+            },
+        );
+        assert.equal(ran.trim(), 'started');
+
+        writeFileSync(
+            join(binDir, 'php'),
+            '#!/bin/sh\necho "db error" >&2\nexit 1\n',
+            { mode: 0o755 },
+        );
+        assert.throws(
+            () =>
+                execFileSync(
+                    'sh',
+                    ['-c', `set -e\n${migrateWaitLoop}\necho started`],
+                    {
+                        env: {
+                            ...process.env,
+                            PATH: `${binDir}:${process.env.PATH}`,
+                        },
+                        encoding: 'utf8',
+                        stdio: 'pipe',
+                    },
+                ),
+            (error) =>
+                error.status === 1 &&
+                String(error.stdout ?? '').trim() === '',
+        );
+    } finally {
+        rmSync(binDir, { recursive: true, force: true });
+    }
 });
