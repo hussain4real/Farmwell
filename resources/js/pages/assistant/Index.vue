@@ -178,7 +178,7 @@ function formatUpdatedAt(iso: string | null): string {
                     <button
                         type="button"
                         class="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left text-xs"
-                        :disabled="streaming || loadingHistory"
+                        :disabled="streaming || loadingHistory || deleting"
                         @click="selectConversation(conversation.id)"
                     >
                         <MessageSquare
