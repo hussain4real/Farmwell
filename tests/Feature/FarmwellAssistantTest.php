@@ -2,6 +2,7 @@
 
 use App\Actions\Finance\RecordExpense;
 use App\Ai\Agents\FarmwellAssistant;
+use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\RunWorkspaceToolRoute;
 use App\Ai\Tools\AskUserInputTool;
 use App\Ai\Tools\CorrectExpenseTool;
@@ -58,16 +59,21 @@ use App\Models\TeamSetting;
 use App\Models\User;
 use App\Models\WhatsappIntake;
 use App\Models\WorkspaceNotification;
+use Illuminate\Http\UploadedFile;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Inertia\Testing\AssertableInertia as Assert;
 use Laravel\Ai\Approvals\Approval;
 use Laravel\Ai\Approvals\PendingApproval;
 use Laravel\Ai\Contracts\Tool;
 use Laravel\Ai\Exceptions\ApprovalMismatchException;
+use Laravel\Ai\Files\StoredDocument;
+use Laravel\Ai\Files\StoredImage;
 use Laravel\Ai\Models\Conversation;
 use Laravel\Ai\Models\ConversationMessage;
 use Laravel\Ai\Responses\AgentResponse;
@@ -2014,3 +2020,296 @@ test('assistant investor edits preserve omitted values and apply explicit replac
         ->and($agreement->fresh()->title)->toBe('Updated QA agreement')
         ->and($agreement->fresh()->amount_funded_minor)->toBe($replace ? 0 : 125_000);
 })->with(['preserve omissions' => [false], 'replace supplied values' => [true]]);
+
+test('dedicated assistant page renders for authorized workspace members and preserves conversation id', function () {
+    $proTeam = Team::factory()->pro()->create();
+    $owner = attachTeamMember($proTeam);
+    $starterTeam = Team::factory()->starter()->create();
+    $starterOwner = attachTeamMember($starterTeam);
+
+    $conversationId = (string) Str::uuid7();
+
+    $this->actingAs($owner)
+        ->get(route('assistant.index', ['current_team' => $proTeam, 'conversation_id' => $conversationId]))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('assistant/Index')
+            ->where('initialConversationId', $conversationId)
+        );
+
+    $this->actingAs($starterOwner)
+        ->get(route('assistant.index', $starterTeam))
+        ->assertForbidden();
+});
+
+test('assistant accepts image and document attachments, enforces ownership on download, and cleans up files on delete', function () {
+    Storage::fake('farmwell_private');
+
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+    $otherMember = attachTeamMember($team, TeamRole::Admin);
+
+    FarmwellAssistant::fake([
+        'I reviewed your receipt image and PDF invoice.',
+    ]);
+
+    $image = UploadedFile::fake()->image('receipt.jpg', 100, 100);
+    $pdf = UploadedFile::fake()->create('invoice.pdf', 50, 'application/pdf');
+
+    $response = $this->actingAs($owner)->post(route('assistant.messages.store', $team), [
+        'message' => 'Please extract details from these files.',
+        'attachments' => [$image, $pdf],
+    ], [
+        'Accept' => 'text/event-stream, application/json',
+    ])->assertOk();
+
+    $events = collect(parseSsePayloads($response));
+    $conversationId = $events->firstWhere('type', 'conversation')['conversation_id'] ?? null;
+
+    expect($conversationId)->not->toBeNull();
+
+    FarmwellAssistant::assertPrompted(function ($prompt): bool {
+        return $prompt->attachments->count() === 2
+            && $prompt->attachments[0] instanceof StoredImage
+            && $prompt->attachments[1] instanceof StoredDocument;
+    });
+
+    $history = $this->actingAs($owner)
+        ->getJson(route('assistant.index', ['current_team' => $team, 'conversation_id' => $conversationId]))
+        ->assertOk();
+
+    $userMessage = collect($history->json('messages'))->firstWhere('role', 'user');
+    expect($userMessage['attachments'])->toHaveCount(2)
+        ->and($userMessage['attachments'][0]['name'])->toBe('receipt.jpg')
+        ->and($userMessage['attachments'][0]['kind'])->toBe('image')
+        ->and($userMessage['attachments'][1]['name'])->toBe('invoice.pdf')
+        ->and($userMessage['attachments'][1]['kind'])->toBe('document');
+
+    $this->actingAs($owner)
+        ->get($userMessage['attachments'][0]['url'])
+        ->assertOk()
+        ->assertHeader('X-Content-Type-Options', 'nosniff');
+
+    $this->actingAs($otherMember)
+        ->get($userMessage['attachments'][0]['url'])
+        ->assertNotFound();
+
+    $storedMessage = ConversationMessage::query()
+        ->where('conversation_id', $conversationId)
+        ->where('role', 'user')
+        ->firstOrFail();
+
+    $storedPaths = collect($storedMessage->attachments)->pluck('path')->all();
+    foreach ($storedPaths as $path) {
+        Storage::disk('farmwell_private')->assertExists($path);
+    }
+
+    $this->actingAs($owner)
+        ->deleteJson(route('assistant.conversations.destroy', ['current_team' => $team, 'conversation' => $conversationId]))
+        ->assertNoContent();
+
+    foreach ($storedPaths as $path) {
+        Storage::disk('farmwell_private')->assertMissing($path);
+    }
+});
+
+test('assistant accepts attachment-only messages and validates attachment limits and types', function () {
+    Storage::fake('farmwell_private');
+
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+
+    FarmwellAssistant::fake([
+        'Got the receipt photo.',
+    ]);
+
+    $this->actingAs($owner)->post(route('assistant.messages.store', $team), [
+        'attachments' => [UploadedFile::fake()->image('field.png')],
+    ], [
+        'Accept' => 'text/event-stream, application/json',
+    ])->assertOk();
+
+    FarmwellAssistant::assertPrompted('Please review the attached file(s).');
+
+    $this->actingAs($owner)->post(route('assistant.messages.store', $team), [
+        'message' => 'Bad file',
+        'attachments' => [UploadedFile::fake()->create('script.exe', 10, 'application/x-msdownload')],
+    ], [
+        'Accept' => 'application/json',
+    ])->assertUnprocessable()->assertJsonValidationErrors(['attachments.0']);
+
+    $this->actingAs($owner)->post(route('assistant.messages.store', $team), [
+        'message' => 'Too many files',
+        'attachments' => [
+            UploadedFile::fake()->image('a.png'),
+            UploadedFile::fake()->image('b.png'),
+            UploadedFile::fake()->image('c.png'),
+            UploadedFile::fake()->image('d.png'),
+            UploadedFile::fake()->image('e.png'),
+        ],
+    ], [
+        'Accept' => 'application/json',
+    ])->assertUnprocessable()->assertJsonValidationErrors(['attachments']);
+});
+
+test('assistant predicts and caches follow-up chips and skips them when approvals are pending', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+
+    FarmwellAssistant::fake([
+        'Your current funding balance is KES 120,000.',
+    ]);
+
+    SuggestAssistantFollowUps::fake([
+        [
+            'suggestions' => [
+                'Record a new farm expense for today',
+                'Show recent spend by category',
+                'Check pending approval requests',
+            ],
+        ],
+    ]);
+
+    $events = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'What is our funding balance?',
+    ])->assertOk()));
+
+    $conversationId = $events->firstWhere('type', 'conversation')['conversation_id'];
+
+    $first = $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $conversationId]))
+        ->assertOk();
+
+    expect($first->json('suggestions'))->toBe([
+        'Record a new farm expense for today',
+        'Show recent spend by category',
+        'Check pending approval requests',
+    ]);
+
+    // Repeat call uses cached meta without prompting again
+    $second = $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $conversationId]))
+        ->assertOk();
+
+    expect($second->json('suggestions'))->toBe($first->json('suggestions'));
+    SuggestAssistantFollowUps::assertPrompted(fn (): bool => true);
+
+    // History endpoint also returns the cached follow-up suggestions
+    $this->actingAs($owner)
+        ->getJson(route('assistant.index', ['current_team' => $team, 'conversation_id' => $conversationId]))
+        ->assertOk()
+        ->assertJsonPath('followUpSuggestions', $first->json('suggestions'));
+});
+
+test('assistant follow-up suggestions handle pending approvals, active input forms, provider errors, and malformed entries', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+
+    // 1. Pending approvals -> empty suggestions
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('pending_1', 'RecordExpenseTool', [
+                'farm_id' => 1,
+                'amount' => '100',
+            ]),
+        ]),
+    ]);
+
+    $approvalEvents = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Record an expense',
+    ])->assertOk()));
+    $approvalConvId = $approvalEvents->firstWhere('type', 'conversation')['conversation_id'];
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $approvalConvId]))
+        ->assertOk()
+        ->assertExactJson(['suggestions' => []]);
+
+    // 2. Active AskUserInputTool form -> empty suggestions
+    FarmwellAssistant::fake([
+        'Please complete the form below.',
+    ]);
+
+    $formEvents = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Help me record a daily log',
+    ])->assertOk()));
+    $formConvId = $formEvents->firstWhere('type', 'conversation')['conversation_id'];
+
+    $assistantMsg = ConversationMessage::query()
+        ->where('conversation_id', $formConvId)
+        ->where('role', 'assistant')
+        ->firstOrFail();
+
+    $assistantMsg->steps = [[
+        'tool_calls' => [[
+            'id' => 'call_form_1',
+            'name' => 'AskUserInputTool',
+            'result' => json_encode([
+                'ui_type' => 'input_form',
+                'title' => 'Daily log',
+                'fields' => [['name' => 'eggs', 'label' => 'Eggs', 'type' => 'number']],
+            ], JSON_THROW_ON_ERROR),
+        ]],
+    ]];
+    $assistantMsg->save();
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $formConvId]))
+        ->assertOk()
+        ->assertExactJson(['suggestions' => []]);
+
+    // 3. Malformed attachment entries are skipped cleanly in history
+    $userMsg = ConversationMessage::query()
+        ->where('conversation_id', $formConvId)
+        ->where('role', 'user')
+        ->firstOrFail();
+    $userMsg->attachments = [
+        ['type' => 'remote-image', 'url' => 'https://example.com/x.png'],
+    ];
+    $userMsg->save();
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.index', ['current_team' => $team, 'conversation_id' => $formConvId]))
+        ->assertOk()
+        ->assertJsonPath('messages.0.attachments', []);
+
+    // 4. Provider failure degrades gracefully to [] and normalization deduplicates/skips blanks
+    FarmwellAssistant::fake([
+        'Here is your overview.',
+    ]);
+
+    $errEvents = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Give me an overview',
+    ])->assertOk()));
+    $errConvId = $errEvents->firstWhere('type', 'conversation')['conversation_id'];
+
+    SuggestAssistantFollowUps::fake([
+        fn () => throw new RuntimeException('Provider unavailable'),
+    ]);
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $errConvId]))
+        ->assertOk()
+        ->assertExactJson(['suggestions' => []]);
+
+    SuggestAssistantFollowUps::fake([
+        [
+            'suggestions' => [
+                '   ',
+                'Check pending approvals',
+                'Check pending approvals',
+                'Show recent spend',
+            ],
+        ],
+    ]);
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $errConvId]))
+        ->assertOk()
+        ->assertExactJson([
+            'suggestions' => [
+                'Check pending approvals',
+                'Show recent spend',
+            ],
+        ]);
+});

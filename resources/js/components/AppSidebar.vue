@@ -13,6 +13,7 @@ import {
     Package,
     PlusCircle,
     ShieldCheck,
+    Sparkles,
     Sprout,
     Tractor,
 } from 'lucide-vue-next';
@@ -32,6 +33,7 @@ import {
 } from '@/components/ui/sidebar';
 import { dashboard } from '@/routes';
 import { index as aiSummariesIndex } from '@/routes/ai-summaries';
+import { index as assistantIndex } from '@/routes/assistant';
 import { index as farmTasksIndex } from '@/routes/farm-tasks';
 import { index as farmsIndex } from '@/routes/farms';
 import { index as fieldDiaryIndex } from '@/routes/field-diary';
@@ -107,6 +109,12 @@ const investorPortalUrl = computed(() =>
 const aiSummariesUrl = computed(() =>
     slug.value ? aiSummariesIndex(slug.value).url : '/',
 );
+const assistantUrl = computed(() =>
+    slug.value ? assistantIndex(slug.value).url : '/',
+);
+const allowsAssistant = computed(
+    () => page.props.currentTeamFeatures?.plan?.allowsAssistant === true,
+);
 
 const homeUrl = computed(() =>
     investorOnly.value ? myInvestments.url() : dashboardUrl.value,
@@ -167,7 +175,7 @@ const mainNavItems = computed<NavItem[]>(() => {
     }
 
     if (investorOnly.value) {
-        return [
+        const investorItems: NavItem[] = [
             investmentsNavItem,
             {
                 title: 'Investor Portal',
@@ -175,6 +183,16 @@ const mainNavItems = computed<NavItem[]>(() => {
                 icon: Handshake,
             },
         ];
+
+        if (allowsAssistant.value) {
+            investorItems.push({
+                title: 'AI Assistant',
+                href: assistantUrl.value,
+                icon: Sparkles,
+            });
+        }
+
+        return investorItems;
     }
 
     const items: NavItem[] = [
@@ -254,6 +272,14 @@ const mainNavItems = computed<NavItem[]>(() => {
             title: 'Finance',
             href: financeUrl.value,
             icon: Landmark,
+        });
+    }
+
+    if (allowsAssistant.value) {
+        items.push({
+            title: 'AI Assistant',
+            href: assistantUrl.value,
+            icon: Sparkles,
         });
     }
 
