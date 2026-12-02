@@ -127,9 +127,7 @@ class AssistantController extends Controller
             $latestRecord = $records->last();
             $latestPresented = $messages !== [] ? $messages[array_key_last($messages)] : null;
 
-            $latestMeta = $latestRecord instanceof ConversationMessage
-                ? $latestRecord->getAttribute('meta')
-                : null;
+            $latestMeta = $latestRecord?->getAttribute('meta');
 
             if (
                 $pendingApprovals === []
@@ -235,9 +233,7 @@ class AssistantController extends Controller
             404,
         );
 
-        $filename = is_string($entry['name'] ?? null) && $entry['name'] !== ''
-            ? $entry['name']
-            : basename($path);
+        $filename = is_string($entry['name'] ?? null) && $entry['name'] !== '' ? $entry['name'] : basename($path);
 
         return Storage::disk($disk)->response($path, $filename, [
             'X-Content-Type-Options' => 'nosniff',
@@ -385,18 +381,11 @@ class AssistantController extends Controller
         $directory = "assistant-attachments/{$team->id}/{$membership->id}";
 
         foreach ($rawFiles as $file) {
-            if (! $file instanceof UploadedFile) {
-                continue;
-            }
+            assert($file instanceof UploadedFile);
 
             $extension = strtolower($file->getClientOriginalExtension() ?: $file->extension() ?: 'bin');
             $filename = Str::uuid7()->toString().'.'.$extension;
-            $storedPath = $file->storeAs($directory, $filename, self::ATTACHMENT_DISK);
-
-            if (! is_string($storedPath) || $storedPath === '') {
-                continue;
-            }
-
+            $storedPath = (string) $file->storeAs($directory, $filename, self::ATTACHMENT_DISK);
             $originalName = $file->getClientOriginalName() ?: $filename;
             $mime = (string) ($file->getMimeType() ?: $file->getClientMimeType());
 
@@ -421,20 +410,14 @@ class AssistantController extends Controller
         $presented = [];
 
         foreach ($raw as $index => $entry) {
-            if (! is_int($index) || ! is_array($entry)) {
+            $type = is_array($entry) && is_string($entry['type'] ?? null) ? $entry['type'] : '';
+            $path = is_array($entry) && is_string($entry['path'] ?? null) ? $entry['path'] : '';
+
+            if (! is_int($index) || $path === '' || ! in_array($type, ['stored-image', 'stored-document'], true)) {
                 continue;
             }
 
-            $type = is_string($entry['type'] ?? null) ? $entry['type'] : '';
-            $path = is_string($entry['path'] ?? null) ? $entry['path'] : '';
-
-            if ($path === '' || ! in_array($type, ['stored-image', 'stored-document'], true)) {
-                continue;
-            }
-
-            $name = is_string($entry['name'] ?? null) && $entry['name'] !== ''
-                ? $entry['name']
-                : basename($path);
+            $name = is_string($entry['name'] ?? null) && $entry['name'] !== '' ? $entry['name'] : basename($path);
 
             $presented[] = [
                 'index' => $index,
@@ -461,18 +444,9 @@ class AssistantController extends Controller
             ->get(['id', 'attachments']);
 
         foreach ($messages as $message) {
-            $attachments = $message->attachments;
-            if (! is_array($attachments)) {
-                continue;
-            }
-
-            foreach ($attachments as $entry) {
-                if (! is_array($entry)) {
-                    continue;
-                }
-
-                $path = $entry['path'] ?? null;
-                $entryDisk = $entry['disk'] ?? self::ATTACHMENT_DISK;
+            foreach (is_array($message->attachments) ? $message->attachments : [] as $entry) {
+                $path = is_array($entry) ? ($entry['path'] ?? null) : null;
+                $entryDisk = is_array($entry) ? ($entry['disk'] ?? self::ATTACHMENT_DISK) : null;
 
                 if (
                     is_string($path)
@@ -488,16 +462,9 @@ class AssistantController extends Controller
     private function hasActiveInputForm(ConversationMessage $message): bool
     {
         foreach ($message->tool_calls as $call) {
-            if (($call['name'] ?? '') !== 'AskUserInputTool') {
-                continue;
-            }
+            $result = ($call['name'] ?? '') === 'AskUserInputTool' ? $this->toolPayload($call['result'] ?? null) : [];
 
-            $result = $this->toolPayload($call['result'] ?? null);
-            if (
-                ($result['ui_type'] ?? null) === 'input_form'
-                && is_array($result['fields'] ?? null)
-                && $result['fields'] !== []
-            ) {
+            if (($result['ui_type'] ?? null) === 'input_form' && is_array($result['fields'] ?? null) && $result['fields'] !== []) {
                 return true;
             }
         }
@@ -514,11 +481,8 @@ class AssistantController extends Controller
         $normalized = [];
 
         foreach ($items as $item) {
-            if (! is_string($item)) {
-                continue;
-            }
+            $clean = is_string($item) ? trim(preg_replace('/\s+/', ' ', $item) ?? '') : '';
 
-            $clean = trim(preg_replace('/\s+/', ' ', $item) ?? '');
             if ($clean === '' || in_array($clean, $normalized, true)) {
                 continue;
             }

@@ -2200,3 +2200,116 @@ test('assistant predicts and caches follow-up chips and skips them when approval
         ->assertOk()
         ->assertJsonPath('followUpSuggestions', $first->json('suggestions'));
 });
+
+test('assistant follow-up suggestions handle pending approvals, active input forms, provider errors, and malformed entries', function () {
+    $team = Team::factory()->pro()->create();
+    $owner = attachTeamMember($team);
+
+    // 1. Pending approvals -> empty suggestions
+    FarmwellAssistant::fake([
+        AgentResponse::fakeWithPendingApprovals([
+            new PendingApproval('pending_1', 'RecordExpenseTool', [
+                'farm_id' => 1,
+                'amount' => '100',
+            ]),
+        ]),
+    ]);
+
+    $approvalEvents = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Record an expense',
+    ])->assertOk()));
+    $approvalConvId = $approvalEvents->firstWhere('type', 'conversation')['conversation_id'];
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $approvalConvId]))
+        ->assertOk()
+        ->assertExactJson(['suggestions' => []]);
+
+    // 2. Active AskUserInputTool form -> empty suggestions
+    FarmwellAssistant::fake([
+        'Please complete the form below.',
+    ]);
+
+    $formEvents = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Help me record a daily log',
+    ])->assertOk()));
+    $formConvId = $formEvents->firstWhere('type', 'conversation')['conversation_id'];
+
+    $assistantMsg = ConversationMessage::query()
+        ->where('conversation_id', $formConvId)
+        ->where('role', 'assistant')
+        ->firstOrFail();
+
+    $assistantMsg->steps = [[
+        'tool_calls' => [[
+            'id' => 'call_form_1',
+            'name' => 'AskUserInputTool',
+            'result' => json_encode([
+                'ui_type' => 'input_form',
+                'title' => 'Daily log',
+                'fields' => [['name' => 'eggs', 'label' => 'Eggs', 'type' => 'number']],
+            ], JSON_THROW_ON_ERROR),
+        ]],
+    ]];
+    $assistantMsg->save();
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $formConvId]))
+        ->assertOk()
+        ->assertExactJson(['suggestions' => []]);
+
+    // 3. Malformed attachment entries are skipped cleanly in history
+    $userMsg = ConversationMessage::query()
+        ->where('conversation_id', $formConvId)
+        ->where('role', 'user')
+        ->firstOrFail();
+    $userMsg->attachments = [
+        ['type' => 'remote-image', 'url' => 'https://example.com/x.png'],
+    ];
+    $userMsg->save();
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.index', ['current_team' => $team, 'conversation_id' => $formConvId]))
+        ->assertOk()
+        ->assertJsonPath('messages.0.attachments', []);
+
+    // 4. Provider failure degrades gracefully to [] and normalization deduplicates/skips blanks
+    FarmwellAssistant::fake([
+        'Here is your overview.',
+    ]);
+
+    $errEvents = collect(parseSsePayloads($this->actingAs($owner)->postJson(route('assistant.messages.store', $team), [
+        'message' => 'Give me an overview',
+    ])->assertOk()));
+    $errConvId = $errEvents->firstWhere('type', 'conversation')['conversation_id'];
+
+    SuggestAssistantFollowUps::fake([
+        fn () => throw new RuntimeException('Provider unavailable'),
+    ]);
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $errConvId]))
+        ->assertOk()
+        ->assertExactJson(['suggestions' => []]);
+
+    SuggestAssistantFollowUps::fake([
+        [
+            'suggestions' => [
+                '   ',
+                'Check pending approvals',
+                'Check pending approvals',
+                'Show recent spend',
+            ],
+        ],
+    ]);
+
+    $this->actingAs($owner)
+        ->getJson(route('assistant.suggestions.index', ['current_team' => $team, 'conversation' => $errConvId]))
+        ->assertOk()
+        ->assertExactJson([
+            'suggestions' => [
+                'Check pending approvals',
+                'Show recent spend',
+            ],
+        ]);
+});
