@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Agents\FarmwellAssistant;
+use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\PresentPendingApprovals;
 use App\Enums\TeamRole;
 use App\Http\Requests\Assistant\ResolveAssistantApprovalsRequest;
@@ -15,11 +16,18 @@ use Carbon\CarbonInterface;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Inertia\Inertia;
+use Inertia\Response as InertiaResponse;
 use Laravel\Ai\Approvals\Decision;
 use Laravel\Ai\Approvals\Decisions;
 use Laravel\Ai\Approvals\PendingApproval;
 use Laravel\Ai\Exceptions\ApprovalMismatchException;
+use Laravel\Ai\Files\Document;
+use Laravel\Ai\Files\Image;
 use Laravel\Ai\Models\Conversation;
 use Laravel\Ai\Models\ConversationMessage;
 use Laravel\Ai\Responses\StreamableAgentResponse;
@@ -31,13 +39,26 @@ use Throwable;
 
 class AssistantController extends Controller
 {
+    private const ATTACHMENT_DISK = 'farmwell_private';
+
     public function __construct(private PresentPendingApprovals $presentApprovals) {}
 
-    public function index(Request $request, Team $currentTeam, ResolveWorkspacePlan $plans, DatabaseConversationStore $store): JsonResponse
+    public function index(Request $request, Team $currentTeam, ResolveWorkspacePlan $plans, DatabaseConversationStore $store): InertiaResponse|JsonResponse
     {
         $membership = $this->membershipFor($request, $currentTeam, $plans);
         $user = $request->user();
         assert($user instanceof User);
+
+        $requestedConversation = $request->query('conversation_id');
+        $requestedConversationId = is_string($requestedConversation) && $requestedConversation !== ''
+            ? $requestedConversation
+            : null;
+
+        if (! $request->expectsJson() || $request->header('X-Inertia') !== null) {
+            return Inertia::render('assistant/Index', [
+                'initialConversationId' => $requestedConversationId,
+            ]);
+        }
 
         $conversations = Conversation::query()
             ->where('participant_type', $membership->getMorphClass())
@@ -46,22 +67,22 @@ class AssistantController extends Controller
             ->limit(15)
             ->get(['id', 'title', 'updated_at']);
 
-        $requestedConversation = $request->query('conversation_id');
-        $activeId = is_string($requestedConversation) && $requestedConversation !== ''
-            ? $requestedConversation
-            : $conversations->first()?->id;
+        $activeId = $requestedConversationId ?? $conversations->first()?->id;
 
         $messages = [];
         $pendingApprovals = [];
+        $followUpSuggestions = [];
 
         if (is_string($activeId) && $activeId !== '') {
             $this->verifyOwnership($store, $activeId, $membership);
 
-            $messages = ConversationMessage::query()
+            $records = ConversationMessage::query()
                 ->where('conversation_id', $activeId)
                 ->orderBy('id')
-                ->get(['id', 'role', 'content', 'steps', 'created_at'])
-                ->map(function (ConversationMessage $message): array {
+                ->get(['id', 'role', 'content', 'attachments', 'steps', 'meta', 'created_at']);
+
+            $messages = $records
+                ->map(function (ConversationMessage $message) use ($currentTeam): array {
                     $inputForm = null;
                     $visibleToolCalls = [];
 
@@ -94,6 +115,7 @@ class AssistantController extends Controller
                         'id' => $message->id,
                         'role' => $message->role,
                         'content' => $message->content ?? '',
+                        'attachments' => $this->presentAttachments($currentTeam, $message),
                         'tool_calls' => $visibleToolCalls,
                         'input_form' => $inputForm,
                     ];
@@ -101,6 +123,22 @@ class AssistantController extends Controller
                 ->all();
 
             $pendingApprovals = $this->presentApprovals->handle($currentTeam, $user, $store->pendingApprovalsFor($activeId));
+
+            $latestRecord = $records->last();
+            $latestPresented = $messages !== [] ? $messages[array_key_last($messages)] : null;
+
+            $latestMeta = $latestRecord?->getAttribute('meta');
+
+            if (
+                $pendingApprovals === []
+                && $latestRecord instanceof ConversationMessage
+                && $latestRecord->role === 'assistant'
+                && ($latestPresented['input_form'] ?? null) === null
+                && is_array($latestMeta)
+                && is_array($latestMeta['suggestions'] ?? null)
+            ) {
+                $followUpSuggestions = $this->normalizeSuggestions($latestMeta['suggestions']);
+            }
         }
 
         return response()->json([
@@ -116,6 +154,7 @@ class AssistantController extends Controller
             'activeConversationId' => $activeId,
             'messages' => $messages,
             'pendingApprovals' => $pendingApprovals,
+            'followUpSuggestions' => $followUpSuggestions,
             'starterPrompts' => $this->starterPromptsFor($currentTeam, $user),
         ]);
     }
@@ -145,15 +184,137 @@ class AssistantController extends Controller
             $conversationId = null;
         }
 
+        $attachments = $this->storeUploadedAttachments($request, $currentTeam, $membership);
+        $messageText = trim((string) $request->validated('message'));
+
+        if ($messageText === '' && $attachments !== []) {
+            $messageText = 'Please review the attached file(s).';
+        }
+
         $assistant = (new FarmwellAssistant($currentTeam, $user))
             ->continueOrStart($conversationId, as: $membership);
 
         $stream = $assistant->stream(
-            (string) $request->validated('message'),
+            $messageText,
+            attachments: $attachments,
             model: $this->assistantModel(),
         );
 
         return $this->streamAgent($stream, $currentTeam, $user);
+    }
+
+    public function attachment(
+        Request $request,
+        Team $currentTeam,
+        string $message,
+        int $index,
+        ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+    ): StreamedResponse {
+        $membership = $this->membershipFor($request, $currentTeam, $plans);
+
+        /** @var ConversationMessage $record */
+        $record = ConversationMessage::query()->findOrFail($message);
+        $this->verifyOwnership($store, (string) $record->getAttribute('conversation_id'), $membership);
+
+        $attachments = $record->attachments;
+        abort_unless(is_array($attachments) && isset($attachments[$index]) && is_array($attachments[$index]), 404);
+
+        $entry = $attachments[$index];
+        $path = $entry['path'] ?? null;
+        $disk = $entry['disk'] ?? self::ATTACHMENT_DISK;
+        $prefix = "assistant-attachments/{$currentTeam->id}/";
+
+        abort_unless(
+            is_string($path)
+            && $disk === self::ATTACHMENT_DISK
+            && str_starts_with($path, $prefix)
+            && Storage::disk($disk)->exists($path),
+            404,
+        );
+
+        $filename = is_string($entry['name'] ?? null) && $entry['name'] !== '' ? $entry['name'] : basename($path);
+
+        return Storage::disk($disk)->response($path, $filename, [
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    public function suggestions(
+        Request $request,
+        Team $currentTeam,
+        string $conversation,
+        ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+    ): JsonResponse {
+        $membership = $this->membershipFor($request, $currentTeam, $plans);
+        $this->verifyOwnership($store, $conversation, $membership);
+
+        $user = $request->user();
+        assert($user instanceof User);
+
+        if ($store->pendingApprovalsFor($conversation) !== []) {
+            return response()->json(['suggestions' => []]);
+        }
+
+        $recent = ConversationMessage::query()
+            ->where('conversation_id', $conversation)
+            ->orderByDesc('id')
+            ->limit(6)
+            ->get(['id', 'role', 'content', 'steps', 'meta'])
+            ->reverse()
+            ->values();
+
+        $latest = $recent->last();
+
+        if (
+            ! $latest instanceof ConversationMessage
+            || $latest->role !== 'assistant'
+            || trim((string) $latest->content) === ''
+            || $this->hasActiveInputForm($latest)
+        ) {
+            return response()->json(['suggestions' => []]);
+        }
+
+        $rawMeta = $latest->getAttribute('meta');
+        $meta = is_array($rawMeta) ? $rawMeta : [];
+
+        if (is_array($meta['suggestions'] ?? null)) {
+            return response()->json([
+                'suggestions' => $this->normalizeSuggestions($meta['suggestions']),
+            ]);
+        }
+
+        $transcript = $recent
+            ->map(static function (ConversationMessage $item): string {
+                $role = $item->role === 'user' ? 'User' : 'Assistant';
+                $content = Str::limit(trim((string) $item->content), 600);
+
+                return "{$role}: {$content}";
+            })
+            ->implode("\n\n");
+
+        try {
+            $response = (new SuggestAssistantFollowUps($currentTeam, $user))->prompt(
+                "Recent conversation:\n{$transcript}\n\nSuggest 2 to 3 concise next actions or follow-up questions the user can click next.",
+                model: $this->assistantModel(),
+            );
+
+            $raw = $response['suggestions'] ?? [];
+            $suggestions = is_array($raw) ? $this->normalizeSuggestions($raw) : [];
+
+            $latest->setAttribute('meta', [
+                ...$meta,
+                'suggestions' => $suggestions,
+            ]);
+            $latest->save();
+
+            return response()->json(['suggestions' => $suggestions]);
+        } catch (Throwable $exception) {
+            report($exception);
+
+            return response()->json(['suggestions' => []]);
+        }
     }
 
     public function resolveApprovals(
@@ -198,10 +359,150 @@ class AssistantController extends Controller
         $membership = $this->membershipFor($request, $currentTeam, $plans);
         $this->verifyOwnership($store, $conversation, $membership);
 
+        $this->deleteConversationAttachments($currentTeam, $conversation);
+
         ConversationMessage::query()->where('conversation_id', $conversation)->delete();
         Conversation::query()->whereKey($conversation)->delete();
 
         return response()->noContent();
+    }
+
+    /**
+     * @return list<Document|Image>
+     */
+    private function storeUploadedAttachments(Request $request, Team $team, Membership $membership): array
+    {
+        $rawFiles = $request->file('attachments', []);
+        if (! is_array($rawFiles) || $rawFiles === []) {
+            return [];
+        }
+
+        $attachments = [];
+        $storedPaths = [];
+        $directory = "assistant-attachments/{$team->id}/{$membership->id}";
+
+        try {
+            foreach ($rawFiles as $file) {
+                assert($file instanceof UploadedFile);
+
+                $extension = strtolower($file->getClientOriginalExtension() ?: $file->extension() ?: 'bin');
+                $filename = Str::uuid7()->toString().'.'.$extension;
+                $storedPath = (string) $file->storeAs($directory, $filename, self::ATTACHMENT_DISK);
+                $storedPaths[] = $storedPath;
+                $originalName = $file->getClientOriginalName() ?: $filename;
+                $mime = (string) ($file->getMimeType() ?: $file->getClientMimeType());
+
+                $attachments[] = str_starts_with($mime, 'image/')
+                    ? Image::fromStorage($storedPath, self::ATTACHMENT_DISK)->as($originalName)
+                    : Document::fromStorage($storedPath, self::ATTACHMENT_DISK)->as($originalName);
+            }
+        } catch (Throwable $exception) {
+            Storage::disk(self::ATTACHMENT_DISK)->delete($storedPaths);
+
+            throw $exception;
+        }
+
+        return $attachments;
+    }
+
+    /**
+     * @return list<array{index: int, name: string, kind: string, url: string}>
+     */
+    private function presentAttachments(Team $team, ConversationMessage $message): array
+    {
+        $raw = $message->attachments;
+        if (! is_array($raw) || $raw === []) {
+            return [];
+        }
+
+        $presented = [];
+
+        foreach ($raw as $index => $entry) {
+            $type = is_array($entry) && is_string($entry['type'] ?? null) ? $entry['type'] : '';
+            $path = is_array($entry) && is_string($entry['path'] ?? null) ? $entry['path'] : '';
+
+            if (! is_int($index) || $path === '' || ! in_array($type, ['stored-image', 'stored-document'], true)) {
+                continue;
+            }
+
+            $name = is_string($entry['name'] ?? null) && $entry['name'] !== '' ? $entry['name'] : basename($path);
+
+            $presented[] = [
+                'index' => $index,
+                'name' => $name,
+                'kind' => $type === 'stored-image' ? 'image' : 'document',
+                'url' => route('assistant.attachments.show', [
+                    'current_team' => $team,
+                    'message' => $message->id,
+                    'index' => $index,
+                ]),
+            ];
+        }
+
+        return $presented;
+    }
+
+    private function deleteConversationAttachments(Team $team, string $conversationId): void
+    {
+        $prefix = "assistant-attachments/{$team->id}/";
+        $disk = Storage::disk(self::ATTACHMENT_DISK);
+
+        $messages = ConversationMessage::query()
+            ->where('conversation_id', $conversationId)
+            ->get(['id', 'attachments']);
+
+        foreach ($messages as $message) {
+            foreach (is_array($message->attachments) ? $message->attachments : [] as $entry) {
+                $path = is_array($entry) ? ($entry['path'] ?? null) : null;
+                $entryDisk = is_array($entry) ? ($entry['disk'] ?? self::ATTACHMENT_DISK) : null;
+
+                if (
+                    is_string($path)
+                    && $entryDisk === self::ATTACHMENT_DISK
+                    && str_starts_with($path, $prefix)
+                ) {
+                    $disk->delete($path);
+                }
+            }
+        }
+    }
+
+    private function hasActiveInputForm(ConversationMessage $message): bool
+    {
+        foreach ($message->tool_calls as $call) {
+            $result = ($call['name'] ?? '') === 'AskUserInputTool' ? $this->toolPayload($call['result'] ?? null) : [];
+
+            if (($result['ui_type'] ?? null) === 'input_form' && is_array($result['fields'] ?? null) && $result['fields'] !== []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param  array<mixed>  $items
+     * @return list<string>
+     */
+    private function normalizeSuggestions(array $items): array
+    {
+        $normalized = [];
+
+        foreach ($items as $item) {
+            $clean = is_string($item) ? trim(preg_replace('/\s+/', ' ', $item) ?? '') : '';
+
+            if ($clean === '' || in_array($clean, $normalized, true)) {
+                continue;
+            }
+
+            $normalized[] = Str::limit($clean, 90, '');
+
+            if (count($normalized) === 3) {
+                break;
+            }
+        }
+
+        return $normalized;
     }
 
     private function membershipFor(Request $request, Team $team, ResolveWorkspacePlan $plans): Membership

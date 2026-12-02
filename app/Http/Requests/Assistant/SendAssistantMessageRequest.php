@@ -24,8 +24,10 @@ class SendAssistantMessageRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'message' => ['required', 'string', 'max:2000'],
+            'message' => ['required_without:attachments', 'nullable', 'string', 'max:2000'],
             'conversation_id' => ['nullable', 'uuid'],
+            'attachments' => ['nullable', 'array', 'max:4'],
+            'attachments.*' => ['file', 'max:10240', 'mimes:jpg,jpeg,png,webp,gif,pdf,csv,txt'],
         ];
     }
 }
