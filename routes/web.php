@@ -113,12 +113,13 @@ Route::prefix('{current_team}')
             Route::post('{notification}/read', 'read')->whereNumber('notification')->name('read');
         });
         Route::get('dashboard', FarmDashboardController::class)->name('dashboard');
+        Route::get('assistant/messages/{message}/attachments/{index}', [AssistantController::class, 'attachment'])
+            ->whereNumber('index')
+            ->middleware('throttle:120,1')
+            ->name('assistant.attachments.show');
         Route::prefix('assistant')->name('assistant.')->middleware('throttle:ai-assistant')->controller(AssistantController::class)->group(function () {
             Route::get('/', 'index')->name('index');
             Route::post('/messages', 'send')->name('messages.store');
-            Route::get('/messages/{message}/attachments/{index}', 'attachment')
-                ->whereNumber('index')
-                ->name('attachments.show');
             Route::get('/conversations/{conversation}/suggestions', 'suggestions')->name('suggestions.index');
             Route::post('/conversations/{conversation}/approvals', 'resolveApprovals')->name('approvals.store');
             Route::delete('/conversations/{conversation}', 'destroy')->name('conversations.destroy');

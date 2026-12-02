@@ -463,8 +463,13 @@ export function useFarmwellAssistant(
 
         const deletingActive = conversationId === activeConversationId.value;
 
-        historyRequestSeq += 1;
-        suggestionsRequestSeq += 1;
+        if (deletingActive) {
+            historyRequestSeq += 1;
+            suggestionsRequestSeq += 1;
+            loadingHistory.value = false;
+            loadingSuggestions.value = false;
+        }
+
         deleting.value = true;
         errorMessage.value = null;
 
