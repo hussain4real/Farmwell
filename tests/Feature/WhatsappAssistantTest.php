@@ -673,3 +673,11 @@ test('whatsapp client and job error handling cover failures and profile settings
     expect(fn () => $client->downloadMedia('m-meta-fail', $team->id, 1))->toThrow(RuntimeException::class);
     expect(fn () => $client->downloadMedia('m-bin-fail', $team->id, 1))->toThrow(RuntimeException::class);
 });
+
+test('public privacy policy page renders whatsapp disclosures', function () {
+    $this->get(route('privacy'))
+        ->assertOk()
+        ->assertSeeText('Privacy Policy')
+        ->assertSeeText('Contribution Tracker Technologies')
+        ->assertSeeText('WhatsApp');
+});
