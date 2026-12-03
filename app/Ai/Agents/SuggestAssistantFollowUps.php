@@ -10,12 +10,14 @@ use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\Gate;
 use Laravel\Ai\Attributes\MaxSteps;
 use Laravel\Ai\Attributes\Timeout;
+use Laravel\Ai\Attributes\UseCheapestModel;
 use Laravel\Ai\Contracts\Agent;
 use Laravel\Ai\Contracts\HasStructuredOutput;
 use Laravel\Ai\Promptable;
 
 #[MaxSteps(1)]
 #[Timeout(15)]
+#[UseCheapestModel]
 class SuggestAssistantFollowUps implements Agent, HasStructuredOutput, HasUsageContext
 {
     use Promptable;
