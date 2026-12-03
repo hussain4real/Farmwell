@@ -49,8 +49,13 @@ class WhatsappCloudClient
     /**
      * @param  list<array{id: string, title: string}>  $buttons
      */
-    public function sendReplyButtons(string $toWaId, string $body, array $buttons): void
-    {
+    public function sendReplyButtons(
+        string $toWaId,
+        string $body,
+        array $buttons,
+        ?string $header = null,
+        ?string $footer = null,
+    ): void {
         $formattedButtons = array_map(
             static fn (array $button): array => [
                 'type' => 'reply',
@@ -67,19 +72,26 @@ class WhatsappCloudClient
             'recipient_type' => 'individual',
             'to' => $toWaId,
             'type' => 'interactive',
-            'interactive' => [
+            'interactive' => $this->withInteractiveChrome([
                 'type' => 'button',
                 'body' => ['text' => Str::limit(trim($body), 1024, '...')],
                 'action' => ['buttons' => $formattedButtons],
-            ],
+            ], $header, $footer),
         ]);
     }
 
     /**
      * @param  list<array{id: string, title: string, description?: string}>  $rows
      */
-    public function sendListMessage(string $toWaId, string $body, string $buttonLabel, string $sectionTitle, array $rows): void
-    {
+    public function sendListMessage(
+        string $toWaId,
+        string $body,
+        string $buttonLabel,
+        string $sectionTitle,
+        array $rows,
+        ?string $header = null,
+        ?string $footer = null,
+    ): void {
         $formattedRows = array_map(
             static fn (array $row): array => [
                 'id' => $row['id'],
@@ -94,7 +106,7 @@ class WhatsappCloudClient
             'recipient_type' => 'individual',
             'to' => $toWaId,
             'type' => 'interactive',
-            'interactive' => [
+            'interactive' => $this->withInteractiveChrome([
                 'type' => 'list',
                 'body' => ['text' => Str::limit(trim($body), 1024, '...')],
                 'action' => [
@@ -104,8 +116,73 @@ class WhatsappCloudClient
                         'rows' => $formattedRows,
                     ]],
                 ],
-            ],
+            ], $header, $footer),
         ]);
+    }
+
+    public function uploadMedia(string $bytes, string $mimeType, string $filename): string
+    {
+        $token = (string) config('services.whatsapp_cloud.access_token');
+        $phoneNumberId = (string) config('services.whatsapp_cloud.phone_number_id');
+        $version = (string) config('services.whatsapp_cloud.api_version', 'v25.0');
+
+        $response = Http::withToken($token)
+            ->timeout(30)
+            ->attach('file', $bytes, $filename, ['Content-Type' => $mimeType])
+            ->post("https://graph.facebook.com/{$version}/{$phoneNumberId}/media", [
+                'messaging_product' => 'whatsapp',
+                'type' => $mimeType,
+            ]);
+
+        if ($response->failed()) {
+            throw new RuntimeException('WhatsApp media upload failed with status '.$response->status());
+        }
+
+        $mediaId = $response->json('id');
+        if (! is_string($mediaId) || $mediaId === '') {
+            throw new RuntimeException('WhatsApp media upload did not return a media ID.');
+        }
+
+        return $mediaId;
+    }
+
+    public function sendDocument(string $toWaId, string $bytes, string $filename, ?string $caption = null): void
+    {
+        $mediaId = $this->uploadMedia($bytes, 'application/pdf', $filename);
+
+        $document = [
+            'id' => $mediaId,
+            'filename' => $filename,
+        ];
+
+        if ($caption !== null && trim($caption) !== '') {
+            $document['caption'] = Str::limit(trim($caption), 1024, '...');
+        }
+
+        $this->postMessage([
+            'messaging_product' => 'whatsapp',
+            'recipient_type' => 'individual',
+            'to' => $toWaId,
+            'type' => 'document',
+            'document' => $document,
+        ]);
+    }
+
+    public function formatForWhatsapp(string $text): string
+    {
+        $segments = preg_split('/(```[\s\S]*?```)/', $text, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$text];
+
+        $formatted = array_map(static function (string $segment): string {
+            if (str_starts_with($segment, '```') && str_ends_with($segment, '```')) {
+                return $segment;
+            }
+
+            $converted = (string) preg_replace('/^#{1,6}\s+(.+)$/m', '*$1*', $segment);
+
+            return (string) preg_replace('/\*\*(.+?)\*\*/', '*$1*', $converted);
+        }, $segments);
+
+        return implode('', $formatted);
     }
 
     public function markAsRead(string $wamid): void
@@ -175,6 +252,29 @@ class WhatsappCloudClient
             'kind' => $spec['kind'],
             'name' => $preferredName !== null && $preferredName !== '' ? $preferredName : $filename,
         ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $interactive
+     * @return array<string, mixed>
+     */
+    private function withInteractiveChrome(array $interactive, ?string $header, ?string $footer): array
+    {
+        if ($header !== null && trim($header) !== '') {
+            $interactive['header'] = [
+                'type' => 'text',
+                'text' => Str::limit(trim($header), 60, ''),
+            ];
+        }
+
+        if ($footer !== null && trim($footer) !== '') {
+            $interactive['footer'] = [
+                'type' => 'text',
+                'text' => Str::limit(trim($footer), 60, ''),
+            ];
+        }
+
+        return $interactive;
     }
 
     /**
