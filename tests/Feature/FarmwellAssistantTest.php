@@ -643,9 +643,9 @@ test('assistant streams messages, handles pending approvals, isolates conversati
     expect(collect(parseSsePayloads($approveStream))->pluck('type')->all())->toContain('text_delta', 'conversation');
 
     // Queue pending approval for edit flow (with explicit assistant_model configured)
-    expect(config('ai.assistant_model'))->toBe('gpt-6.2-sol')
-        ->and(config('ai.summary_model'))->toBe('gpt-6.2-sol');
-    config(['ai.assistant_model' => 'gpt-4o-mini']);
+    expect(config('ai.assistant_model'))->toBe('gemini-4-hydrogen')
+        ->and(config('ai.summary_model'))->toBe('gemini-4-hydrogen');
+    config(['ai.assistant_model' => 'gemini-3-flash']);
     $editPending = parseSsePayloads(
         $this->postJson(route('assistant.messages.store', $team), [
             'conversation_id' => $conversationId,
@@ -2153,6 +2153,8 @@ test('assistant accepts attachment-only messages and validates attachment limits
 });
 
 test('assistant predicts and caches follow-up chips and skips them when approvals are pending', function () {
+    config(['ai.default' => 'gemini']);
+
     $team = Team::factory()->pro()->create();
     $owner = attachTeamMember($team);
 
@@ -2192,7 +2194,7 @@ test('assistant predicts and caches follow-up chips and skips them when approval
         ->assertOk();
 
     expect($second->json('suggestions'))->toBe($first->json('suggestions'));
-    SuggestAssistantFollowUps::assertPrompted(fn (): bool => true);
+    SuggestAssistantFollowUps::assertPrompted(fn ($prompt): bool => $prompt->model === 'gemini-3.1-flash-lite');
 
     // History endpoint also returns the cached follow-up suggestions
     $this->actingAs($owner)

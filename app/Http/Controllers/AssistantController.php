@@ -297,7 +297,6 @@ class AssistantController extends Controller
         try {
             $response = (new SuggestAssistantFollowUps($currentTeam, $user))->prompt(
                 "Recent conversation:\n{$transcript}\n\nSuggest 2 to 3 concise next actions or follow-up questions the user can click next.",
-                model: $this->assistantModel(),
             );
 
             $raw = $response['suggestions'] ?? [];
