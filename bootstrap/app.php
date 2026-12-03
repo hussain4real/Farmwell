@@ -14,6 +14,7 @@ use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Middleware\AddLinkHeadersForPreloadedAssets;
 use Illuminate\Http\Request;
 use Illuminate\Session\Middleware\StartSession;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Middleware\PermissionMiddleware;
@@ -26,6 +27,9 @@ return Application::configure(basePath: dirname(__DIR__))
         web: __DIR__.'/../routes/web.php',
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
+        then: function (): void {
+            Route::group([], base_path('routes/webhooks.php'));
+        },
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trustProxies(
@@ -67,6 +71,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->dontFlash(['otp', 'endpoint', 'keys']);
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request, Throwable $exception): bool => $request->is('api/*')
+                || $request->is('webhooks/*')
                 || ($request->routeIs('settings.notifications.subscribe', 'settings.notifications.unsubscribe', 'notifications.count') && $request->expectsJson())
                 || ($request->routeIs('assistant.messages.store', 'assistant.approvals.store', 'assistant.suggestions.index', 'assistant.conversations.destroy') && $request->acceptsJson())
                 || ($request->routeIs('assistant.index') && $request->expectsJson() && $request->header('X-Inertia') === null)
