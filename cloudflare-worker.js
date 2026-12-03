@@ -64,6 +64,13 @@ function containerEnvironment(env) {
         ...(env.AI_SUMMARY_MODEL ? { AI_SUMMARY_MODEL: env.AI_SUMMARY_MODEL } : {}),
         ...(env.AI_ASSISTANT_MODEL ? { AI_ASSISTANT_MODEL: env.AI_ASSISTANT_MODEL } : {}),
         OPENAI_STORE: 'false',
+        WHATSAPP_CLOUD_ENABLED: env.REHEARSAL_MODE === 'true' ? 'false' : env.WHATSAPP_CLOUD_ENABLED ?? 'false',
+        WHATSAPP_CLOUD_ACCESS_TOKEN: env.REHEARSAL_MODE === 'true' ? '' : env.WHATSAPP_CLOUD_ACCESS_TOKEN ?? '',
+        WHATSAPP_CLOUD_PHONE_NUMBER_ID: env.REHEARSAL_MODE === 'true' ? '' : env.WHATSAPP_CLOUD_PHONE_NUMBER_ID ?? '',
+        WHATSAPP_CLOUD_VERIFY_TOKEN: env.REHEARSAL_MODE === 'true' ? '' : env.WHATSAPP_CLOUD_VERIFY_TOKEN ?? '',
+        WHATSAPP_CLOUD_APP_SECRET: env.REHEARSAL_MODE === 'true' ? '' : env.WHATSAPP_CLOUD_APP_SECRET ?? '',
+        WHATSAPP_CLOUD_DISPLAY_PHONE: env.WHATSAPP_CLOUD_DISPLAY_PHONE ?? '',
+        WHATSAPP_CLOUD_API_VERSION: env.WHATSAPP_CLOUD_API_VERSION ?? 'v25.0',
         LOG_CHANNEL: 'stderr',
     };
 }

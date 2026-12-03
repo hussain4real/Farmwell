@@ -12,7 +12,7 @@ import {
 } from 'lucide-vue-next';
 import { computed, onMounted } from 'vue';
 import { isStandaloneApp } from '@/lib/installApp';
-import { dashboard, login, register } from '@/routes';
+import { dashboard, login, privacy, register } from '@/routes';
 import { index as investorPortal } from '@/routes/investor-portal';
 import { show as phoneLogin } from '@/routes/phone-login';
 
@@ -27,6 +27,11 @@ const registerUrl = computed(() =>
     props.publicAppOrigin
         ? new URL(register.url(), props.publicAppOrigin).href
         : register.url(),
+);
+const privacyUrl = computed(() =>
+    props.publicAppOrigin
+        ? new URL(privacy.url(), props.publicAppOrigin).href
+        : privacy.url(),
 );
 const homeUrl = computed(() => {
     const team = page.props.currentTeam;
@@ -276,5 +281,17 @@ const enterprises = [
                 </article>
             </section>
         </main>
+
+        <footer
+            class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 border-t px-6 py-6 text-xs text-muted-foreground"
+        >
+            <span
+                >&copy; Farmwell &middot; Contribution Tracker
+                Technologies</span
+            >
+            <a :href="privacyUrl" class="hover:text-foreground hover:underline">
+                Privacy Policy
+            </a>
+        </footer>
     </div>
 </template>
