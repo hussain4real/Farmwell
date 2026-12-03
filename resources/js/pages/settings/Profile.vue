@@ -9,6 +9,8 @@ import InputError from '@/components/InputError.vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import WhatsappAssistantSettings from '@/components/WhatsappAssistantSettings.vue';
+import type { WhatsappAssistantStatus } from '@/components/WhatsappAssistantSettings.vue';
 import { edit } from '@/routes/profile';
 import { send } from '@/routes/verification';
 
@@ -25,6 +27,9 @@ defineOptions({
 
 const page = usePage();
 const user = computed(() => page.props.auth.user);
+const whatsappAssistant = computed(
+    () => page.props.whatsappAssistant as WhatsappAssistantStatus | undefined,
+);
 </script>
 
 <template>
@@ -110,6 +115,11 @@ const user = computed(() => page.props.auth.user);
             </div>
         </Form>
     </div>
+
+    <WhatsappAssistantSettings
+        v-if="whatsappAssistant"
+        :status="whatsappAssistant"
+    />
 
     <DeleteUser v-if="user.email" />
 </template>

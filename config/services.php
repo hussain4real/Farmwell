@@ -22,6 +22,15 @@ return [
         'application_code' => env('KUDISMS_OTP_APP_CODE'),
         'template_code' => env('KUDISMS_OTP_TEMPLATE_CODE'),
     ],
+    'whatsapp_cloud' => [
+        'enabled' => filter_var(env('WHATSAPP_CLOUD_ENABLED', false), FILTER_VALIDATE_BOOL),
+        'access_token' => env('WHATSAPP_CLOUD_ACCESS_TOKEN'),
+        'phone_number_id' => env('WHATSAPP_CLOUD_PHONE_NUMBER_ID'),
+        'verify_token' => env('WHATSAPP_CLOUD_VERIFY_TOKEN'),
+        'app_secret' => env('WHATSAPP_CLOUD_APP_SECRET'),
+        'display_phone' => env('WHATSAPP_CLOUD_DISPLAY_PHONE'),
+        'api_version' => env('WHATSAPP_CLOUD_API_VERSION', 'v25.0'),
+    ],
 
     /*
     |--------------------------------------------------------------------------

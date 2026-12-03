@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Settings;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Settings\ProfileDeleteRequest;
 use App\Http\Requests\Settings\ProfileUpdateRequest;
+use App\Models\User;
+use App\Models\WhatsappAssistantSession;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -19,9 +21,38 @@ class ProfileController extends Controller
      */
     public function edit(Request $request): Response
     {
+        $user = $request->user();
+        assert($user instanceof User);
+
+        $session = WhatsappAssistantSession::query()
+            ->where('user_id', $user->id)
+            ->latest('id')
+            ->first();
+
+        $hasVerifiedPhone = is_string($user->phone) && $user->phone !== '' && $user->phone_verified_at !== null;
+        $linked = $session instanceof WhatsappAssistantSession
+            ? $session->is_active
+            : $hasVerifiedPhone;
+
+        $rawDigits = $session instanceof WhatsappAssistantSession
+            ? $session->wa_id
+            : ($hasVerifiedPhone ? ltrim((string) $user->phone, '+') : '');
+
+        $displayPhone = preg_replace('/\D+/', '', (string) config('services.whatsapp_cloud.display_phone', '')) ?? '';
+
         return Inertia::render('settings/Profile', [
-            'mustVerifyEmail' => $request->user() instanceof MustVerifyEmail,
+            'mustVerifyEmail' => $user instanceof MustVerifyEmail,
             'status' => $request->session()->get('status'),
+            'whatsappAssistant' => [
+                'enabled' => (bool) config('services.whatsapp_cloud.enabled'),
+                'linked' => $linked,
+                'maskedPhone' => $linked && strlen($rawDigits) >= 4
+                    ? '+••• ••• '.substr($rawDigits, -4)
+                    : null,
+                'displayPhone' => $displayPhone !== '' ? $displayPhone : null,
+                'pendingLinkCode' => $request->session()->get('whatsapp_link_code'),
+                'pendingLinkExpiresAt' => $request->session()->get('whatsapp_link_expires_at'),
+            ],
         ]);
     }
 

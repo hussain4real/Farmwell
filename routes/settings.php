@@ -3,6 +3,7 @@
 use App\Http\Controllers\Settings\NotificationSettingsController;
 use App\Http\Controllers\Settings\ProfileController;
 use App\Http\Controllers\Settings\SecurityController;
+use App\Http\Controllers\Settings\WhatsappAssistantLinkController;
 use App\Http\Controllers\Teams\TeamController;
 use App\Http\Controllers\Teams\TeamInvitationController;
 use App\Http\Controllers\Teams\TeamMemberController;
@@ -21,6 +22,12 @@ Route::middleware(['auth'])->group(function () {
 
 Route::middleware(['auth', EnsureContactIsVerified::class])->group(function () {
     Route::delete('settings/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
+
+    Route::post('settings/whatsapp-assistant/link-code', [WhatsappAssistantLinkController::class, 'store'])
+        ->middleware('throttle:5,1')
+        ->name('settings.whatsapp-assistant.link-code');
+    Route::delete('settings/whatsapp-assistant', [WhatsappAssistantLinkController::class, 'destroy'])
+        ->name('settings.whatsapp-assistant.destroy');
 
     Route::get('settings/security', [SecurityController::class, 'edit'])
         ->middleware(RequirePassword::class)
