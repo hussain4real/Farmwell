@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Agents\FarmwellAssistant;
+use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\PresentPendingApprovals;
 use App\Models\Membership;
 use App\Models\Team;
@@ -120,6 +121,24 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
 
             if ($interactiveId !== null && str_starts_with($interactiveId, 'wa_appr:')) {
                 $this->handleApprovalReply($session, $team, $user, $membership, $interactiveId, $client, $store, $presentApprovals);
+                $this->markEvent($event, 'processed');
+
+                return;
+            }
+
+            if ($interactiveId !== null && str_starts_with($interactiveId, 'wa_sug:')) {
+                $suggestedPrompt = trim(Str::after($interactiveId, 'wa_sug:'));
+                $this->handleConversationTurn(
+                    $session,
+                    $team,
+                    $user,
+                    $membership,
+                    $suggestedPrompt !== '' ? $suggestedPrompt : 'Help',
+                    null,
+                    $client,
+                    $store,
+                    $presentApprovals,
+                );
                 $this->markEvent($event, 'processed');
 
                 return;
@@ -371,6 +390,8 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
                 $session->wa_id,
                 "Current workspace: *{$team->name}*\nChoose a workspace to switch to:",
                 $buttons,
+                header: '🔄 Switch Workspace',
+                footer: 'Farmwell Assistant',
             );
 
             return;
@@ -390,6 +411,8 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             'Choose workspace',
             'Your Workspaces',
             $rows,
+            header: '🔄 Switch Workspace',
+            footer: 'Farmwell Assistant',
         );
     }
 
@@ -466,11 +489,11 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             return;
         }
 
-        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp'))
+        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
             ->continue($conversationId, as: $membership)
             ->prompt(Decisions::from($mapped), model: $this->assistantModel());
 
-        $this->deliverAgentResponse($session, $team, $user, $response, $client, $presentApprovals);
+        $this->deliverAgentResponse($session, $team, $user, 'Approval decision', $response, $client, $presentApprovals);
     }
 
     /**
@@ -532,7 +555,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             }
         }
 
-        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp'))
+        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
             ->continueOrStart($session->conversation_id, as: $membership)
             ->prompt($text, attachments: $attachments, model: $this->assistantModel());
 
@@ -540,13 +563,14 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             $session->update(['conversation_id' => $response->conversationId]);
         }
 
-        $this->deliverAgentResponse($session, $team, $user, $response, $client, $presentApprovals);
+        $this->deliverAgentResponse($session, $team, $user, $text, $response, $client, $presentApprovals);
     }
 
     private function deliverAgentResponse(
         WhatsappAssistantSession $session,
         Team $team,
         User $user,
+        string $userPrompt,
         AgentResponse $response,
         WhatsappCloudClient $client,
         PresentPendingApprovals $presentApprovals,
@@ -569,7 +593,67 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             ? $response->text
             : 'Done.';
 
-        $client->sendText($session->wa_id, $reply);
+        $formatted = $client->formatForWhatsapp($reply);
+        $buttons = $this->suggestFollowUpButtons($team, $user, $userPrompt, $formatted);
+
+        if ($buttons !== []) {
+            if (mb_strlen($formatted) <= 1024) {
+                $client->sendReplyButtons(
+                    $session->wa_id,
+                    $formatted,
+                    $buttons,
+                    header: "🌱 {$team->name}",
+                    footer: 'Farmwell Assistant · /switch to change farm',
+                );
+
+                return;
+            }
+
+            $client->sendText($session->wa_id, $formatted);
+            $client->sendReplyButtons(
+                $session->wa_id,
+                'Quick next steps:',
+                $buttons,
+                footer: "Farmwell Assistant · {$team->name}",
+            );
+
+            return;
+        }
+
+        $client->sendText($session->wa_id, $formatted);
+    }
+
+    /**
+     * @return list<array{id: string, title: string}>
+     */
+    private function suggestFollowUpButtons(Team $team, User $user, string $userPrompt, string $assistantReply): array
+    {
+        try {
+            $response = (new SuggestAssistantFollowUps($team, $user, channel: 'whatsapp'))->prompt(
+                "User: {$userPrompt}\n\nAssistant: ".Str::limit($assistantReply, 800),
+            );
+
+            $buttons = [];
+            $seen = [];
+
+            foreach ((array) ($response['suggestions'] ?? []) as $item) {
+                $clean = is_string($item) ? trim((string) preg_replace('/\s+/', ' ', $item)) : '';
+                $title = Str::limit($clean, 20, '');
+                $key = mb_strtolower($title);
+
+                if ($title !== '' && ! isset($seen[$key])) {
+                    $seen[$key] = true;
+                    $buttons[] = [
+                        'id' => 'wa_sug:'.Str::limit($clean, 200, ''),
+                        'title' => $title,
+                    ];
+                }
+            }
+
+            return array_slice($buttons, 0, 3);
+        } catch (Throwable) {
+            return [];
+        }
     }
 
     /**
@@ -601,18 +685,30 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
 
         if (count($approvals) === 1) {
             $approvalId = $approvals[0]->id;
-            $client->sendReplyButtons($waId, $body, [
-                ['id' => 'wa_appr:approve:'.$approvalId, 'title' => 'Approve'],
-                ['id' => 'wa_appr:reject:'.$approvalId, 'title' => 'Decline'],
-            ]);
+            $client->sendReplyButtons(
+                $waId,
+                $body,
+                [
+                    ['id' => 'wa_appr:approve:'.$approvalId, 'title' => 'Approve'],
+                    ['id' => 'wa_appr:reject:'.$approvalId, 'title' => 'Decline'],
+                ],
+                header: '⚠️ Approval Required',
+                footer: "Farmwell · {$team->name}",
+            );
 
             return;
         }
 
-        $client->sendReplyButtons($waId, $body, [
-            ['id' => 'wa_appr:approve_all:'.$conversationId, 'title' => 'Approve all'],
-            ['id' => 'wa_appr:reject_all:'.$conversationId, 'title' => 'Decline all'],
-        ]);
+        $client->sendReplyButtons(
+            $waId,
+            $body,
+            [
+                ['id' => 'wa_appr:approve_all:'.$conversationId, 'title' => 'Approve all'],
+                ['id' => 'wa_appr:reject_all:'.$conversationId, 'title' => 'Decline all'],
+            ],
+            header: '⚠️ Approval Required',
+            footer: "Farmwell · {$team->name}",
+        );
     }
 
     private function assistantModel(): ?string

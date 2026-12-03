@@ -2,13 +2,17 @@
 
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Agents\FarmwellAssistant;
+use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\Tools\AskUserInputTool;
+use App\Ai\Tools\SendWhatsappReportPdfTool;
 use App\Enums\TeamRole;
 use App\Enums\WorkspacePlan;
 use App\Http\Middleware\SignalQueuedWork;
 use App\Jobs\ProcessWhatsappAssistantMessage;
 use App\Models\ExpenseCategory;
 use App\Models\Farm;
+use App\Models\InvestorAgreement;
+use App\Models\ProductionCycle;
 use App\Models\Team;
 use App\Models\User;
 use App\Models\WhatsappAssistantLinkCode;
@@ -16,6 +20,7 @@ use App\Models\WhatsappAssistantSession;
 use App\Models\WhatsappInboundEvent;
 use App\Services\WhatsappCloudClient;
 use Illuminate\Http\Client\Request as HttpClientRequest;
+use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
@@ -26,6 +31,7 @@ use Laravel\Ai\Files\StoredAudio;
 use Laravel\Ai\Files\StoredDocument;
 use Laravel\Ai\Files\StoredImage;
 use Laravel\Ai\Responses\AgentResponse;
+use Laravel\Ai\Tools\Request as ToolRequest;
 
 function enableWhatsappCloud(): void
 {
@@ -680,4 +686,166 @@ test('public privacy policy page renders whatsapp disclosures', function () {
         ->assertSeeText('Privacy Policy')
         ->assertSeeText('Contribution Tracker Technologies')
         ->assertSeeText('WhatsApp');
+});
+
+test('whatsapp cloud client formats markdown, adds chrome, and uploads pdf documents', function () {
+    enableWhatsappCloud();
+
+    $client = app(WhatsappCloudClient::class);
+
+    $formatted = $client->formatForWhatsapp("## Farm Overview\n**Available:** ₦500\n```\n**keep verbatim**\n## stay\n```");
+    expect($formatted)->toBe("*Farm Overview*\n*Available:* ₦500\n```\n**keep verbatim**\n## stay\n```");
+
+    Http::fake([
+        'https://graph.facebook.com/v25.0/999000111/media' => Http::sequence()
+            ->push(['id' => 'media-pdf-1'], 200)
+            ->pushStatus(500)
+            ->push(['ok' => true], 200),
+        'https://graph.facebook.com/v25.0/999000111/messages' => Http::response(['messages' => [['id' => 'doc.out']]], 200),
+    ]);
+
+    $client->sendDocument('97455500088', '%PDF-1.4 bytes', 'statement.pdf', 'Investor statement attached');
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => str_ends_with($req->url(), '/999000111/media'));
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['type'] ?? null) === 'document'
+        && ($req['document']['id'] ?? null) === 'media-pdf-1'
+        && ($req['document']['filename'] ?? null) === 'statement.pdf'
+        && ($req['document']['caption'] ?? null) === 'Investor statement attached');
+
+    expect(fn () => $client->uploadMedia('bytes', 'application/pdf', 'fail.pdf'))->toThrow(RuntimeException::class);
+    expect(fn () => $client->uploadMedia('bytes', 'application/pdf', 'noid.pdf'))->toThrow(RuntimeException::class);
+});
+
+test('whatsapp assistant sends rich interactive follow-up cards, handles suggested button taps, and splits long replies', function () {
+    enableWhatsappCloud();
+    Http::fake(['https://graph.facebook.com/v25.0/999000111/messages' => Http::response(['messages' => [['id' => 'rich.ok']]], 200)]);
+
+    $team = Team::factory()->create(['name' => 'Lush Farm']);
+    $user = attachWhatsappMember($team, TeamRole::Owner, '+97455500077', true);
+
+    $followUpAgent = new SuggestAssistantFollowUps($team, $user, channel: 'whatsapp');
+    expect($followUpAgent->instructions())->toContain('max 20 characters')
+        ->and($followUpAgent->usageContext()['team_id'])->toBe($team->id);
+
+    FarmwellAssistant::fake([
+        "## Overview\n**Available:** ₦1,200",
+        'Here is your statement update.',
+        str_repeat("Detailed farm update line for investor review.\n\n", 30),
+    ]);
+
+    SuggestAssistantFollowUps::fake([
+        ['suggestions' => ['Investor PDF', '  investor pdf ', 'Recent expenses', 'Open approvals', 'Extra fourth']],
+        ['suggestions' => ['Cycle summary PDF']],
+        ['suggestions' => ['View inventory']],
+    ]);
+
+    $evShort = WhatsappInboundEvent::query()->create(['wamid' => 'wr.1', 'wa_id' => '97455500077', 'message_type' => 'text', 'status' => 'queued']);
+    ProcessWhatsappAssistantMessage::dispatchSync($evShort->id, ['id' => 'wr.1', 'from' => '97455500077', 'type' => 'text', 'text' => ['body' => 'Overview']]);
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['interactive']['type'] ?? null) === 'button'
+        && ($req['interactive']['header']['text'] ?? null) === '🌱 Lush Farm'
+        && ($req['interactive']['footer']['text'] ?? null) === 'Farmwell Assistant · /switch to change farm'
+        && ($req['interactive']['body']['text'] ?? null) === "*Overview*\n*Available:* ₦1,200"
+        && count($req['interactive']['action']['buttons'] ?? []) === 3
+        && ($req['interactive']['action']['buttons'][0]['reply']['id'] ?? null) === 'wa_sug:Investor PDF');
+
+    // Tapping a quick follow-up button runs the suggested prompt
+    $evTap = WhatsappInboundEvent::query()->create(['wamid' => 'wr.2', 'wa_id' => '97455500077', 'message_type' => 'interactive', 'status' => 'queued']);
+    ProcessWhatsappAssistantMessage::dispatchSync($evTap->id, [
+        'id' => 'wr.2',
+        'from' => '97455500077',
+        'type' => 'interactive',
+        'interactive' => ['type' => 'button_reply', 'button_reply' => ['id' => 'wa_sug:Investor PDF']],
+    ]);
+    expect($evTap->fresh()->status)->toBe('processed');
+    FarmwellAssistant::assertPrompted(fn ($prompt): bool => $prompt->prompt === 'Investor PDF');
+
+    // Long reply (>1024 chars) sends formatted text followed by a compact action card
+    $evLong = WhatsappInboundEvent::query()->create(['wamid' => 'wr.3', 'wa_id' => '97455500077', 'message_type' => 'text', 'status' => 'queued']);
+    ProcessWhatsappAssistantMessage::dispatchSync($evLong->id, ['id' => 'wr.3', 'from' => '97455500077', 'type' => 'text', 'text' => ['body' => 'Full breakdown']]);
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['type'] ?? null) === 'text'
+        && mb_strlen((string) ($req['text']['body'] ?? '')) > 1024);
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['interactive']['type'] ?? null) === 'button'
+        && ($req['interactive']['body']['text'] ?? null) === 'Quick next steps:'
+        && ($req['interactive']['footer']['text'] ?? null) === 'Farmwell Assistant · Lush Farm');
+});
+
+test('whatsapp pdf report tool sends investor statements and cycle summaries and enforces permissions', function () {
+    enableWhatsappCloud();
+    Http::fake([
+        'https://graph.facebook.com/v25.0/999000111/media' => Http::response(['id' => 'pdf-media-99'], 200),
+        'https://graph.facebook.com/v25.0/999000111/messages' => Http::response(['messages' => [['id' => 'pdf.sent']]], 200),
+    ]);
+
+    $team = Team::factory()->create(['name' => 'Palm Estate']);
+    $owner = attachWhatsappMember($team, TeamRole::Owner, '+97455500090', true);
+    $investor = attachWhatsappMember($team, TeamRole::Investor, '+97455500091', true);
+    $fieldStaff = attachWhatsappMember($team, TeamRole::Operator, '+97455500092', true);
+
+    $waAgent = new FarmwellAssistant($team, $owner, channel: 'whatsapp', whatsappRecipientWaId: '97455500090');
+    $webAgent = new FarmwellAssistant($team, $owner);
+    expect(collect($waAgent->tools())->contains(fn ($tool): bool => $tool instanceof SendWhatsappReportPdfTool))->toBeTrue()
+        ->and(collect($webAgent->tools())->contains(fn ($tool): bool => $tool instanceof SendWhatsappReportPdfTool))->toBeFalse();
+
+    $ownerTool = new SendWhatsappReportPdfTool($team, $owner, '97455500090');
+    expect($ownerTool->description())->toContain('PDF')
+        ->and($ownerTool->schema(new JsonSchemaTypeFactory))->toHaveKeys(['report_type', 'investor_agreement_id', 'production_cycle_id', 'period_start', 'period_end'])
+        ->and($ownerTool->handle(new ToolRequest(['report_type' => 'unknown'])))->toContain('Unsupported report type');
+
+    // Unauthorized role checks
+    $staffTool = new SendWhatsappReportPdfTool($team, $fieldStaff, '97455500092');
+    expect($staffTool->handle(new ToolRequest(['report_type' => 'investor_statement'])))->toContain('Not authorized');
+
+    $investorTool = new SendWhatsappReportPdfTool($team, $investor, '97455500091');
+    expect($investorTool->handle(new ToolRequest(['report_type' => 'cycle_summary'])))->toContain('Not authorized');
+
+    // Missing records
+    expect($investorTool->handle(new ToolRequest(['report_type' => 'investor_statement'])))->toContain('No active or completed')
+        ->and($ownerTool->handle(new ToolRequest(['report_type' => 'cycle_summary'])))->toContain('No production cycles found');
+
+    // Investor agreement: 1 agreement sends PDF, missing ID, invalid date range, and 2 agreements ambiguity
+    $farm = Farm::factory()->for($team)->create(['name' => 'Palm Block A']);
+    $agreement1 = InvestorAgreement::factory()->create([
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'investor_id' => $investor->id,
+        'created_by_id' => $owner->id,
+        'title' => 'Palm Cycle One',
+        'starts_on' => now()->subMonth()->toDateString(),
+    ]);
+
+    expect($investorTool->handle(new ToolRequest(['report_type' => 'investor_statement', 'investor_agreement_id' => 999999])))->toContain('not found')
+        ->and($investorTool->handle(new ToolRequest(['report_type' => 'investor_statement', 'period_start' => '2026-12-10', 'period_end' => '2026-12-01'])))->toContain('on or before');
+
+    $sentStatement = json_decode($investorTool->handle(new ToolRequest(['report_type' => 'investor_statement'])), true);
+    expect($sentStatement['sent'])->toBeTrue()
+        ->and($sentStatement['report_type'])->toBe('investor_statement');
+
+    InvestorAgreement::factory()->create([
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'investor_id' => $investor->id,
+        'created_by_id' => $owner->id,
+        'title' => 'Palm Cycle Two',
+    ]);
+    expect($investorTool->handle(new ToolRequest(['report_type' => 'investor_statement'])))->toContain('Multiple investor agreements');
+
+    // Production cycles: 2 cycles ambiguity, missing ID, and valid PDF delivery
+    $cycle1 = ProductionCycle::factory()->for($farm)->create(['name' => 'Batch Alpha']);
+    $cycle2 = ProductionCycle::factory()->for($farm)->create(['name' => 'Batch Beta']);
+
+    expect($ownerTool->handle(new ToolRequest(['report_type' => 'cycle_summary', 'production_cycle_id' => 999999])))->toContain('not found')
+        ->and($ownerTool->handle(new ToolRequest(['report_type' => 'cycle_summary'])))->toContain('Multiple production cycles');
+
+    $sentCycle = json_decode($ownerTool->handle(new ToolRequest(['report_type' => 'cycle_summary', 'production_cycle_id' => $cycle1->id])), true);
+    expect($sentCycle['sent'])->toBeTrue()
+        ->and($sentCycle['report_type'])->toBe('cycle_summary');
+
+    $cycle2->delete();
+    $sentSingleCycle = json_decode($ownerTool->handle(new ToolRequest(['report_type' => 'cycle_summary'])), true);
+    expect($sentSingleCycle['sent'])->toBeTrue();
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['type'] ?? null) === 'document'
+        && ($req['document']['id'] ?? null) === 'pdf-media-99');
 });
