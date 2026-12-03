@@ -13,9 +13,9 @@ return [
     |
     */
 
-    'default' => env('AI_PROVIDER', 'openai'),
-    'summary_model' => env('AI_SUMMARY_MODEL') ?: 'gpt-6.2-sol',
-    'assistant_model' => env('AI_ASSISTANT_MODEL') ?: 'gpt-6.2-sol',
+    'default' => env('AI_PROVIDER', 'gemini'),
+    'summary_model' => env('AI_SUMMARY_MODEL') ?: 'gemini-4-hydrogen',
+    'assistant_model' => env('AI_ASSISTANT_MODEL') ?: 'gemini-4-hydrogen',
     'pricing' => [
         'models_dev_url' => env('AI_MODELS_DEV_URL', 'https://models.dev/api.json'),
         'timeout' => (int) env('AI_MODELS_DEV_TIMEOUT', 15),

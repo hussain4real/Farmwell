@@ -178,8 +178,8 @@ class BuildAiUsageAnalytics
                 'lastSyncedAt' => $lastSyncedAt instanceof CarbonInterface ? $lastSyncedAt->toIso8601String() : null,
                 'unpricedModels' => $unpricedModels,
                 'activeModels' => [
-                    'assistant' => (string) (config('ai.assistant_model') ?: 'gpt-6.2-sol'),
-                    'summary' => (string) (config('ai.summary_model') ?: 'gpt-6.2-sol'),
+                    'assistant' => (string) (config('ai.assistant_model') ?: 'gemini-4-hydrogen'),
+                    'summary' => (string) (config('ai.summary_model') ?: 'gemini-4-hydrogen'),
                 ],
             ],
         ];

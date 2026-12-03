@@ -1128,9 +1128,12 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
     const settings = {
         DB_URL: 'postgres://db.example/test',
         OPENAI_API_KEY: 'do-not-use',
+        GEMINI_API_KEY: 'do-not-use',
         CLOUDFLARE_KEY: 'do-not-use',
     };
     assert.equal('SESSION_COOKIE' in environment(settings), false);
+    assert.equal(environment(settings).AI_PROVIDER, 'gemini');
+    assert.equal(environment(settings).GEMINI_API_KEY, 'do-not-use');
     const result = environment({
         ...settings,
         REHEARSAL_MODE: 'true',
@@ -1139,6 +1142,7 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
     });
     assert.equal(result.MAIL_MAILER, 'array');
     assert.equal(result.OPENAI_API_KEY, '');
+    assert.equal(result.GEMINI_API_KEY, '');
     assert.equal(result.CLOUDFLARE_KEY, '');
     assert.equal(result.SESSION_COOKIE, 'production-cookie');
     assert.equal(result.MAIL_FROM_ADDRESS, 'noreply@mail.example.test');
@@ -1435,10 +1439,12 @@ test('verification enables mail only during its bounded window and keeps AI disa
         PRODUCTION_VERIFICATION_UNTIL: String(now + 60000),
         CLOUDFLARE_KEY: 'test-key',
         OPENAI_API_KEY: 'never-use',
+        GEMINI_API_KEY: 'never-use',
     };
     assert.equal(environment(env).MAIL_MAILER, 'cloudflare');
     assert.equal(environment(env).CLOUDFLARE_KEY, 'test-key');
     assert.equal(environment(env).OPENAI_API_KEY, '');
+    assert.equal(environment(env).GEMINI_API_KEY, '');
     time += 60000;
     assert.equal(environment(env).MAIL_MAILER, 'array');
     assert.equal(environment(env).CLOUDFLARE_KEY, '');
