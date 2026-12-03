@@ -265,10 +265,10 @@ test('usage stays unpriced with a foreign canonical rate until the invocation pr
 
 test('telemetry listener automatically records assistant streams with impersonation, summary jobs, failures, and anonymous calls', function () {
     AiModelPrice::factory()->create([
-        'provider' => 'openai',
-        'model_id' => 'gpt-6.2-sol',
-        'input_cost_per_million' => 2.0,
-        'output_cost_per_million' => 10.0,
+        'provider' => 'gemini',
+        'model_id' => 'gemini-4-hydrogen',
+        'input_cost_per_million' => 1.5,
+        'output_cost_per_million' => 7.5,
     ]);
 
     $team = Team::factory()->create();
@@ -290,7 +290,7 @@ test('telemetry listener automatically records assistant streams with impersonat
         'type' => 'investor_progress',
     ]);
 
-    // 1. Impersonated FarmwellAssistant streamed call (configured model gpt-6.2-sol)
+    // 1. Impersonated FarmwellAssistant streamed call (configured model gemini-4-hydrogen)
     FarmwellAssistant::fake(['Balanced budget looks healthy.']);
     $this->actingAs($admin)
         ->post(route('platform.impersonate.store'), [
@@ -307,7 +307,7 @@ test('telemetry listener automatically records assistant streams with impersonat
     expect($assistantEvent->team_id)->toBe($team->id)
         ->and($assistantEvent->user_id)->toBe($owner->id)
         ->and($assistantEvent->impersonator_id)->toBe($admin->id)
-        ->and($assistantEvent->model)->toBe('gpt-6.2-sol')
+        ->and($assistantEvent->model)->toBe('gemini-4-hydrogen')
         ->and($assistantEvent->is_streamed)->toBeTrue()
         ->and($assistantEvent->status)->toBe('completed');
 
@@ -317,7 +317,7 @@ test('telemetry listener automatically records assistant streams with impersonat
     $this->postJson(route('assistant.messages.store', $team), [
         'message' => 'Check fallback model',
     ])->assertOk()->streamedContent();
-    config(['ai.assistant_model' => 'gpt-6.2-sol']);
+    config(['ai.assistant_model' => 'gemini-4-hydrogen']);
 
     // 2. Queued summary jobs for investor_progress & weekly (with InternalFarmSummary context)
     InvestorProgressSummary::fake(['Investor draft']);
@@ -462,7 +462,7 @@ test('backfill imports stored assistant conversation messages and stays idempote
 
     $fallbackEvent = AiUsageEvent::query()->where('invocation_id', 'backfill:msg:'.$fallbackMsgId)->sole();
     expect($fallbackEvent->feature)->toBe(AiUsageFeature::Other)
-        ->and($fallbackEvent->model)->toBe('gpt-6.2-sol')
+        ->and($fallbackEvent->model)->toBe('gemini-4-hydrogen')
         ->and($fallbackEvent->error_message)->toBe('Provider timeout');
 
     // Running backfill again skips already imported rows cleanly
