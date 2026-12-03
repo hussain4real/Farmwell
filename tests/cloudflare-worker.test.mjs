@@ -1129,11 +1129,21 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
         DB_URL: 'postgres://db.example/test',
         OPENAI_API_KEY: 'do-not-use',
         GEMINI_API_KEY: 'do-not-use',
+        WHATSAPP_CLOUD_ENABLED: 'true',
+        WHATSAPP_CLOUD_ACCESS_TOKEN: 'wa-token',
+        WHATSAPP_CLOUD_PHONE_NUMBER_ID: '12345',
+        WHATSAPP_CLOUD_VERIFY_TOKEN: 'wa-verify',
+        WHATSAPP_CLOUD_APP_SECRET: 'wa-secret',
+        WHATSAPP_CLOUD_DISPLAY_PHONE: '97431249263',
         CLOUDFLARE_KEY: 'do-not-use',
     };
     assert.equal('SESSION_COOKIE' in environment(settings), false);
     assert.equal(environment(settings).AI_PROVIDER, 'gemini');
     assert.equal(environment(settings).GEMINI_API_KEY, 'do-not-use');
+    assert.equal(environment(settings).WHATSAPP_CLOUD_ENABLED, 'true');
+    assert.equal(environment(settings).WHATSAPP_CLOUD_ACCESS_TOKEN, 'wa-token');
+    assert.equal(environment(settings).WHATSAPP_CLOUD_APP_SECRET, 'wa-secret');
+    assert.equal(environment(settings).WHATSAPP_CLOUD_API_VERSION, 'v25.0');
     const result = environment({
         ...settings,
         REHEARSAL_MODE: 'true',
@@ -1143,6 +1153,11 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
     assert.equal(result.MAIL_MAILER, 'array');
     assert.equal(result.OPENAI_API_KEY, '');
     assert.equal(result.GEMINI_API_KEY, '');
+    assert.equal(result.WHATSAPP_CLOUD_ENABLED, 'false');
+    assert.equal(result.WHATSAPP_CLOUD_ACCESS_TOKEN, '');
+    assert.equal(result.WHATSAPP_CLOUD_PHONE_NUMBER_ID, '');
+    assert.equal(result.WHATSAPP_CLOUD_VERIFY_TOKEN, '');
+    assert.equal(result.WHATSAPP_CLOUD_APP_SECRET, '');
     assert.equal(result.CLOUDFLARE_KEY, '');
     assert.equal(result.SESSION_COOKIE, 'production-cookie');
     assert.equal(result.MAIL_FROM_ADDRESS, 'noreply@mail.example.test');

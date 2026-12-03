@@ -65,6 +65,7 @@ use App\Http\Middleware\EnsureTeamMembership;
 use Illuminate\Support\Facades\Route;
 
 Route::inertia('/', 'Welcome')->name('home');
+Route::view('/privacy', 'privacy')->name('privacy');
 Route::get('my-investments', InvestorPortfolioController::class)
     ->middleware(['auth', EnsureContactIsVerified::class])->name('my-investments.index');
 

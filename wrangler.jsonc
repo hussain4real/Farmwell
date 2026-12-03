@@ -22,6 +22,8 @@
         "AI_PROVIDER": "gemini",
         "AI_SUMMARY_MODEL": "gemini-4-hydrogen",
         "AI_ASSISTANT_MODEL": "gemini-4-hydrogen",
+        "WHATSAPP_CLOUD_ENABLED": "false",
+        "WHATSAPP_CLOUD_API_VERSION": "v25.0",
         "WEB_INACTIVITY_TIMEOUT_MS": "60000"
     },
     "observability": { "enabled": true },
