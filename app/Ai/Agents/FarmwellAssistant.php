@@ -19,6 +19,7 @@ use App\Ai\Tools\RecordExpenseTool;
 use App\Ai\Tools\RecordFarmActivityTool;
 use App\Ai\Tools\RecordFundingReleaseTool;
 use App\Ai\Tools\ReplyToClarificationTool;
+use App\Ai\Tools\SendWhatsappReportPdfTool;
 use App\Ai\Tools\UpdateAgreementFundingTool;
 use App\Ai\Tools\UpdateFundingRequestTool;
 use App\Ai\WorkspaceToolCatalog;
@@ -58,6 +59,7 @@ class FarmwellAssistant implements Agent, Conversational, HasTools, HasUsageCont
         public Team $team,
         public User $user,
         public string $channel = 'web',
+        public ?string $whatsappRecipientWaId = null,
     ) {}
 
     /**
@@ -143,9 +145,15 @@ class FarmwellAssistant implements Agent, Conversational, HasTools, HasUsageCont
         $channelInstructions = $this->channel === 'whatsapp'
             ? <<<'WA'
 Channel: WhatsApp
-- The user is chatting on WhatsApp. AskUserInputTool is unavailable here: if required inputs are missing, ask concisely in plain conversational text (use short numbered or bulleted lists instead of Markdown tables, and use *single asterisks* for bold).
+- The user is chatting on WhatsApp. AskUserInputTool is unavailable here: if required inputs are missing, ask concisely in plain conversational text.
+- Format every reply cleanly for mobile WhatsApp reading:
+  - Start key summaries with a 1-line `> ` blockquote callout (e.g., `> *Active* · 30% Investor / 70% Farm · Available `₦77,500.00``).
+  - Use `*single asterisks*` for bold headers (never `**` or `#` headings or Markdown pipe tables `| a | b |`).
+  - Use clean emoji anchors for sections (`🌱`, `💰`, `✅`, `⚠️`, `📦`, `📄`) instead of plain headers.
+  - Wrap currency figures, key numbers, dates, and status tags in `inline code` (e.g., ``₦77,500.00``, ``Active``), or use a compact aligned ```monospace``` table (max ~34 characters per line so columns do not wrap on phones).
+  - Keep most replies concise (under 900 characters) so they render cleanly in a single interactive card with tappable quick-action buttons appended automatically — do NOT end with filler like "Let me know if you'd like...".
+- When the user asks for an Investor Statement PDF or a Cycle Summary PDF, call SendWhatsappReportPdfTool directly to send the styled PDF file into WhatsApp, then confirm briefly.
 - Users can send photos (receipts, invoices, field photos), documents (PDF, CSV, TXT), and voice notes directly in WhatsApp—inspect or listen to them carefully before calling write tools.
-- Keep replies scannable and concise for mobile reading.
 - When you call a write tool that pauses for approval, Farmwell sends Approve and Decline buttons automatically; do not ask the user to type "yes" in text.
 WA
             : '';
@@ -235,6 +243,15 @@ PROMPT;
 
         if ($this->user->teamRole($this->team) === TeamRole::Investor && $gate->allows('viewInvestorPortal', $this->team)) {
             $tools[] = new DecideApprovalRequestTool($this->team, $this->user);
+        }
+
+        if (
+            $this->channel === 'whatsapp'
+            && is_string($this->whatsappRecipientWaId)
+            && $this->whatsappRecipientWaId !== ''
+            && $gate->any(['viewInvestorPortal', 'viewInvestorAgreements', 'viewFieldWork'], $this->team)
+        ) {
+            $tools[] = new SendWhatsappReportPdfTool($this->team, $this->user, $this->whatsappRecipientWaId);
         }
 
         return [...$tools, ...app(WorkspaceToolCatalog::class)->for($this->team, $this->user)];
