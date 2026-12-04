@@ -8,6 +8,7 @@ use App\Models\PushSubscription;
 use App\Models\Team;
 use App\Models\User;
 use App\Models\WorkspaceNotification;
+use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\DB;
 
 class RecordWorkspaceNotification
@@ -31,26 +32,28 @@ class RecordWorkspaceNotification
                 return;
             }
 
+            $deliverAt = $recipient->notificationPreferences()->nextDeliveryAt(now());
+
             if ($notice->emailsEnabledFor($recipient)) {
-                $this->queueDelivery($notice, 'email', 0);
+                $this->queueDelivery($notice, 'email', 0, $deliverAt);
             }
 
-            if ($kind !== 'operations.digest') {
+            if ($kind !== 'operations.digest' && $notice->pushEnabledFor($recipient)) {
                 foreach (PushSubscription::query()->where('user_id', $recipient->id)->pluck('id') as $subscriptionId) {
-                    $this->queueDelivery($notice, 'push', $subscriptionId);
+                    $this->queueDelivery($notice, 'push', $subscriptionId, $deliverAt);
                 }
             }
         });
     }
 
-    private function queueDelivery(WorkspaceNotification $notification, string $channel, int $targetId): void
+    private function queueDelivery(WorkspaceNotification $notification, string $channel, int $targetId, CarbonInterface $availableAt): void
     {
         NotificationDelivery::create([
             'workspace_notification_id' => $notification->id,
             'channel' => $channel,
             'target_id' => $targetId,
-            'available_at' => now(),
+            'available_at' => $availableAt,
         ]);
-        SignalQueuedWork::notifyAt(now());
+        SignalQueuedWork::notifyAt($availableAt);
     }
 }

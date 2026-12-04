@@ -172,3 +172,88 @@ it('delivers the existing operational summary by email and never schedules diges
     Notification::assertSentTo($owner, DailyFarmRemindersNotification::class,
         fn ($alert): bool => $alert->digest['date'] === $digest['date'] && $alert->team->is($owner->currentTeam));
 });
+
+it('respects per-category push preferences and defers delivery during pause and quiet hours', function () {
+    $this->travelTo(now()->setDate(2026, 12, 1)->setTime(22, 30)); // 23:30 in Africa/Lagos (+1)
+    $user = User::factory()->create([
+        'notification_timezone' => 'Africa/Lagos',
+        'notification_preferences' => [
+            'channels' => [
+                'operations' => ['push' => false],
+                'finance' => ['push' => true],
+            ],
+            'quiet_hours' => [
+                'enabled' => true,
+                'start' => '22:00',
+                'end' => '07:00',
+            ],
+        ],
+    ]);
+    $task = deliveryTask($user);
+    $device = deliveryDevice($user, 'https://fcm.googleapis.com/fcm/send/quiet');
+
+    // Push disabled for operations skips creating push delivery; quiet hours schedule email at 07:00 Lagos (06:00 UTC)
+    app(RecordWorkspaceNotification::class)->handle($user->currentTeam, $user, 'task.assigned', 'quiet-overnight', $task->id);
+
+    $delivery = NotificationDelivery::sole();
+    expect($delivery->channel)->toBe('email')
+        ->and($delivery->available_at)->toBe('2026-12-02 06:00:00');
+
+    // Also test delivery job deferral if a delivery was queued before quiet hours/pause were enabled
+    $user->forceFill(['notifications_paused_until' => now()->addHours(2)])->save();
+    $delivery->update(['available_at' => now()]);
+    Notification::fake();
+
+    $this->artisan('farmwell:dispatch-notifications')->assertSuccessful();
+    Notification::assertNothingSent();
+    expect($delivery->fresh()->status)->toBe('pending')
+        ->and($delivery->fresh()->attempts)->toBe(0);
+
+    // Check early-morning overnight, daytime quiet window, equal start==end, and pausedAt helper branches
+    $user->forceFill([
+        'notifications_paused_until' => null,
+        'notification_preferences' => [
+            'channels' => ['operations' => ['push' => true]],
+            'quiet_hours' => ['enabled' => true, 'start' => '22:00', 'end' => '07:00'],
+        ],
+    ])->save();
+    $prefs = $user->fresh()->notificationPreferences();
+    expect($prefs->pausedUntil())->toBeNull()
+        ->and($prefs->nextDeliveryAt(now()->setDate(2026, 12, 2)->setTime(3, 0))->toDateTimeString())->toBe('2026-12-02 06:00:00')
+        ->and($prefs->nextDeliveryAt(now()->setDate(2026, 12, 2)->setTime(10, 0))->toDateTimeString())->toBe('2026-12-02 10:00:00');
+
+    $user->forceFill([
+        'notification_preferences' => [
+            'quiet_hours' => ['enabled' => true, 'start' => '12:00', 'end' => '14:00'],
+        ],
+    ])->save();
+    expect($user->fresh()->notificationPreferences()->nextDeliveryAt(now()->setDate(2026, 12, 2)->setTime(12, 30))->toDateTimeString())
+        ->toBe('2026-12-02 13:00:00');
+
+    // Disabling push before job runs causes queued push delivery to be skipped
+    app(RecordWorkspaceNotification::class)->handle($user->currentTeam, $user, 'task.assigned', 'push-skip', $task->id);
+    $pushDelivery = NotificationDelivery::where('channel', 'push')->firstOrFail();
+    $user->forceFill([
+        'notification_preferences' => [
+            'channels' => ['operations' => ['push' => false]],
+            'quiet_hours' => ['enabled' => false, 'start' => '07:00', 'end' => '07:00'],
+        ],
+    ])->save();
+    $pushDelivery->update(['available_at' => now()]);
+    $this->travel(2)->hours();
+    $this->artisan('farmwell:dispatch-notifications')->assertSuccessful();
+    expect($pushDelivery->fresh()->status)->toBe('skipped');
+
+    // A delivery whose attempts already reached MaxAttempts fails without dispatching
+    $exhausted = NotificationDelivery::create([
+        'workspace_notification_id' => $pushDelivery->workspace_notification_id,
+        'channel' => 'email',
+        'target_id' => 999,
+        'status' => 'pending',
+        'attempts' => 5,
+        'available_at' => now()->subMinute(),
+    ]);
+    Log::spy();
+    (new DeliverWorkspaceNotification($exhausted->id))->handle(app(SendWorkspacePush::class));
+    expect($exhausted->fresh()->status)->toBe('failed');
+});
