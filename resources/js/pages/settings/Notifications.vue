@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { Head, useForm } from '@inertiajs/vue3';
+import { Head, router, useForm } from '@inertiajs/vue3';
+import { BellOff, Clock, Globe, PauseCircle, Play } from 'lucide-vue-next';
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Heading from '@/components/Heading.vue';
 import InputError from '@/components/InputError.vue';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
     bindDevicePush,
@@ -17,25 +19,39 @@ import { isStandaloneApp } from '@/lib/installApp';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
 import {
     edit,
-    update,
+    pause,
+    resume,
     subscribe,
     unsubscribe,
+    update,
 } from '@/routes/settings/notifications';
+import type { NotificationPreferencesData, PausePreset } from '@/types/ui';
 
 defineOptions({
     layout: { breadcrumbs: [{ title: 'Notification settings', href: edit() }] },
 });
+
 const props = defineProps<{
     financeEmailEnabled: boolean;
     operationsEmailEnabled: boolean;
     hasVerifiedEmail: boolean;
     vapidPublicKey: string | null;
     deviceEndpointHash: string | null;
+    preferences: NotificationPreferencesData;
+    timezones: string[];
 }>();
-const email = useForm({
+
+const preferencesForm = useForm({
     finance_email_enabled: props.financeEmailEnabled,
     operations_email_enabled: props.operationsEmailEnabled,
+    finance_push_enabled: props.preferences.channels.finance.push,
+    operations_push_enabled: props.preferences.channels.operations.push,
+    quiet_hours_enabled: props.preferences.quietHours.enabled,
+    quiet_hours_start: props.preferences.quietHours.start,
+    quiet_hours_end: props.preferences.quietHours.end,
+    notification_timezone: props.preferences.timezone,
 });
+
 const deviceHash = ref(props.deviceEndpointHash);
 const deviceBound = computed(() => Boolean(deviceHash.value));
 const hasSubscription = ref(false);
@@ -43,11 +59,25 @@ const checking = ref(true);
 const supported = ref(false);
 const installFirst = ref(false);
 const busy = ref(false);
+const pauseBusy = ref(false);
 const feedback = ref('');
 const offerPushTest = ref(false);
 const pushTestResult = ref('');
 const denied = ref(false);
 const pushManager = shallowRef<PushManager>();
+
+const pauseDateFormat = new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+});
+
+const pausePresets: Array<{ preset: PausePreset; label: string }> = [
+    { preset: '30m', label: '30 minutes' },
+    { preset: '1h', label: '1 hour' },
+    { preset: '2h', label: '2 hours' },
+    { preset: 'tomorrow', label: 'Until tomorrow 9 AM' },
+];
+
 const available = computed(
     () =>
         supported.value &&
@@ -55,6 +85,7 @@ const available = computed(
         !installFirst.value &&
         !denied.value,
 );
+
 onMounted(() => {
     const appleMobile =
         /iPad|iPhone|iPod/i.test(navigator.userAgent) ||
@@ -76,6 +107,38 @@ watch(
         void refreshDevice();
     },
 );
+
+function detectBrowserTimezone() {
+    const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+    if (resolved && props.timezones.includes(resolved)) {
+        preferencesForm.notification_timezone = resolved;
+    }
+}
+
+function submitPause(preset: PausePreset) {
+    pauseBusy.value = true;
+    router.post(
+        pause.url(),
+        { preset },
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                pauseBusy.value = false;
+            },
+        },
+    );
+}
+
+function submitResume() {
+    pauseBusy.value = true;
+    router.delete(resume.url(), {
+        preserveScroll: true,
+        onFinish: () => {
+            pauseBusy.value = false;
+        },
+    });
+}
 
 async function refreshDevice() {
     if (busy.value) {
@@ -230,58 +293,354 @@ async function testBrowserPush() {
         <Head title="Notification settings" />
         <Heading
             title="Notification settings"
-            description="Choose how Farmwell reaches you outside the app."
+            description="Control channels, quiet hours, pause windows, and device push alerts."
         />
+
+        <section
+            class="space-y-3 rounded-xl border bg-card p-4"
+            aria-labelledby="pause-alerts-heading"
+        >
+            <div class="flex items-start justify-between gap-3">
+                <div class="space-y-1">
+                    <h2
+                        id="pause-alerts-heading"
+                        class="flex items-center gap-2 text-base font-semibold"
+                    >
+                        <PauseCircle
+                            class="size-4 text-muted-foreground"
+                            aria-hidden="true"
+                        />
+                        Pause notifications
+                    </h2>
+                    <p class="text-sm text-muted-foreground">
+                        Temporarily hold outbound email and push deliveries.
+                        In-app alerts will still wait for you in the inbox.
+                    </p>
+                </div>
+            </div>
+
+            <div
+                v-if="preferences.pausedUntil"
+                role="status"
+                class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-sm text-amber-900 dark:text-amber-200"
+            >
+                <span class="flex items-center gap-2">
+                    <BellOff class="size-4 shrink-0" aria-hidden="true" />
+                    Paused until
+                    <strong>{{
+                        pauseDateFormat.format(
+                            new Date(preferences.pausedUntil),
+                        )
+                    }}</strong>
+                </span>
+                <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    :disabled="pauseBusy"
+                    @click="submitResume"
+                >
+                    <Play class="size-3.5" aria-hidden="true" />
+                    Resume notifications
+                </Button>
+            </div>
+
+            <div v-else class="flex flex-wrap gap-2">
+                <Button
+                    v-for="option in pausePresets"
+                    :key="option.preset"
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    :disabled="pauseBusy"
+                    @click="submitPause(option.preset)"
+                >
+                    {{ option.label }}
+                </Button>
+            </div>
+        </section>
+
         <form
-            class="space-y-4"
+            class="space-y-6"
             @submit.prevent="
-                email.patch(update.url(), { preserveScroll: true })
+                preferencesForm.patch(update.url(), { preserveScroll: true })
             "
         >
-            <fieldset
-                class="space-y-3"
-                :disabled="!hasVerifiedEmail || email.processing"
+            <section
+                class="space-y-3 rounded-xl border bg-card p-4"
+                aria-labelledby="channel-matrix-heading"
             >
-                <legend class="text-base font-semibold">Email alerts</legend>
+                <div class="space-y-1">
+                    <h2
+                        id="channel-matrix-heading"
+                        class="text-base font-semibold"
+                    >
+                        Delivery channels
+                    </h2>
+                    <p
+                        v-if="!hasVerifiedEmail"
+                        class="text-sm text-muted-foreground"
+                    >
+                        Email alerts require a verified email address.
+                    </p>
+                </div>
+
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm">
+                        <thead>
+                            <tr
+                                class="border-b text-left text-xs font-medium text-muted-foreground uppercase"
+                            >
+                                <th class="py-2 pr-4">Category</th>
+                                <th class="px-3 py-2 text-center">In-app</th>
+                                <th class="px-3 py-2 text-center">Email</th>
+                                <th class="py-2 pl-3 text-center">Push</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y">
+                            <tr>
+                                <td class="py-3 pr-4">
+                                    <p class="font-medium">
+                                        Finance &amp; approvals
+                                    </p>
+                                    <p class="text-xs text-muted-foreground">
+                                        Funding releases, approval requests,
+                                        clarifications, and decisions.
+                                    </p>
+                                    <InputError
+                                        :message="
+                                            preferencesForm.errors
+                                                .finance_email_enabled ||
+                                            preferencesForm.errors
+                                                .finance_push_enabled
+                                        "
+                                    />
+                                </td>
+                                <td class="px-3 py-3 text-center">
+                                    <Badge variant="secondary">Always on</Badge>
+                                </td>
+                                <td class="px-3 py-3 text-center">
+                                    <input
+                                        v-model="
+                                            preferencesForm.finance_email_enabled
+                                        "
+                                        type="checkbox"
+                                        switch
+                                        role="switch"
+                                        aria-label="Finance email alerts"
+                                        :disabled="
+                                            !hasVerifiedEmail ||
+                                            preferencesForm.processing
+                                        "
+                                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                                    />
+                                </td>
+                                <td class="py-3 pl-3 text-center">
+                                    <input
+                                        v-model="
+                                            preferencesForm.finance_push_enabled
+                                        "
+                                        type="checkbox"
+                                        switch
+                                        role="switch"
+                                        aria-label="Finance push alerts"
+                                        :disabled="preferencesForm.processing"
+                                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                                    />
+                                </td>
+                            </tr>
+
+                            <tr>
+                                <td class="py-3 pr-4">
+                                    <p class="font-medium">Farm operations</p>
+                                    <p class="text-xs text-muted-foreground">
+                                        Assigned tasks, task reminders, and
+                                        daily operational digests.
+                                    </p>
+                                    <InputError
+                                        :message="
+                                            preferencesForm.errors
+                                                .operations_email_enabled ||
+                                            preferencesForm.errors
+                                                .operations_push_enabled
+                                        "
+                                    />
+                                </td>
+                                <td class="px-3 py-3 text-center">
+                                    <Badge variant="secondary">Always on</Badge>
+                                </td>
+                                <td class="px-3 py-3 text-center">
+                                    <input
+                                        v-model="
+                                            preferencesForm.operations_email_enabled
+                                        "
+                                        type="checkbox"
+                                        switch
+                                        role="switch"
+                                        aria-label="Farm operations email alerts"
+                                        :disabled="
+                                            !hasVerifiedEmail ||
+                                            preferencesForm.processing
+                                        "
+                                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                                    />
+                                </td>
+                                <td class="py-3 pl-3 text-center">
+                                    <input
+                                        v-model="
+                                            preferencesForm.operations_push_enabled
+                                        "
+                                        type="checkbox"
+                                        switch
+                                        role="switch"
+                                        aria-label="Farm operations push alerts"
+                                        :disabled="preferencesForm.processing"
+                                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                                    />
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section
+                class="space-y-4 rounded-xl border bg-card p-4"
+                aria-labelledby="quiet-hours-heading"
+            >
+                <div class="flex items-start justify-between gap-4">
+                    <div class="space-y-1">
+                        <h2
+                            id="quiet-hours-heading"
+                            class="flex items-center gap-2 text-base font-semibold"
+                        >
+                            <Clock
+                                class="size-4 text-muted-foreground"
+                                aria-hidden="true"
+                            />
+                            Quiet hours
+                        </h2>
+                        <p class="text-sm text-muted-foreground">
+                            Defer outbound email and push deliveries until quiet
+                            hours end in your timezone.
+                        </p>
+                    </div>
+
+                    <label class="flex items-center gap-2 text-sm font-medium">
+                        <input
+                            v-model="preferencesForm.quiet_hours_enabled"
+                            type="checkbox"
+                            switch
+                            role="switch"
+                            aria-label="Enable quiet hours"
+                            :disabled="preferencesForm.processing"
+                            class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                        />
+                        Enabled
+                    </label>
+                </div>
+
+                <div class="grid gap-4 sm:grid-cols-2">
+                    <div class="space-y-1.5">
+                        <label
+                            for="quiet-hours-start"
+                            class="block text-sm font-medium"
+                            >Start time</label
+                        >
+                        <input
+                            id="quiet-hours-start"
+                            v-model="preferencesForm.quiet_hours_start"
+                            type="time"
+                            :disabled="
+                                !preferencesForm.quiet_hours_enabled ||
+                                preferencesForm.processing
+                            "
+                            class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs disabled:opacity-50"
+                        />
+                        <InputError
+                            :message="preferencesForm.errors.quiet_hours_start"
+                        />
+                    </div>
+
+                    <div class="space-y-1.5">
+                        <label
+                            for="quiet-hours-end"
+                            class="block text-sm font-medium"
+                            >End time</label
+                        >
+                        <input
+                            id="quiet-hours-end"
+                            v-model="preferencesForm.quiet_hours_end"
+                            type="time"
+                            :disabled="
+                                !preferencesForm.quiet_hours_enabled ||
+                                preferencesForm.processing
+                            "
+                            class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs disabled:opacity-50"
+                        />
+                        <InputError
+                            :message="preferencesForm.errors.quiet_hours_end"
+                        />
+                    </div>
+                </div>
+
+                <div class="space-y-1.5">
+                    <div
+                        class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                        <label
+                            for="notification-timezone"
+                            class="flex items-center gap-1.5 text-sm font-medium"
+                        >
+                            <Globe
+                                class="size-3.5 text-muted-foreground"
+                                aria-hidden="true"
+                            />
+                            Timezone
+                        </label>
+                        <button
+                            type="button"
+                            class="text-xs font-medium text-primary hover:underline"
+                            @click="detectBrowserTimezone"
+                        >
+                            Use my browser timezone
+                        </button>
+                    </div>
+                    <select
+                        id="notification-timezone"
+                        v-model="preferencesForm.notification_timezone"
+                        :disabled="preferencesForm.processing"
+                        class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs"
+                    >
+                        <option v-for="tz in timezones" :key="tz" :value="tz">
+                            {{ tz }}
+                        </option>
+                    </select>
+                    <InputError
+                        :message="preferencesForm.errors.notification_timezone"
+                    />
+                </div>
+            </section>
+
+            <div class="flex flex-wrap items-center gap-3">
+                <Button
+                    type="submit"
+                    :disabled="
+                        preferencesForm.processing || !preferencesForm.isDirty
+                    "
+                >
+                    Save preferences
+                </Button>
                 <p
-                    v-if="!hasVerifiedEmail"
+                    v-if="preferencesForm.recentlySuccessful"
+                    role="status"
                     class="text-sm text-muted-foreground"
                 >
-                    Email alerts require a verified email address.
+                    Notification preferences saved.
                 </p>
-                <label class="flex items-center gap-3">
-                    <input
-                        v-model="email.finance_email_enabled"
-                        type="checkbox"
-                        switch
-                        role="switch"
-                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
-                    />
-                    Finance
-                </label>
-                <InputError :message="email.errors.finance_email_enabled" />
-                <label class="flex items-center gap-3">
-                    <input
-                        v-model="email.operations_email_enabled"
-                        type="checkbox"
-                        switch
-                        role="switch"
-                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
-                    />
-                    Farm operations
-                </label>
-                <InputError :message="email.errors.operations_email_enabled" />
-            </fieldset>
-            <Button
-                v-if="hasVerifiedEmail"
-                type="submit"
-                :disabled="email.processing || !email.isDirty"
-                >Save email preferences</Button
-            >
-            <p v-if="email.recentlySuccessful" role="status" class="text-sm">
-                Email preferences saved.
-            </p>
+            </div>
         </form>
+
         <section
             class="space-y-3 border-t pt-6"
             aria-labelledby="device-alerts-heading"

@@ -4,6 +4,8 @@ namespace App\Models;
 
 use App\Concerns\HasTeams;
 use App\Enums\PlatformRole;
+use App\Support\NotificationPreferences;
+use Carbon\CarbonInterface;
 use Database\Factories\UserFactory;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
@@ -20,6 +22,9 @@ use Spatie\Permission\Traits\HasRoles;
 
 /**
  * @property PlatformRole|null $platform_role
+ * @property array<string, mixed>|null $notification_preferences
+ * @property CarbonInterface|null $notifications_paused_until
+ * @property string|null $notification_timezone
  */
 #[Fillable(['name', 'email', 'password', 'current_team_id'])]
 #[Hidden(['phone', 'password', 'two_factor_secret', 'two_factor_recovery_codes', 'remember_token'])]
@@ -86,6 +91,14 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
     }
 
     /**
+     * Get the user's structured notification preferences.
+     */
+    public function notificationPreferences(): NotificationPreferences
+    {
+        return NotificationPreferences::forUser($this);
+    }
+
+    /**
      * Get the attributes that should be cast.
      *
      * @return array<string, string>
@@ -96,6 +109,8 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
             'platform_role' => PlatformRole::class,
             'finance_email_enabled' => 'boolean',
             'operations_email_enabled' => 'boolean',
+            'notification_preferences' => 'array',
+            'notifications_paused_until' => 'datetime',
             'email_verified_at' => 'datetime',
             'phone_verified_at' => 'datetime',
             'password' => 'hashed',

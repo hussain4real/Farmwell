@@ -109,9 +109,15 @@ Route::prefix('{current_team}')
         Route::prefix('notifications')->name('notifications.')->controller(WorkspaceNotificationController::class)->group(function () {
             Route::get('/', 'index')->name('index');
             Route::get('count', 'count')->name('count');
+            Route::get('recent', 'recent')->name('recent');
             Route::post('read-all', 'readAll')->name('read-all');
             Route::get('{notification}/open', 'open')->whereNumber('notification')->name('open');
             Route::post('{notification}/read', 'read')->whereNumber('notification')->name('read');
+            Route::post('{notification}/toggle-read', 'toggleRead')->whereNumber('notification')->name('toggle-read');
+            Route::post('{notification}/archive', 'archive')->whereNumber('notification')->name('archive');
+            Route::post('{notification}/unarchive', 'unarchive')->whereNumber('notification')->name('unarchive');
+            Route::post('{notification}/snooze', 'snooze')->whereNumber('notification')->name('snooze');
+            Route::post('{notification}/unsnooze', 'unsnooze')->whereNumber('notification')->name('unsnooze');
         });
         Route::get('dashboard', FarmDashboardController::class)->name('dashboard');
         Route::get('assistant/messages/{message}/attachments/{index}', [AssistantController::class, 'attachment'])

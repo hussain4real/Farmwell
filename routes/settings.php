@@ -40,6 +40,8 @@ Route::middleware(['auth', EnsureContactIsVerified::class])->group(function () {
     Route::prefix('settings/notifications')->name('settings.notifications.')->controller(NotificationSettingsController::class)->group(function () {
         Route::get('/', 'edit')->name('edit');
         Route::patch('/', 'update')->name('update');
+        Route::post('pause', 'pause')->name('pause');
+        Route::delete('pause', 'resume')->name('resume');
         Route::post('device', 'subscribe')->middleware('throttle:10,1')->name('subscribe');
         Route::delete('device', 'unsubscribe')->name('unsubscribe');
     });
