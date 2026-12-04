@@ -43,6 +43,10 @@ class RecordWorkspaceNotification
                     $this->queueDelivery($notice, 'push', $subscriptionId, $deliverAt);
                 }
             }
+
+            if ($notice->whatsappEnabledFor($recipient)) {
+                $this->queueDelivery($notice, 'whatsapp', 0, $deliverAt);
+            }
         });
     }
 
