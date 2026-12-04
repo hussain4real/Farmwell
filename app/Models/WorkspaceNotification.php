@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Actions\Notifications\SendWorkspaceWhatsapp;
 use App\Support\NotificationPreferences;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
@@ -48,5 +49,12 @@ class WorkspaceNotification extends Model
     public function pushEnabledFor(User $user): bool
     {
         return $user->notificationPreferences()->pushEnabled($this->category());
+    }
+
+    public function whatsappEnabledFor(User $user): bool
+    {
+        return (bool) config('services.whatsapp_cloud.enabled')
+            && $user->notificationPreferences()->whatsappEnabled($this->category())
+            && SendWorkspaceWhatsapp::resolveRecipient($user) !== null;
     }
 }

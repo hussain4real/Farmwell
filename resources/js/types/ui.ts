@@ -53,11 +53,13 @@ export type NotificationPreferencesData = {
             inApp: true;
             email: boolean;
             push: boolean;
+            whatsapp: boolean;
         };
         operations: {
             inApp: true;
             email: boolean;
             push: boolean;
+            whatsapp: boolean;
         };
     };
     quietHours: {
@@ -67,4 +69,11 @@ export type NotificationPreferencesData = {
     };
     timezone: string;
     pausedUntil: string | null;
+};
+
+export type WhatsappNotificationChannelStatus = {
+    enabled: boolean;
+    linked: boolean;
+    maskedPhone: string | null;
+    templateConfigured: boolean;
 };

@@ -3,6 +3,7 @@
 use App\Actions\FarmOperations\BuildDailyOperationalReminders;
 use App\Actions\Notifications\RecordWorkspaceNotification;
 use App\Actions\Notifications\SendWorkspacePush;
+use App\Actions\Notifications\SendWorkspaceWhatsapp;
 use App\Enums\FarmTaskStatus;
 use App\Jobs\DeliverWorkspaceNotification;
 use App\Models\Farm;
@@ -10,6 +11,7 @@ use App\Models\FarmTask;
 use App\Models\NotificationDelivery;
 use App\Models\PushSubscription;
 use App\Models\User;
+use App\Models\WhatsappAssistantSession;
 use App\Models\WorkspaceNotification;
 use App\Notifications\FarmOperations\DailyFarmRemindersNotification;
 use App\Notifications\WorkspaceAlert;
@@ -256,4 +258,146 @@ it('respects per-category push preferences and defers delivery during pause and 
     Log::spy();
     (new DeliverWorkspaceNotification($exhausted->id))->handle(app(SendWorkspacePush::class));
     expect($exhausted->fresh()->status)->toBe('failed');
+});
+
+it('queues and delivers WhatsApp alerts within an active session window and honors preferences and deferral', function () {
+    config([
+        'services.whatsapp_cloud.enabled' => true,
+        'services.whatsapp_cloud.access_token' => 'wa-token',
+        'services.whatsapp_cloud.phone_number_id' => '1519897124537182',
+        'services.whatsapp_cloud.api_version' => 'v25.0',
+    ]);
+
+    $user = User::factory()->unverified()->create([
+        'notification_preferences' => [
+            'channels' => [
+                'operations' => ['push' => true, 'whatsapp' => true],
+                'finance' => ['push' => true, 'whatsapp' => true],
+            ],
+        ],
+    ]);
+    $task = deliveryTask($user);
+
+    $session = WhatsappAssistantSession::create([
+        'wa_id' => '2348052774408',
+        'user_id' => $user->id,
+        'team_id' => $user->current_team_id,
+        'is_active' => true,
+        'last_inbound_at' => now()->subHours(2),
+    ]);
+
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://graph.facebook.com/*' => Http::response(['messages' => [['id' => 'wamid.1']]], 200),
+    ]);
+
+    app(RecordWorkspaceNotification::class)->handle($user->currentTeam, $user, 'task.assigned', 'wa-open-window', $task->id);
+
+    $waDelivery = NotificationDelivery::where('channel', 'whatsapp')->firstOrFail();
+    $notice = WorkspaceNotification::findOrFail($waDelivery->workspace_notification_id);
+
+    $this->artisan('farmwell:dispatch-notifications')->assertSuccessful();
+
+    expect($waDelivery->fresh()->status)->toBe('sent');
+    Http::assertSent(fn (Request $request): bool => $request['to'] === '2348052774408'
+        && $request['type'] === 'text'
+        && str_contains($request['text']['body'], '*Farmwell · '.$user->currentTeam->name.'*')
+        && str_contains($request['text']['body'], $task->title)
+        && str_contains($request['text']['body'], route('notifications.open', [$user->currentTeam, $notice])));
+
+    // Turning off WhatsApp preference before the job runs skips delivery
+    app(RecordWorkspaceNotification::class)->handle($user->currentTeam, $user, 'task.assigned', 'wa-disabled-later', $task->id);
+    $skippedDelivery = NotificationDelivery::where('channel', 'whatsapp')->latest('id')->firstOrFail();
+    $user->forceFill([
+        'notification_preferences' => [
+            'channels' => ['operations' => ['whatsapp' => false]],
+        ],
+    ])->save();
+    $this->artisan('farmwell:dispatch-notifications')->assertSuccessful();
+    expect($skippedDelivery->fresh()->status)->toBe('skipped');
+
+    // Disconnected session yields no recipient
+    $session->update(['is_active' => false]);
+    expect(SendWorkspaceWhatsapp::resolveRecipient($user->fresh()))->toBeNull();
+});
+
+it('handles closed WhatsApp 24h windows, optional templates, 131047 fallbacks, and transport retries', function () {
+    config([
+        'services.whatsapp_cloud.enabled' => true,
+        'services.whatsapp_cloud.access_token' => 'wa-token',
+        'services.whatsapp_cloud.phone_number_id' => '1519897124537182',
+        'services.whatsapp_cloud.api_version' => 'v25.0',
+        'services.whatsapp_cloud.notification_template' => null,
+        'services.whatsapp_cloud.notification_template_language' => 'en',
+    ]);
+
+    $user = User::factory()->unverified()->create([
+        'phone' => '+2348052774408',
+        'phone_verified_at' => now(),
+        'notification_preferences' => [
+            'channels' => ['operations' => ['whatsapp' => true]],
+        ],
+    ]);
+    $task = deliveryTask($user);
+
+    // Verified phone without assistant session has window_open=false; skips cleanly without template
+    expect(SendWorkspaceWhatsapp::resolveRecipient($user))
+        ->toBe(['wa_id' => '2348052774408', 'window_open' => false]);
+
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://graph.facebook.com/*' => Http::sequence()
+            ->push(['messages' => [['id' => 'wamid.tmpl1']]], 200)
+            ->push(['error' => ['code' => 131047, 'message' => 'Re-engagement message']], 400)
+            ->push(['error' => ['code' => 131047, 'message' => 'Re-engagement message']], 400)
+            ->push(['messages' => [['id' => 'wamid.tmpl2']]], 200)
+            ->push(['error' => ['message' => 'Rate limited']], 503),
+    ]);
+
+    $sender = app(SendWorkspaceWhatsapp::class);
+    $notice = WorkspaceNotification::create([
+        'team_id' => $user->current_team_id,
+        'user_id' => $user->id,
+        'kind' => 'task.assigned',
+        'event_key' => 'wa-window-cases',
+        'subject_id' => $task->id,
+        'context' => [],
+    ]);
+    $url = route('notifications.open', [$user->currentTeam, $notice]);
+
+    // 1. Outside window & no template => skipped cleanly with zero HTTP calls
+    expect($sender->handle($user->currentTeam, $user, $notice, $url))->toBe('skipped');
+    Http::assertNothingSent();
+
+    // 2. Outside window & configured template => sends template payload
+    config(['services.whatsapp_cloud.notification_template' => 'farmwell_alert']);
+    expect($sender->handle($user->currentTeam, $user, $notice, $url))->toBe('sent');
+    Http::assertSent(fn (Request $request): bool => $request['type'] === 'template'
+        && $request['template']['name'] === 'farmwell_alert'
+        && $request['template']['language']['code'] === 'en'
+        && $request['template']['components'][0]['type'] === 'body'
+        && count($request['template']['components'][0]['parameters']) === 4);
+
+    // 3. Active window + Meta error 131047 without template => skipped
+    $session = WhatsappAssistantSession::create([
+        'wa_id' => '2348052774408',
+        'user_id' => $user->id,
+        'team_id' => $user->current_team_id,
+        'is_active' => true,
+        'last_inbound_at' => now()->subMinutes(10),
+    ]);
+    config(['services.whatsapp_cloud.notification_template' => '']);
+    expect($sender->handle($user->currentTeam, $user, $notice, $url))->toBe('skipped');
+
+    // 4. Active window + Meta error 131047 with template => falls back to template and succeeds
+    config(['services.whatsapp_cloud.notification_template' => 'farmwell_alert']);
+    expect($sender->handle($user->currentTeam, $user, $notice, $url))->toBe('sent');
+
+    // 5. Non-131047 API error rethrows so queue retry/backoff handles it
+    expect(fn () => $sender->handle($user->currentTeam, $user, $notice, $url))
+        ->toThrow(RuntimeException::class);
+
+    // 6. Disconnected session returns skipped in handle()
+    $session->update(['is_active' => false]);
+    expect($sender->handle($user->currentTeam, $user, $notice, $url))->toBe('skipped');
 });

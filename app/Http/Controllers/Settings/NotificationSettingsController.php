@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Settings;
 
+use App\Actions\Notifications\SendWorkspaceWhatsapp;
 use App\Http\Controllers\Controller;
 use App\Http\Middleware\SignalQueuedWork;
 use App\Http\Requests\Settings\StorePushSubscriptionRequest;
@@ -31,6 +32,7 @@ class NotificationSettingsController extends Controller
         assert($user instanceof User);
 
         $deviceHash = PushSubscription::where('user_id', $user->id)->whereKey((int) $request->cookie(self::DeviceCookie))->value('endpoint_hash');
+        $whatsappRecipient = SendWorkspaceWhatsapp::resolveRecipient($user);
 
         return Inertia::render('settings/Notifications', [
             'financeEmailEnabled' => (bool) $user->finance_email_enabled,
@@ -41,6 +43,14 @@ class NotificationSettingsController extends Controller
             'deviceEndpointHash' => $deviceHash,
             'preferences' => $user->notificationPreferences()->toFrontendArray(),
             'timezones' => timezone_identifiers_list(),
+            'whatsapp' => [
+                'enabled' => (bool) config('services.whatsapp_cloud.enabled'),
+                'linked' => $whatsappRecipient !== null,
+                'maskedPhone' => $whatsappRecipient !== null && strlen($whatsappRecipient['wa_id']) >= 4
+                    ? '+••• ••• '.substr($whatsappRecipient['wa_id'], -4)
+                    : null,
+                'templateConfigured' => trim((string) config('services.whatsapp_cloud.notification_template', '')) !== '',
+            ],
         ]);
     }
 
@@ -52,6 +62,8 @@ class NotificationSettingsController extends Controller
             'operations_email_enabled' => ['required', 'boolean'],
             'finance_push_enabled' => ['sometimes', 'boolean'],
             'operations_push_enabled' => ['sometimes', 'boolean'],
+            'finance_whatsapp_enabled' => ['sometimes', 'boolean'],
+            'operations_whatsapp_enabled' => ['sometimes', 'boolean'],
             'quiet_hours_enabled' => ['sometimes', 'boolean'],
             'quiet_hours_start' => ['sometimes', 'date_format:H:i'],
             'quiet_hours_end' => ['sometimes', 'date_format:H:i'],
@@ -70,9 +82,11 @@ class NotificationSettingsController extends Controller
                 'channels' => [
                     NotificationPreferences::CategoryFinance => [
                         'push' => (bool) ($validated['finance_push_enabled'] ?? $current->pushEnabled(NotificationPreferences::CategoryFinance)),
+                        'whatsapp' => (bool) ($validated['finance_whatsapp_enabled'] ?? $current->whatsappEnabled(NotificationPreferences::CategoryFinance)),
                     ],
                     NotificationPreferences::CategoryOperations => [
                         'push' => (bool) ($validated['operations_push_enabled'] ?? $current->pushEnabled(NotificationPreferences::CategoryOperations)),
+                        'whatsapp' => (bool) ($validated['operations_whatsapp_enabled'] ?? $current->whatsappEnabled(NotificationPreferences::CategoryOperations)),
                     ],
                 ],
                 'quiet_hours' => [

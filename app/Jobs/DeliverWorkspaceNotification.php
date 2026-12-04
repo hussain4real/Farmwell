@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Actions\Notifications\NotificationAccess;
 use App\Actions\Notifications\SendWorkspacePush;
+use App\Actions\Notifications\SendWorkspaceWhatsapp;
 use App\Enums\FarmTaskStatus;
 use App\Models\NotificationDelivery;
 use App\Models\PushSubscription;
@@ -39,8 +40,9 @@ class DeliverWorkspaceNotification implements ShouldBeUnique, ShouldQueue
         return (string) $this->deliveryId;
     }
 
-    public function handle(SendWorkspacePush $push): void
+    public function handle(SendWorkspacePush $push, ?SendWorkspaceWhatsapp $whatsapp = null): void
     {
+        $whatsapp ??= app(SendWorkspaceWhatsapp::class);
         $delivery = DB::transaction(function (): ?NotificationDelivery {
             $delivery = NotificationDelivery::whereKey($this->deliveryId)->where('status', 'pending')
                 ->where('available_at', '<=', now())->lockForUpdate()->first();
@@ -61,7 +63,7 @@ class DeliverWorkspaceNotification implements ShouldBeUnique, ShouldQueue
         try {
             [$status, $deferUntil] = $delivery->attempts > self::MaxAttempts
                 ? ['failed', null]
-                : $this->deliver($delivery, $push);
+                : $this->deliver($delivery, $push, $whatsapp);
         } catch (Throwable $exception) {
             $status = $delivery->attempts < self::MaxAttempts ? 'pending' : 'failed';
         }
@@ -89,7 +91,7 @@ class DeliverWorkspaceNotification implements ShouldBeUnique, ShouldQueue
     /**
      * @return array{0: string, 1: CarbonInterface|null}
      */
-    private function deliver(NotificationDelivery $delivery, SendWorkspacePush $push): array
+    private function deliver(NotificationDelivery $delivery, SendWorkspacePush $push, SendWorkspaceWhatsapp $whatsapp): array
     {
         $notice = WorkspaceNotification::findOrFail($delivery->workspace_notification_id);
         $user = User::findOrFail($notice->user_id);
@@ -114,6 +116,10 @@ class DeliverWorkspaceNotification implements ShouldBeUnique, ShouldQueue
             if ($device === null) {
                 return ['skipped', null];
             }
+        } elseif ($delivery->channel === 'whatsapp') {
+            if (! $notice->whatsappEnabledFor($user)) {
+                return ['skipped', null];
+            }
         } elseif (! $notice->emailsEnabledFor($user)) {
             return ['skipped', null];
         }
@@ -124,6 +130,10 @@ class DeliverWorkspaceNotification implements ShouldBeUnique, ShouldQueue
         }
 
         $route = ['current_team' => $team, 'notification' => $notice];
+
+        if ($delivery->channel === 'whatsapp') {
+            return [$whatsapp->handle($team, $user, $notice, route('notifications.open', $route)), null];
+        }
 
         if ($device !== null) {
             return [$push->handle($device, $notice, route('notifications.open', $route, false)), null];

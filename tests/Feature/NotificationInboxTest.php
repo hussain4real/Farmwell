@@ -290,11 +290,16 @@ test('notification settings update push channels, quiet hours, timezone, pause p
     $user = $this->member->refresh();
     $team = $this->workspace;
 
+    config(['services.whatsapp_cloud.enabled' => true, 'services.whatsapp_cloud.notification_template' => 'farmwell_alert']);
+    $user->forceFill(['phone' => '+2348052774408', 'phone_verified_at' => now()])->save();
+
     $this->patch(route('settings.notifications.update'), [
         'finance_email_enabled' => true,
         'operations_email_enabled' => false,
         'finance_push_enabled' => false,
         'operations_push_enabled' => true,
+        'finance_whatsapp_enabled' => true,
+        'operations_whatsapp_enabled' => true,
         'quiet_hours_enabled' => true,
         'quiet_hours_start' => '21:30',
         'quiet_hours_end' => '06:30',
@@ -305,6 +310,8 @@ test('notification settings update push channels, quiet hours, timezone, pause p
     expect($prefs->emailEnabled('operations'))->toBeFalse()
         ->and($prefs->pushEnabled('finance'))->toBeFalse()
         ->and($prefs->pushEnabled('operations'))->toBeTrue()
+        ->and($prefs->whatsappEnabled('finance'))->toBeTrue()
+        ->and($prefs->whatsappEnabled('operations'))->toBeTrue()
         ->and($prefs->quietHoursEnabled())->toBeTrue()
         ->and($prefs->quietHoursStart())->toBe('21:30')
         ->and($prefs->quietHoursEnd())->toBe('06:30')
@@ -314,6 +321,11 @@ test('notification settings update push channels, quiet hours, timezone, pause p
         ->where('preferences.timezone', 'Africa/Lagos')
         ->where('preferences.quietHours.enabled', true)
         ->where('preferences.channels.finance.push', false)
+        ->where('preferences.channels.finance.whatsapp', true)
+        ->where('whatsapp.enabled', true)
+        ->where('whatsapp.linked', true)
+        ->where('whatsapp.maskedPhone', '+••• ••• 4408')
+        ->where('whatsapp.templateConfigured', true)
         ->has('timezones'));
 
     foreach (['30m', '1h', '2h', 'tomorrow'] as $preset) {

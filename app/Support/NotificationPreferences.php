@@ -20,10 +20,12 @@ class NotificationPreferences
     /**
      * @param  array<string, bool>  $emailChannels
      * @param  array<string, bool>  $pushChannels
+     * @param  array<string, bool>  $whatsappChannels
      */
     private function __construct(
         private array $emailChannels,
         private array $pushChannels,
+        private array $whatsappChannels,
         private bool $quietEnabled,
         private string $quietStart,
         private string $quietEnd,
@@ -58,9 +60,15 @@ class NotificationPreferences
             self::CategoryOperations => (bool) ($channels[self::CategoryOperations]['push'] ?? true),
         ];
 
+        $whatsappChannels = [
+            self::CategoryFinance => (bool) ($channels[self::CategoryFinance]['whatsapp'] ?? false),
+            self::CategoryOperations => (bool) ($channels[self::CategoryOperations]['whatsapp'] ?? false),
+        ];
+
         return new self(
             emailChannels: $emailChannels,
             pushChannels: $pushChannels,
+            whatsappChannels: $whatsappChannels,
             quietEnabled: (bool) ($quiet['enabled'] ?? false),
             quietStart: $quietStart,
             quietEnd: $quietEnd,
@@ -77,6 +85,11 @@ class NotificationPreferences
     public function pushEnabled(string $category): bool
     {
         return $this->pushChannels[$category] ?? true;
+    }
+
+    public function whatsappEnabled(string $category): bool
+    {
+        return $this->whatsappChannels[$category] ?? false;
     }
 
     public function quietHoursEnabled(): bool
@@ -170,8 +183,8 @@ class NotificationPreferences
     /**
      * @return array{
      *     channels: array{
-     *         finance: array{inApp: true, email: bool, push: bool},
-     *         operations: array{inApp: true, email: bool, push: bool},
+     *         finance: array{inApp: true, email: bool, push: bool, whatsapp: bool},
+     *         operations: array{inApp: true, email: bool, push: bool, whatsapp: bool},
      *     },
      *     quietHours: array{enabled: bool, start: string, end: string},
      *     timezone: string,
@@ -186,11 +199,13 @@ class NotificationPreferences
                     'inApp' => true,
                     'email' => $this->emailEnabled(self::CategoryFinance),
                     'push' => $this->pushEnabled(self::CategoryFinance),
+                    'whatsapp' => $this->whatsappEnabled(self::CategoryFinance),
                 ],
                 self::CategoryOperations => [
                     'inApp' => true,
                     'email' => $this->emailEnabled(self::CategoryOperations),
                     'push' => $this->pushEnabled(self::CategoryOperations),
+                    'whatsapp' => $this->whatsappEnabled(self::CategoryOperations),
                 ],
             ],
             'quietHours' => [

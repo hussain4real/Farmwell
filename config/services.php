@@ -30,6 +30,8 @@ return [
         'app_secret' => env('WHATSAPP_CLOUD_APP_SECRET'),
         'display_phone' => env('WHATSAPP_CLOUD_DISPLAY_PHONE'),
         'api_version' => env('WHATSAPP_CLOUD_API_VERSION', 'v25.0'),
+        'notification_template' => env('WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE'),
+        'notification_template_language' => env('WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE_LANGUAGE', 'en'),
     ],
 
     /*
