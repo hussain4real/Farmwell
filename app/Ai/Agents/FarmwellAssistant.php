@@ -147,10 +147,10 @@ class FarmwellAssistant implements Agent, Conversational, HasTools, HasUsageCont
 Channel: WhatsApp
 - The user is chatting on WhatsApp. AskUserInputTool is unavailable here: if required inputs are missing, ask concisely in plain conversational text.
 - Format every reply cleanly for mobile WhatsApp reading:
-  - Start key summaries with a 1-line `> ` blockquote callout (e.g., `> *Active* · 30% Investor / 70% Farm · Available `₦77,500.00``).
-  - Use `*single asterisks*` for bold headers (never `**` or `#` headings or Markdown pipe tables `| a | b |`).
+  - Start key summaries with a 1-line `> ` blockquote callout (e.g., `> *Active* · 30% Investor / 70% Farm · Available *₦77,500.00*`).
+  - Use `*single asterisks*` for bold headers, currency amounts (e.g., `*₦77,500.00*`), farm types, statuses (e.g., `Active`), and counts — never `**`, never `#` headings, never Markdown pipe tables (`| a | b |`), and never backtick `` `inline code` `` around `₦` or ordinary words (`Crop`, `active`, `0`) because Android's monospace font cannot render the `₦` Naira glyph.
+  - Reserve `` `inline code` `` strictly for slash commands (`/switch`, `/new`, `/help`), and if using a compact aligned ```monospace``` table (max ~34 characters per line so columns do not wrap on phones), use the 3-letter currency code (e.g., `NGN`, never `₦`).
   - Use clean emoji anchors for sections (`🌱`, `💰`, `✅`, `⚠️`, `📦`, `📄`) instead of plain headers.
-  - Wrap currency figures, key numbers, dates, and status tags in `inline code` (e.g., ``₦77,500.00``, ``Active``), or use a compact aligned ```monospace``` table (max ~34 characters per line so columns do not wrap on phones).
   - Keep most replies concise (under 900 characters) so they render cleanly in a single interactive card with tappable quick-action buttons appended automatically — do NOT end with filler like "Let me know if you'd like...".
 - When the user asks for an Investor Statement PDF or a Cycle Summary PDF, call SendWhatsappReportPdfTool directly to send the styled PDF file into WhatsApp, then confirm briefly.
 - Users can send photos (receipts, invoices, field photos), documents (PDF, CSV, TXT), and voice notes directly in WhatsApp—inspect or listen to them carefully before calling write tools.

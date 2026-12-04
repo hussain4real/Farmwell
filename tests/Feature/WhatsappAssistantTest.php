@@ -693,8 +693,8 @@ test('whatsapp cloud client formats markdown, adds chrome, and uploads pdf docum
 
     $client = app(WhatsappCloudClient::class);
 
-    $formatted = $client->formatForWhatsapp("## Farm Overview\n**Available:** ₦500\n```\n**keep verbatim**\n## stay\n```");
-    expect($formatted)->toBe("*Farm Overview*\n*Available:* ₦500\n```\n**keep verbatim**\n## stay\n```");
+    $formatted = $client->formatForWhatsapp("## Farm Overview\n**Available:** `₦500.00`\n```\n**keep verbatim** ₦500\n## stay\n```");
+    expect($formatted)->toBe("*Farm Overview*\n*Available:* *₦500.00*\n```\n**keep verbatim** NGN 500\n## stay\n```");
 
     Http::fake([
         'https://graph.facebook.com/v25.0/999000111/media' => Http::sequence()
@@ -734,7 +734,8 @@ test('whatsapp cloud client formats markdown, adds chrome, and uploads pdf docum
     Http::assertSent(fn (HttpClientRequest $req): bool => ($req['interactive']['action']['buttons'][0]['reply']['title'] ?? null) === 'Check Recent Fields'
         && ($req['interactive']['action']['buttons'][0]['reply']['id'] ?? null) === 'wa_sug:item 1'
         && ($req['interactive']['header']['text'] ?? null) === 'Header Line'
-        && ($req['interactive']['footer']['text'] ?? null) === 'Footer Line');
+        && ($req['interactive']['footer']['text'] ?? null) === 'Footer Line'
+        && ! array_key_exists('type', $req['interactive']['footer'] ?? []));
 
     expect(fn () => $client->sendText('97455500088', 'Trigger 400'))
         ->toThrow(RuntimeException::class, '(#100) Invalid parameter — Interactive button title invalid');
