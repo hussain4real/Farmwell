@@ -11,6 +11,7 @@ use App\Http\Requests\FarmOperations\UpdateFarmTaskStatusRequest;
 use App\Models\FarmTask;
 use App\Models\Team;
 use App\Models\User;
+use App\Support\Toast;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -25,9 +26,12 @@ class FarmTaskController extends Controller
         $user = $request->user();
         assert($user instanceof User);
 
-        $createFarmTask->handle($currentTeam, $user, $request->taskAttributes());
+        $task = $createFarmTask->handle($currentTeam, $user, $request->taskAttributes());
 
-        Inertia::flash('toast', ['type' => 'success', 'message' => __('Task scheduled.')]);
+        Toast::success(__('Task scheduled.'))
+            ->description($task->title)
+            ->action(__('View task'), route('farm-tasks.index', ['current_team' => $currentTeam, 'task' => $task->id]))
+            ->flash();
 
         return $this->redirectToCalendar($request, $currentTeam);
     }
