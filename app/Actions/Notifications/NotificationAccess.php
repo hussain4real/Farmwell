@@ -8,6 +8,7 @@ use App\Models\ApprovalRequest;
 use App\Models\Team;
 use App\Models\User;
 use App\Models\WorkspaceNotification;
+use App\Support\NotificationPreferences;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Query\Builder as Query;
 
@@ -87,6 +88,46 @@ class NotificationAccess
                     $query->orWhere(fn (Builder $group) => $group->whereIn('kind', $kinds)->whereIn('subject_id', $subjects));
                 }
             });
+    }
+
+    /** @return Builder<WorkspaceNotification> */
+    public static function activeInbox(Team $team, User $user): Builder
+    {
+        return self::inbox($team, $user)
+            ->whereNull('archived_at')
+            ->where(fn (Builder $query): Builder => $query->whereNull('snoozed_until')->orWhere('snoozed_until', '<=', now()));
+    }
+
+    /** @return Builder<WorkspaceNotification> */
+    public static function snoozedInbox(Team $team, User $user): Builder
+    {
+        return self::inbox($team, $user)
+            ->whereNull('archived_at')
+            ->whereNotNull('snoozed_until')
+            ->where('snoozed_until', '>', now());
+    }
+
+    /** @return Builder<WorkspaceNotification> */
+    public static function archivedInbox(Team $team, User $user): Builder
+    {
+        return self::inbox($team, $user)->whereNotNull('archived_at');
+    }
+
+    /**
+     * @param  Builder<WorkspaceNotification>  $query
+     * @return Builder<WorkspaceNotification>
+     */
+    public static function filterCategory(Builder $query, ?string $category): Builder
+    {
+        if ($category === NotificationPreferences::CategoryFinance) {
+            return $query->where('kind', 'like', 'approval.%');
+        }
+
+        if ($category === NotificationPreferences::CategoryOperations) {
+            return $query->where('kind', 'not like', 'approval.%');
+        }
+
+        return $query;
     }
 
     public static function destination(Team $team, WorkspaceNotification $notice): string

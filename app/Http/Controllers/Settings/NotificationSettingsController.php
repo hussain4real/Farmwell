@@ -3,9 +3,16 @@
 namespace App\Http\Controllers\Settings;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\SignalQueuedWork;
 use App\Http\Requests\Settings\StorePushSubscriptionRequest;
+use App\Models\NotificationDelivery;
 use App\Models\PushSubscription;
+use App\Models\User;
+use App\Models\WorkspaceNotification;
+use App\Support\NotificationPreferences;
 use App\Support\PlatformImpersonation;
+use App\Support\Toast;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -21,6 +28,8 @@ class NotificationSettingsController extends Controller
     public function edit(Request $request): InertiaResponse
     {
         $user = $request->user();
+        assert($user instanceof User);
+
         $deviceHash = PushSubscription::where('user_id', $user->id)->whereKey((int) $request->cookie(self::DeviceCookie))->value('endpoint_hash');
 
         return Inertia::render('settings/Notifications', [
@@ -30,17 +39,114 @@ class NotificationSettingsController extends Controller
             'vapidPublicKey' => config('notifications.vapid.private_key') ? config('notifications.vapid.public_key') : null,
             'deviceSubscribed' => $deviceHash !== null,
             'deviceEndpointHash' => $deviceHash,
+            'preferences' => $user->notificationPreferences()->toFrontendArray(),
+            'timezones' => timezone_identifiers_list(),
         ]);
     }
 
     public function update(Request $request): RedirectResponse
     {
         abort_if(PlatformImpersonation::context($request) !== null, 403);
-        $preferences = $request->validate([
+        $validated = $request->validate([
             'finance_email_enabled' => ['required', 'boolean'],
             'operations_email_enabled' => ['required', 'boolean'],
+            'finance_push_enabled' => ['sometimes', 'boolean'],
+            'operations_push_enabled' => ['sometimes', 'boolean'],
+            'quiet_hours_enabled' => ['sometimes', 'boolean'],
+            'quiet_hours_start' => ['sometimes', 'date_format:H:i'],
+            'quiet_hours_end' => ['sometimes', 'date_format:H:i'],
+            'notification_timezone' => ['sometimes', 'string', 'timezone:all'],
         ]);
-        $request->user()->forceFill($preferences)->save();
+
+        $user = $request->user();
+        assert($user instanceof User);
+        $current = $user->notificationPreferences();
+
+        $user->forceFill([
+            'finance_email_enabled' => (bool) $validated['finance_email_enabled'],
+            'operations_email_enabled' => (bool) $validated['operations_email_enabled'],
+            'notification_timezone' => $validated['notification_timezone'] ?? $current->timezone(),
+            'notification_preferences' => [
+                'channels' => [
+                    NotificationPreferences::CategoryFinance => [
+                        'push' => (bool) ($validated['finance_push_enabled'] ?? $current->pushEnabled(NotificationPreferences::CategoryFinance)),
+                    ],
+                    NotificationPreferences::CategoryOperations => [
+                        'push' => (bool) ($validated['operations_push_enabled'] ?? $current->pushEnabled(NotificationPreferences::CategoryOperations)),
+                    ],
+                ],
+                'quiet_hours' => [
+                    'enabled' => (bool) ($validated['quiet_hours_enabled'] ?? $current->quietHoursEnabled()),
+                    'start' => $validated['quiet_hours_start'] ?? $current->quietHoursStart(),
+                    'end' => $validated['quiet_hours_end'] ?? $current->quietHoursEnd(),
+                ],
+            ],
+        ])->save();
+
+        Toast::success(__('Notification preferences saved.'))->flash();
+
+        return back();
+    }
+
+    public function pause(Request $request): JsonResponse|RedirectResponse
+    {
+        abort_if(PlatformImpersonation::context($request) !== null, 403);
+        $validated = $request->validate([
+            'preset' => ['required', 'string', 'in:30m,1h,2h,tomorrow'],
+        ]);
+
+        $user = $request->user();
+        assert($user instanceof User);
+        $timezone = $user->notificationPreferences()->timezone();
+        $pausedUntil = NotificationPreferences::resolvePausePreset($validated['preset'], $timezone);
+        $user->forceFill(['notifications_paused_until' => $pausedUntil])->save();
+
+        $toast = Toast::info(__('Notifications paused.'))
+            ->description(__('Email and push alerts are muted until :time.', [
+                'time' => $pausedUntil->copy()->setTimezone($timezone)->format('M j, H:i'),
+            ]))
+            ->action(__('Resume'), route('settings.notifications.resume'), 'delete');
+
+        if ($request->wantsJson()) {
+            return response()->json([
+                'pausedUntil' => $pausedUntil->toISOString(),
+                'toast' => $toast->toArray(),
+            ]);
+        }
+
+        $toast->flash();
+
+        return back();
+    }
+
+    public function resume(Request $request): JsonResponse|RedirectResponse
+    {
+        abort_if(PlatformImpersonation::context($request) !== null, 403);
+        $user = $request->user();
+        assert($user instanceof User);
+        $user->forceFill(['notifications_paused_until' => null])->save();
+
+        $deliverAt = $user->notificationPreferences()->nextDeliveryAt(now());
+        $updated = NotificationDelivery::query()
+            ->where('status', 'pending')
+            ->where('available_at', '>', now())
+            ->whereIn('workspace_notification_id', WorkspaceNotification::query()->where('user_id', $user->id)->select('id'))
+            ->update(['available_at' => $deliverAt]);
+
+        if ($updated > 0) {
+            SignalQueuedWork::notifyAt($deliverAt);
+        }
+
+        $toast = Toast::success(__('Notifications resumed.'));
+
+        if ($request->wantsJson()) {
+            return response()->json([
+                'pausedUntil' => null,
+                'toast' => $toast->toArray(),
+            ]);
+        }
+
+        $toast->flash();
 
         return back();
     }
