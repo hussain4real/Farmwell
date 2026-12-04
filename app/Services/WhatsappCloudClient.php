@@ -57,11 +57,11 @@ class WhatsappCloudClient
         ?string $footer = null,
     ): void {
         $formattedButtons = array_map(
-            static fn (array $button): array => [
+            fn (array $button): array => [
                 'type' => 'reply',
                 'reply' => [
-                    'id' => $button['id'],
-                    'title' => Str::limit($button['title'], 20, ''),
+                    'id' => $this->sanitizeInlineText($button['id'], 256),
+                    'title' => $this->sanitizeInlineText($button['title'], 20),
                 ],
             ],
             array_slice($buttons, 0, 3),
@@ -74,7 +74,7 @@ class WhatsappCloudClient
             'type' => 'interactive',
             'interactive' => $this->withInteractiveChrome([
                 'type' => 'button',
-                'body' => ['text' => Str::limit(trim($body), 1024, '...')],
+                'body' => ['text' => Str::limit(trim($body), 1021, '...')],
                 'action' => ['buttons' => $formattedButtons],
             ], $header, $footer),
         ]);
@@ -93,11 +93,15 @@ class WhatsappCloudClient
         ?string $footer = null,
     ): void {
         $formattedRows = array_map(
-            static fn (array $row): array => [
-                'id' => $row['id'],
-                'title' => Str::limit($row['title'], 24, ''),
-                ...(isset($row['description']) && $row['description'] !== '' ? ['description' => Str::limit($row['description'], 72, '')] : []),
-            ],
+            function (array $row): array {
+                $description = $this->sanitizeInlineText((string) ($row['description'] ?? ''), 72);
+
+                return [
+                    'id' => $this->sanitizeInlineText($row['id'], 200),
+                    'title' => $this->sanitizeInlineText($row['title'], 24),
+                    ...($description !== '' ? ['description' => $description] : []),
+                ];
+            },
             array_slice($rows, 0, 10),
         );
 
@@ -108,11 +112,11 @@ class WhatsappCloudClient
             'type' => 'interactive',
             'interactive' => $this->withInteractiveChrome([
                 'type' => 'list',
-                'body' => ['text' => Str::limit(trim($body), 1024, '...')],
+                'body' => ['text' => Str::limit(trim($body), 1021, '...')],
                 'action' => [
-                    'button' => Str::limit($buttonLabel, 20, ''),
+                    'button' => $this->sanitizeInlineText($buttonLabel, 20),
                     'sections' => [[
-                        'title' => Str::limit($sectionTitle, 24, ''),
+                        'title' => $this->sanitizeInlineText($sectionTitle, 24),
                         'rows' => $formattedRows,
                     ]],
                 ],
@@ -156,7 +160,7 @@ class WhatsappCloudClient
         ];
 
         if ($caption !== null && trim($caption) !== '') {
-            $document['caption'] = Str::limit(trim($caption), 1024, '...');
+            $document['caption'] = Str::limit(trim($caption), 1021, '...');
         }
 
         $this->postMessage([
@@ -260,21 +264,34 @@ class WhatsappCloudClient
      */
     private function withInteractiveChrome(array $interactive, ?string $header, ?string $footer): array
     {
-        if ($header !== null && trim($header) !== '') {
-            $interactive['header'] = [
-                'type' => 'text',
-                'text' => Str::limit(trim($header), 60, ''),
-            ];
+        if ($header !== null) {
+            $cleanHeader = $this->sanitizeInlineText($header, 60);
+            if ($cleanHeader !== '') {
+                $interactive['header'] = [
+                    'type' => 'text',
+                    'text' => $cleanHeader,
+                ];
+            }
         }
 
-        if ($footer !== null && trim($footer) !== '') {
-            $interactive['footer'] = [
-                'type' => 'text',
-                'text' => Str::limit(trim($footer), 60, ''),
-            ];
+        if ($footer !== null) {
+            $cleanFooter = $this->sanitizeInlineText($footer, 60);
+            if ($cleanFooter !== '') {
+                $interactive['footer'] = [
+                    'type' => 'text',
+                    'text' => $cleanFooter,
+                ];
+            }
         }
 
         return $interactive;
+    }
+
+    private function sanitizeInlineText(string $text, int $maxLength): string
+    {
+        $normalized = trim((string) preg_replace('/\s+/', ' ', $text));
+
+        return trim(Str::limit($normalized, $maxLength, ''));
     }
 
     /**
@@ -291,7 +308,15 @@ class WhatsappCloudClient
             ->post("https://graph.facebook.com/{$version}/{$phoneNumberId}/messages", $payload);
 
         if ($response->failed()) {
-            throw new RuntimeException('WhatsApp Cloud API request failed with status '.$response->status());
+            $errorMessage = $response->json('error.message');
+            $errorDetails = $response->json('error.error_data.details');
+            $parts = array_filter([
+                is_string($errorMessage) && $errorMessage !== '' ? $errorMessage : null,
+                is_string($errorDetails) && $errorDetails !== '' ? $errorDetails : null,
+            ]);
+            $suffix = $parts !== [] ? ': '.implode(' — ', $parts) : '';
+
+            throw new RuntimeException('WhatsApp Cloud API request failed with status '.$response->status().$suffix);
         }
     }
 
