@@ -178,12 +178,13 @@ class WhatsappCloudClient
 
         $formatted = array_map(static function (string $segment): string {
             if (str_starts_with($segment, '```') && str_ends_with($segment, '```')) {
-                return $segment;
+                return str_replace('₦', 'NGN ', $segment);
             }
 
             $converted = (string) preg_replace('/^#{1,6}\s+(.+)$/m', '*$1*', $segment);
+            $converted = (string) preg_replace('/\*\*(.+?)\*\*/', '*$1*', $converted);
 
-            return (string) preg_replace('/\*\*(.+?)\*\*/', '*$1*', $converted);
+            return (string) preg_replace('/`(₦[^`\n]+)`/u', '*$1*', $converted);
         }, $segments);
 
         return implode('', $formatted);
@@ -278,7 +279,6 @@ class WhatsappCloudClient
             $cleanFooter = $this->sanitizeInlineText($footer, 60);
             if ($cleanFooter !== '') {
                 $interactive['footer'] = [
-                    'type' => 'text',
                     'text' => $cleanFooter,
                 ];
             }
