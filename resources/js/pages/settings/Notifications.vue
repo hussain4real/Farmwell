@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { Head, router, useForm } from '@inertiajs/vue3';
-import { BellOff, Clock, Globe, PauseCircle, Play } from 'lucide-vue-next';
+import { Head, Link, router, useForm } from '@inertiajs/vue3';
+import {
+    BellOff,
+    Clock,
+    Globe,
+    MessageSquare,
+    PauseCircle,
+    Play,
+} from 'lucide-vue-next';
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Heading from '@/components/Heading.vue';
 import InputError from '@/components/InputError.vue';
@@ -17,6 +24,7 @@ import {
 } from '@/lib/deviceNotifications';
 import { isStandaloneApp } from '@/lib/installApp';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
+import { edit as editProfile } from '@/routes/profile';
 import {
     edit,
     pause,
@@ -25,7 +33,11 @@ import {
     unsubscribe,
     update,
 } from '@/routes/settings/notifications';
-import type { NotificationPreferencesData, PausePreset } from '@/types/ui';
+import type {
+    NotificationPreferencesData,
+    PausePreset,
+    WhatsappNotificationChannelStatus,
+} from '@/types/ui';
 
 defineOptions({
     layout: { breadcrumbs: [{ title: 'Notification settings', href: edit() }] },
@@ -39,6 +51,7 @@ const props = defineProps<{
     deviceEndpointHash: string | null;
     preferences: NotificationPreferencesData;
     timezones: string[];
+    whatsapp: WhatsappNotificationChannelStatus;
 }>();
 
 const preferencesForm = useForm({
@@ -46,6 +59,8 @@ const preferencesForm = useForm({
     operations_email_enabled: props.operationsEmailEnabled,
     finance_push_enabled: props.preferences.channels.finance.push,
     operations_push_enabled: props.preferences.channels.operations.push,
+    finance_whatsapp_enabled: props.preferences.channels.finance.whatsapp,
+    operations_whatsapp_enabled: props.preferences.channels.operations.whatsapp,
     quiet_hours_enabled: props.preferences.quietHours.enabled,
     quiet_hours_start: props.preferences.quietHours.start,
     quiet_hours_end: props.preferences.quietHours.end,
@@ -313,8 +328,14 @@ async function testBrowserPush() {
                         Pause notifications
                     </h2>
                     <p class="text-sm text-muted-foreground">
-                        Temporarily hold outbound email and push deliveries.
-                        In-app alerts will still wait for you in the inbox.
+                        Temporarily hold outbound
+                        {{
+                            whatsapp.enabled
+                                ? 'email, push, and WhatsApp'
+                                : 'email and push'
+                        }}
+                        deliveries. In-app alerts will still wait for you in the
+                        inbox.
                     </p>
                 </div>
             </div>
@@ -383,6 +404,18 @@ async function testBrowserPush() {
                     >
                         Email alerts require a verified email address.
                     </p>
+                    <p
+                        v-if="whatsapp.enabled && !whatsapp.linked"
+                        class="text-sm text-muted-foreground"
+                    >
+                        WhatsApp alerts require a linked account.
+                        <Link
+                            :href="editProfile()"
+                            class="font-medium text-primary underline underline-offset-4 hover:no-underline"
+                        >
+                            Connect WhatsApp in Profile settings
+                        </Link>
+                    </p>
                 </div>
 
                 <div class="overflow-x-auto">
@@ -394,7 +427,13 @@ async function testBrowserPush() {
                                 <th class="py-2 pr-4">Category</th>
                                 <th class="px-3 py-2 text-center">In-app</th>
                                 <th class="px-3 py-2 text-center">Email</th>
-                                <th class="py-2 pl-3 text-center">Push</th>
+                                <th class="px-3 py-2 text-center">Push</th>
+                                <th
+                                    v-if="whatsapp.enabled"
+                                    class="py-2 pl-3 text-center"
+                                >
+                                    WhatsApp
+                                </th>
                             </tr>
                         </thead>
                         <tbody class="divide-y">
@@ -412,7 +451,9 @@ async function testBrowserPush() {
                                             preferencesForm.errors
                                                 .finance_email_enabled ||
                                             preferencesForm.errors
-                                                .finance_push_enabled
+                                                .finance_push_enabled ||
+                                            preferencesForm.errors
+                                                .finance_whatsapp_enabled
                                         "
                                     />
                                 </td>
@@ -435,7 +476,7 @@ async function testBrowserPush() {
                                         class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
                                     />
                                 </td>
-                                <td class="py-3 pl-3 text-center">
+                                <td class="px-3 py-3 text-center">
                                     <input
                                         v-model="
                                             preferencesForm.finance_push_enabled
@@ -445,6 +486,25 @@ async function testBrowserPush() {
                                         role="switch"
                                         aria-label="Finance push alerts"
                                         :disabled="preferencesForm.processing"
+                                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                                    />
+                                </td>
+                                <td
+                                    v-if="whatsapp.enabled"
+                                    class="py-3 pl-3 text-center"
+                                >
+                                    <input
+                                        v-model="
+                                            preferencesForm.finance_whatsapp_enabled
+                                        "
+                                        type="checkbox"
+                                        switch
+                                        role="switch"
+                                        aria-label="Finance WhatsApp alerts"
+                                        :disabled="
+                                            !whatsapp.linked ||
+                                            preferencesForm.processing
+                                        "
                                         class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
                                     />
                                 </td>
@@ -462,7 +522,9 @@ async function testBrowserPush() {
                                             preferencesForm.errors
                                                 .operations_email_enabled ||
                                             preferencesForm.errors
-                                                .operations_push_enabled
+                                                .operations_push_enabled ||
+                                            preferencesForm.errors
+                                                .operations_whatsapp_enabled
                                         "
                                     />
                                 </td>
@@ -485,7 +547,7 @@ async function testBrowserPush() {
                                         class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
                                     />
                                 </td>
-                                <td class="py-3 pl-3 text-center">
+                                <td class="px-3 py-3 text-center">
                                     <input
                                         v-model="
                                             preferencesForm.operations_push_enabled
@@ -498,10 +560,47 @@ async function testBrowserPush() {
                                         class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
                                     />
                                 </td>
+                                <td
+                                    v-if="whatsapp.enabled"
+                                    class="py-3 pl-3 text-center"
+                                >
+                                    <input
+                                        v-model="
+                                            preferencesForm.operations_whatsapp_enabled
+                                        "
+                                        type="checkbox"
+                                        switch
+                                        role="switch"
+                                        aria-label="Farm operations WhatsApp alerts"
+                                        :disabled="
+                                            !whatsapp.linked ||
+                                            preferencesForm.processing
+                                        "
+                                        class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-4"
+                                    />
+                                </td>
                             </tr>
                         </tbody>
                     </table>
                 </div>
+
+                <p
+                    v-if="whatsapp.enabled && whatsapp.linked"
+                    class="flex items-start gap-2 text-xs text-muted-foreground"
+                >
+                    <MessageSquare
+                        class="mt-0.5 size-3.5 shrink-0"
+                        aria-hidden="true"
+                    />
+                    <span>
+                        WhatsApp alerts send to
+                        <strong>{{ whatsapp.maskedPhone }}</strong>.
+                        <template v-if="!whatsapp.templateConfigured">
+                            Messages deliver automatically within 24 hours of
+                            your last WhatsApp chat with Farmwell.
+                        </template>
+                    </span>
+                </p>
             </section>
 
             <section
@@ -521,8 +620,13 @@ async function testBrowserPush() {
                             Quiet hours
                         </h2>
                         <p class="text-sm text-muted-foreground">
-                            Defer outbound email and push deliveries until quiet
-                            hours end in your timezone.
+                            Defer outbound
+                            {{
+                                whatsapp.enabled
+                                    ? 'email, push, and WhatsApp'
+                                    : 'email and push'
+                            }}
+                            deliveries until quiet hours end in your timezone.
                         </p>
                     </div>
 

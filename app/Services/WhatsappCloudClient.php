@@ -172,6 +172,42 @@ class WhatsappCloudClient
         ]);
     }
 
+    /**
+     * @param  list<string>  $bodyParameters
+     */
+    public function sendTemplate(
+        string $toWaId,
+        string $templateName,
+        string $languageCode = 'en',
+        array $bodyParameters = [],
+    ): void {
+        $template = [
+            'name' => $templateName,
+            'language' => ['code' => $languageCode],
+        ];
+
+        if ($bodyParameters !== []) {
+            $template['components'] = [[
+                'type' => 'body',
+                'parameters' => array_map(
+                    fn (string $parameter): array => [
+                        'type' => 'text',
+                        'text' => $this->sanitizeInlineText($parameter, 1024),
+                    ],
+                    $bodyParameters,
+                ),
+            ]];
+        }
+
+        $this->postMessage([
+            'messaging_product' => 'whatsapp',
+            'recipient_type' => 'individual',
+            'to' => $toWaId,
+            'type' => 'template',
+            'template' => $template,
+        ]);
+    }
+
     public function formatForWhatsapp(string $text): string
     {
         $segments = preg_split('/(```[\s\S]*?```)/', $text, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$text];
@@ -308,6 +344,7 @@ class WhatsappCloudClient
             ->post("https://graph.facebook.com/{$version}/{$phoneNumberId}/messages", $payload);
 
         if ($response->failed()) {
+            $errorCode = $response->json('error.code');
             $errorMessage = $response->json('error.message');
             $errorDetails = $response->json('error.error_data.details');
             $parts = array_filter([
@@ -316,7 +353,10 @@ class WhatsappCloudClient
             ]);
             $suffix = $parts !== [] ? ': '.implode(' — ', $parts) : '';
 
-            throw new RuntimeException('WhatsApp Cloud API request failed with status '.$response->status().$suffix);
+            throw new RuntimeException(
+                'WhatsApp Cloud API request failed with status '.$response->status().$suffix,
+                is_int($errorCode) ? $errorCode : 0,
+            );
         }
     }
 
