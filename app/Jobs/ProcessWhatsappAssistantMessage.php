@@ -491,7 +491,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
 
         $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
             ->continue($conversationId, as: $membership)
-            ->prompt(Decisions::from($mapped), model: $this->assistantModel());
+            ->prompt(Decisions::from($mapped), model: $this->assistantModel(), timeout: 65);
 
         $this->deliverAgentResponse($session, $team, $user, 'Approval decision', $response, $client, $presentApprovals);
     }
@@ -557,7 +557,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
 
         $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
             ->continueOrStart($session->conversation_id, as: $membership)
-            ->prompt($text, attachments: $attachments, model: $this->assistantModel());
+            ->prompt($text, attachments: $attachments, model: $this->assistantModel(), timeout: 65);
 
         if (is_string($response->conversationId) && $response->conversationId !== '') {
             $session->update(['conversation_id' => $response->conversationId]);
@@ -597,27 +597,36 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         $buttons = $this->suggestFollowUpButtons($team, $user, $userPrompt, $formatted);
 
         if ($buttons !== []) {
-            if (mb_strlen($formatted) <= 1024) {
-                $client->sendReplyButtons(
-                    $session->wa_id,
-                    $formatted,
-                    $buttons,
-                    header: "🌱 {$team->name}",
-                    footer: 'Farmwell Assistant · /switch to change farm',
-                );
+            if (mb_strlen($formatted) <= 950) {
+                try {
+                    $client->sendReplyButtons(
+                        $session->wa_id,
+                        $formatted,
+                        $buttons,
+                        header: "🌱 {$team->name}",
+                        footer: 'Farmwell Assistant · /switch to change farm',
+                    );
+
+                    return;
+                } catch (Throwable $exception) {
+                    report($exception);
+                }
+            } else {
+                $client->sendText($session->wa_id, $formatted);
+
+                try {
+                    $client->sendReplyButtons(
+                        $session->wa_id,
+                        'Quick next steps:',
+                        $buttons,
+                        footer: "Farmwell Assistant · {$team->name}",
+                    );
+                } catch (Throwable $exception) {
+                    report($exception);
+                }
 
                 return;
             }
-
-            $client->sendText($session->wa_id, $formatted);
-            $client->sendReplyButtons(
-                $session->wa_id,
-                'Quick next steps:',
-                $buttons,
-                footer: "Farmwell Assistant · {$team->name}",
-            );
-
-            return;
         }
 
         $client->sendText($session->wa_id, $formatted);
@@ -638,13 +647,13 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
 
             foreach ((array) ($response['suggestions'] ?? []) as $item) {
                 $clean = is_string($item) ? trim((string) preg_replace('/\s+/', ' ', $item)) : '';
-                $title = Str::limit($clean, 20, '');
+                $title = trim(Str::limit($clean, 20, ''));
                 $key = mb_strtolower($title);
 
                 if ($title !== '' && ! isset($seen[$key])) {
                     $seen[$key] = true;
                     $buttons[] = [
-                        'id' => 'wa_sug:'.Str::limit($clean, 200, ''),
+                        'id' => 'wa_sug:'.trim(Str::limit($clean, 200, '')),
                         'title' => $title,
                     ];
                 }
