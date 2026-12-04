@@ -701,7 +701,15 @@ test('whatsapp cloud client formats markdown, adds chrome, and uploads pdf docum
             ->push(['id' => 'media-pdf-1'], 200)
             ->pushStatus(500)
             ->push(['ok' => true], 200),
-        'https://graph.facebook.com/v25.0/999000111/messages' => Http::response(['messages' => [['id' => 'doc.out']]], 200),
+        'https://graph.facebook.com/v25.0/999000111/messages' => Http::sequence()
+            ->push(['messages' => [['id' => 'doc.out']]], 200)
+            ->push(['messages' => [['id' => 'trimmed.ok']]], 200)
+            ->push([
+                'error' => [
+                    'message' => '(#100) Invalid parameter',
+                    'error_data' => ['details' => 'Interactive button title invalid'],
+                ],
+            ], 400),
     ]);
 
     $client->sendDocument('97455500088', '%PDF-1.4 bytes', 'statement.pdf', 'Investor statement attached');
@@ -714,6 +722,22 @@ test('whatsapp cloud client formats markdown, adds chrome, and uploads pdf docum
 
     expect(fn () => $client->uploadMedia('bytes', 'application/pdf', 'fail.pdf'))->toThrow(RuntimeException::class);
     expect(fn () => $client->uploadMedia('bytes', 'application/pdf', 'noid.pdf'))->toThrow(RuntimeException::class);
+
+    $client->sendReplyButtons(
+        '97455500088',
+        'Pick one:',
+        [['id' => "wa_sug:item\n1", 'title' => 'Check Recent Fields Item']],
+        header: "Header\nLine",
+        footer: "Footer\nLine",
+    );
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['interactive']['action']['buttons'][0]['reply']['title'] ?? null) === 'Check Recent Fields'
+        && ($req['interactive']['action']['buttons'][0]['reply']['id'] ?? null) === 'wa_sug:item 1'
+        && ($req['interactive']['header']['text'] ?? null) === 'Header Line'
+        && ($req['interactive']['footer']['text'] ?? null) === 'Footer Line');
+
+    expect(fn () => $client->sendText('97455500088', 'Trigger 400'))
+        ->toThrow(RuntimeException::class, '(#100) Invalid parameter — Interactive button title invalid');
 });
 
 test('whatsapp assistant sends rich interactive follow-up cards, handles suggested button taps, and splits long replies', function () {
@@ -769,6 +793,43 @@ test('whatsapp assistant sends rich interactive follow-up cards, handles suggest
     Http::assertSent(fn (HttpClientRequest $req): bool => ($req['interactive']['type'] ?? null) === 'button'
         && ($req['interactive']['body']['text'] ?? null) === 'Quick next steps:'
         && ($req['interactive']['footer']['text'] ?? null) === 'Farmwell Assistant · Lush Farm');
+});
+
+test('whatsapp assistant falls back to plain text when interactive follow-up card fails', function () {
+    enableWhatsappCloud();
+
+    $team = Team::factory()->create(['name' => 'Fallback Farm']);
+    attachWhatsappMember($team, TeamRole::Owner, '+97455500078', true);
+
+    Http::fake([
+        'https://graph.facebook.com/v25.0/999000111/messages' => Http::sequence()
+            ->push(['messages' => [['id' => 'read.1']]], 200) // markAsRead
+            ->push(['error' => ['message' => 'Bad button']], 400) // short card fails
+            ->push(['messages' => [['id' => 'fallback.text']]], 200) // fallback sendText succeeds
+            ->push(['messages' => [['id' => 'read.2']]], 200) // markAsRead
+            ->push(['messages' => [['id' => 'long.text']]], 200) // long sendText succeeds
+            ->push(['error' => ['message' => 'Bad action card']], 400), // action card fails silently
+    ]);
+
+    FarmwellAssistant::fake([
+        'Short card fallback reply',
+        str_repeat("Detailed farm line for fallback verification.\n\n", 30),
+    ]);
+
+    SuggestAssistantFollowUps::fake([
+        ['suggestions' => ['Open tasks']],
+        ['suggestions' => ['View cycle']],
+    ]);
+
+    $evFallbackShort = WhatsappInboundEvent::query()->create(['wamid' => 'wr.4', 'wa_id' => '97455500078', 'message_type' => 'text', 'status' => 'queued']);
+    ProcessWhatsappAssistantMessage::dispatchSync($evFallbackShort->id, ['id' => 'wr.4', 'from' => '97455500078', 'type' => 'text', 'text' => ['body' => 'Status?']]);
+    expect($evFallbackShort->fresh()->status)->toBe('processed');
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['type'] ?? null) === 'text'
+        && ($req['text']['body'] ?? null) === 'Short card fallback reply');
+
+    $evFallbackLong = WhatsappInboundEvent::query()->create(['wamid' => 'wr.5', 'wa_id' => '97455500078', 'message_type' => 'text', 'status' => 'queued']);
+    ProcessWhatsappAssistantMessage::dispatchSync($evFallbackLong->id, ['id' => 'wr.5', 'from' => '97455500078', 'type' => 'text', 'text' => ['body' => 'Long status?']]);
+    expect($evFallbackLong->fresh()->status)->toBe('processed');
 });
 
 test('whatsapp pdf report tool sends investor statements and cycle summaries and enforces permissions', function () {
