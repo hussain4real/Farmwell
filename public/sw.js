@@ -1,4 +1,4 @@
-const CACHE_NAME = 'farmwell-shell-v2';
+const CACHE_NAME = 'farmwell-shell-v3';
 const PRECACHE_URLS = [
     '/offline.html',
     '/manifest.webmanifest',
@@ -9,11 +9,14 @@ const PRECACHE_URLS = [
 
 self.addEventListener('install', (event) => {
     event.waitUntil(
-        caches
-            .open(CACHE_NAME)
-            .then((cache) => cache.addAll(PRECACHE_URLS))
-            .then(() => self.skipWaiting()),
+        caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)),
     );
+});
+
+self.addEventListener('message', (event) => {
+    if (event.data?.type === 'SKIP_WAITING') {
+        self.skipWaiting();
+    }
 });
 
 self.addEventListener('activate', (event) => {
