@@ -174,7 +174,6 @@
 @layer base {
     html {
         -webkit-tap-highlight-color: transparent;
-        overscroll-behavior-y: contain;
     }
     * {
         @apply border-border outline-ring/50;

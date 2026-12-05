@@ -42,6 +42,9 @@
         <meta name="apple-mobile-web-app-title" content="Farmwell">
         <meta name="theme-color" content="#1b4d3e" media="(prefers-color-scheme: light)">
         <meta name="theme-color" content="#0f2920" media="(prefers-color-scheme: dark)">
+        @if (filled($appVersion = app(\App\Http\Middleware\HandleInertiaRequests::class)->version(request())))
+            <meta name="app-version" content="{{ $appVersion }}">
+        @endif
         <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 
         {{-- Inline script to detect system dark mode preference and apply it immediately --}}

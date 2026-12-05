@@ -33,6 +33,9 @@ scheduleIdleWork(() => {
     void import('@/lib/offlineLogQueue').then(({ registerServiceWorker }) => {
         registerServiceWorker();
     });
+    void import('@/lib/appUpdates').then(({ initializeAppUpdates }) => {
+        initializeAppUpdates();
+    });
 });
 
 router.on('start', ({ detail: { visit } }) => {

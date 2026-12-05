@@ -9,6 +9,9 @@ import type { BreadcrumbItem } from '@/types';
 const Toaster = defineAsyncComponent(
     () => import('@/components/ui/sonner/Sonner.vue'),
 );
+const PwaPullToRefresh = defineAsyncComponent(
+    () => import('@/components/PwaPullToRefresh.vue'),
+);
 
 type Props = {
     breadcrumbs?: BreadcrumbItem[];
@@ -26,6 +29,7 @@ withDefaults(defineProps<Props>(), {
         <AppContent variant="header">
             <slot />
         </AppContent>
+        <PwaPullToRefresh />
         <Toaster />
     </AppShell>
 </template>
