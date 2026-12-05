@@ -93,7 +93,7 @@
             class="fixed inset-x-3 bottom-[calc(env(safe-area-inset-bottom)+5rem)] z-50 mx-auto max-w-sm rounded-xl border bg-background p-4 text-foreground shadow-lg md:bottom-4"
         >
             <div class="flex items-center gap-3">
-                <img src="/farmwell-192.png" alt="" width="40" height="40" class="rounded-lg">
+                <img src="/farmwell-192.png" alt="" width="40" height="40" loading="lazy" decoding="async" fetchpriority="low" class="rounded-lg">
                 <div>
                     <p class="font-semibold">Install Farmwell</p>
                     <p class="text-sm text-muted-foreground">Open it from your home screen.</p>

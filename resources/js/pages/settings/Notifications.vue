@@ -75,6 +75,14 @@ const supported = ref(false);
 const installFirst = ref(false);
 const busy = ref(false);
 const pauseBusy = ref(false);
+const allTimezonesLoaded = ref(false);
+const visibleTimezones = computed(() => {
+    if (allTimezonesLoaded.value) {
+        return props.timezones;
+    }
+
+    return Array.from(new Set([preferencesForm.notification_timezone, 'UTC']));
+});
 const feedback = ref('');
 const offerPushTest = ref(false);
 const pushTestResult = ref('');
@@ -111,7 +119,12 @@ onMounted(() => {
         'serviceWorker' in navigator &&
         'PushManager' in window &&
         'Notification' in window;
-    void refreshDevice();
+    requestAnimationFrame(() => {
+        setTimeout(() => {
+            void refreshDevice();
+            allTimezonesLoaded.value = true;
+        }, 0);
+    });
     window.addEventListener('focus', refreshDevice);
 });
 onUnmounted(() => window.removeEventListener('focus', refreshDevice));
@@ -124,6 +137,7 @@ watch(
 );
 
 function detectBrowserTimezone() {
+    allTimezonesLoaded.value = true;
     const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
     if (resolved && props.timezones.includes(resolved)) {
@@ -715,8 +729,14 @@ async function testBrowserPush() {
                         v-model="preferencesForm.notification_timezone"
                         :disabled="preferencesForm.processing"
                         class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs"
+                        @focus="allTimezonesLoaded = true"
+                        @pointerdown="allTimezonesLoaded = true"
                     >
-                        <option v-for="tz in timezones" :key="tz" :value="tz">
+                        <option
+                            v-for="tz in visibleTimezones"
+                            :key="tz"
+                            :value="tz"
+                        >
                             {{ tz }}
                         </option>
                     </select>
