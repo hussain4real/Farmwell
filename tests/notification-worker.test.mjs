@@ -451,10 +451,16 @@ function startWorker() {
     const handlers = new Map();
     const notices = [];
     const windows = [];
+    let skippedWaiting = 0;
     const offline = { status: 200 };
     const self = {
         location: { origin },
         addEventListener: (name, handler) => handlers.set(name, handler),
+        skipWaiting: () => {
+            skippedWaiting++;
+
+            return Promise.resolve();
+        },
         registration: {
             showNotification: async (title, options) =>
                 notices.push({ title, ...options }),
@@ -486,7 +492,7 @@ function startWorker() {
         return pending;
     }
 
-    return { fire, notices, windows, offline };
+    return { fire, handlers, notices, windows, offline, getSkippedWaiting: () => skippedWaiting };
 }
 
 test('device notifications open the authenticated Farmwell notification link', async () => {
@@ -551,4 +557,14 @@ test('an offline navigation from a notification still reaches the cached offline
         },
     });
     assert.equal(response, offline);
+});
+
+test('service worker waits for SKIP_WAITING message before activating updates', async () => {
+    const { handlers, getSkippedWaiting } = startWorker();
+
+    handlers.get('message')({ data: { type: 'OTHER' } });
+    assert.equal(getSkippedWaiting(), 0);
+
+    handlers.get('message')({ data: { type: 'SKIP_WAITING' } });
+    assert.equal(getSkippedWaiting(), 1);
 });
