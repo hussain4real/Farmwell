@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AiSummaryController;
+use App\Http\Controllers\AppVersionController;
 use App\Http\Controllers\AssistantController;
 use App\Http\Controllers\Auth\PhoneLoginController;
 use App\Http\Controllers\FarmOperations\ActivityExportController;
@@ -66,6 +67,7 @@ use Illuminate\Support\Facades\Route;
 
 Route::inertia('/', 'Welcome')->name('home');
 Route::view('/privacy', 'privacy')->name('privacy');
+Route::get('/app-version', AppVersionController::class)->name('app-version');
 Route::get('my-investments', InvestorPortfolioController::class)
     ->middleware(['auth', EnsureContactIsVerified::class])->name('my-investments.index');
 

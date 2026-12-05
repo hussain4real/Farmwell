@@ -19,7 +19,7 @@ import type { Team } from '@/types';
 
 const page = usePage();
 const user = computed(() => page.props.auth.user);
-const { isMobile, state } = useSidebar();
+const { isMobile, setOpenMobile, state } = useSidebar();
 
 const currentTeam = computed(() => page.props.currentTeam as Team | null);
 </script>
@@ -50,7 +50,10 @@ const currentTeam = computed(() => page.props.currentTeam as Team | null);
                     align="end"
                     :side-offset="4"
                 >
-                    <UserMenuContent :user="user" />
+                    <UserMenuContent
+                        :user="user"
+                        @select="setOpenMobile(false)"
+                    />
                 </DropdownMenuContent>
             </DropdownMenu>
         </SidebarMenuItem>
