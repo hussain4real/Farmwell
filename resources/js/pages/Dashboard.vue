@@ -335,6 +335,114 @@ const shareDailyAlerts = async () => {
             </template>
         </EmptyState>
 
+        <!-- Active Farms Command Cards -->
+        <section v-if="farmHighlights.length > 0" class="space-y-3">
+            <div class="flex items-center justify-between">
+                <h2 class="text-base font-semibold">Active farms</h2>
+                <Link
+                    v-if="currentTeamSlug"
+                    :href="farmsIndex(currentTeamSlug)"
+                    class="text-sm font-medium text-primary hover:underline"
+                >
+                    View all farms
+                </Link>
+            </div>
+            <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                <article
+                    v-for="farm in farmHighlights"
+                    :key="farm.id"
+                    class="flex flex-col justify-between rounded-2xl border bg-card p-5 shadow-xs transition-shadow hover:shadow-sm"
+                >
+                    <div class="space-y-3">
+                        <div class="flex items-start justify-between gap-2">
+                            <div>
+                                <Link
+                                    v-if="currentTeamSlug"
+                                    :href="
+                                        farmsShow([currentTeamSlug, farm.id])
+                                    "
+                                    class="text-base font-semibold hover:text-primary hover:underline"
+                                >
+                                    {{ farm.name }}
+                                </Link>
+                                <p class="text-xs text-muted-foreground">
+                                    {{ farm.location ?? 'No location set' }} ·
+                                    {{ farm.productionUnitsCount }} unit(s)
+                                </p>
+                            </div>
+                            <FarmTypeBadge
+                                :farm-type="farm.farmType"
+                                :label="farm.farmTypeLabel"
+                            />
+                        </div>
+
+                        <div
+                            v-if="farm.activeCycles.length > 0"
+                            class="space-y-1.5 rounded-xl bg-muted/40 p-3 text-xs"
+                        >
+                            <div
+                                v-for="cycle in farm.activeCycles.slice(0, 2)"
+                                :key="cycle.id"
+                                class="flex items-center justify-between gap-2"
+                            >
+                                <Link
+                                    v-if="currentTeamSlug"
+                                    :href="
+                                        showCycle([
+                                            currentTeamSlug,
+                                            farm.id,
+                                            cycle.id,
+                                        ])
+                                    "
+                                    class="truncate font-medium hover:text-primary hover:underline"
+                                >
+                                    {{ cycle.name }}
+                                </Link>
+                                <span class="shrink-0 text-muted-foreground">
+                                    {{
+                                        cycle.currentStockCount !== null
+                                            ? `${cycle.currentStockCount} live`
+                                            : (cycle.currentGrowthStageLabel ??
+                                              cycle.statusLabel)
+                                    }}
+                                </span>
+                            </div>
+                        </div>
+                        <p v-else class="text-xs text-muted-foreground">
+                            No active cycles yet.
+                        </p>
+                    </div>
+
+                    <div
+                        class="mt-4 flex items-center justify-between gap-2 border-t pt-3"
+                    >
+                        <Button
+                            v-if="
+                                permissions.canManageFieldWork &&
+                                farm.activeCycles.length > 0
+                            "
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            :disabled="quickLogInventory === undefined"
+                            @click="openQuickLog(farm.id)"
+                        >
+                            <Plus class="mr-1 size-3.5" />
+                            Quick log
+                        </Button>
+                        <Link
+                            v-if="currentTeamSlug"
+                            :href="farmsShow([currentTeamSlug, farm.id])"
+                            class="ml-auto inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                        >
+                            Command center
+                            <ArrowRight class="size-3.5" />
+                        </Link>
+                    </div>
+                </article>
+            </div>
+        </section>
+
         <!-- Operational Alerts Strip -->
         <div v-if="!alerts && stats.farms > 0" role="status">
             <span class="sr-only">Loading today's alerts</span>
@@ -452,114 +560,6 @@ const shareDailyAlerts = async () => {
                         </p>
                     </div>
                 </Link>
-            </div>
-        </section>
-
-        <!-- Active Farms Command Cards -->
-        <section v-if="farmHighlights.length > 0" class="space-y-3">
-            <div class="flex items-center justify-between">
-                <h2 class="text-base font-semibold">Active farms</h2>
-                <Link
-                    v-if="currentTeamSlug"
-                    :href="farmsIndex(currentTeamSlug)"
-                    class="text-sm font-medium text-primary hover:underline"
-                >
-                    View all farms
-                </Link>
-            </div>
-            <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-                <article
-                    v-for="farm in farmHighlights"
-                    :key="farm.id"
-                    class="flex flex-col justify-between rounded-2xl border bg-card p-5 shadow-xs transition-shadow hover:shadow-sm"
-                >
-                    <div class="space-y-3">
-                        <div class="flex items-start justify-between gap-2">
-                            <div>
-                                <Link
-                                    v-if="currentTeamSlug"
-                                    :href="
-                                        farmsShow([currentTeamSlug, farm.id])
-                                    "
-                                    class="text-base font-semibold hover:text-primary hover:underline"
-                                >
-                                    {{ farm.name }}
-                                </Link>
-                                <p class="text-xs text-muted-foreground">
-                                    {{ farm.location ?? 'No location set' }} ·
-                                    {{ farm.productionUnitsCount }} unit(s)
-                                </p>
-                            </div>
-                            <FarmTypeBadge
-                                :farm-type="farm.farmType"
-                                :label="farm.farmTypeLabel"
-                            />
-                        </div>
-
-                        <div
-                            v-if="farm.activeCycles.length > 0"
-                            class="space-y-1.5 rounded-xl bg-muted/40 p-3 text-xs"
-                        >
-                            <div
-                                v-for="cycle in farm.activeCycles.slice(0, 2)"
-                                :key="cycle.id"
-                                class="flex items-center justify-between gap-2"
-                            >
-                                <Link
-                                    v-if="currentTeamSlug"
-                                    :href="
-                                        showCycle([
-                                            currentTeamSlug,
-                                            farm.id,
-                                            cycle.id,
-                                        ])
-                                    "
-                                    class="truncate font-medium hover:text-primary hover:underline"
-                                >
-                                    {{ cycle.name }}
-                                </Link>
-                                <span class="shrink-0 text-muted-foreground">
-                                    {{
-                                        cycle.currentStockCount !== null
-                                            ? `${cycle.currentStockCount} live`
-                                            : (cycle.currentGrowthStageLabel ??
-                                              cycle.statusLabel)
-                                    }}
-                                </span>
-                            </div>
-                        </div>
-                        <p v-else class="text-xs text-muted-foreground">
-                            No active cycles yet.
-                        </p>
-                    </div>
-
-                    <div
-                        class="mt-4 flex items-center justify-between gap-2 border-t pt-3"
-                    >
-                        <Button
-                            v-if="
-                                permissions.canManageFieldWork &&
-                                farm.activeCycles.length > 0
-                            "
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            :disabled="quickLogInventory === undefined"
-                            @click="openQuickLog(farm.id)"
-                        >
-                            <Plus class="mr-1 size-3.5" />
-                            Quick log
-                        </Button>
-                        <Link
-                            v-if="currentTeamSlug"
-                            :href="farmsShow([currentTeamSlug, farm.id])"
-                            class="ml-auto inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                        >
-                            Command center
-                            <ArrowRight class="size-3.5" />
-                        </Link>
-                    </div>
-                </article>
             </div>
         </section>
 
@@ -692,7 +692,9 @@ const shareDailyAlerts = async () => {
                     />
                 </div>
             </template>
-            <section class="grid gap-6 xl:grid-cols-2">
+            <section
+                class="grid gap-6 [contain-intrinsic-size:auto_24rem] [content-visibility:auto] xl:grid-cols-2"
+            >
                 <div class="space-y-4 rounded-2xl border bg-card p-5">
                     <div class="flex items-center gap-2">
                         <ClipboardList class="size-4 text-primary" />
