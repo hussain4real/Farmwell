@@ -2,11 +2,7 @@ import { createInertiaApp, router } from '@inertiajs/vue3';
 import { defineAsyncComponent } from 'vue';
 import { initializeTheme } from '@/composables/useAppearance';
 import AuthLayout from '@/layouts/AuthLayout.vue';
-import { initializeFlashToast } from '@/lib/flashToast';
 import { initializeInstallPrompt } from '@/lib/installApp';
-import { registerServiceWorker } from '@/lib/offlineLogQueue';
-import { store as emailSignIn } from '@/routes/login';
-import { verify as phoneSignIn } from '@/routes/phone-login';
 
 const loadAppLayout = () => import('@/layouts/AppLayout.vue');
 const AppLayout = defineAsyncComponent(loadAppLayout);
@@ -20,16 +16,44 @@ const appName =
         ? 'Farmwell'
         : configuredAppName;
 
+function scheduleIdleWork(callback: () => void): void {
+    if (typeof window === 'undefined') {
+        return;
+    }
+
+    if ('requestIdleCallback' in window) {
+        window.requestIdleCallback(callback, { timeout: 1500 });
+    } else {
+        setTimeout(callback, 0);
+    }
+}
+
 initializeInstallPrompt();
-registerServiceWorker();
+scheduleIdleWork(() => {
+    void import('@/lib/offlineLogQueue').then(({ registerServiceWorker }) => {
+        registerServiceWorker();
+    });
+});
 
 router.on('start', ({ detail: { visit } }) => {
     if (
         visit.method === 'post' &&
-        [emailSignIn.url(), phoneSignIn.url()].includes(visit.url.pathname)
+        ['/login', '/login/phone'].includes(visit.url.pathname)
     ) {
         void loadAppLayout().catch(() => {});
     }
+});
+
+router.on('flash', (event) => {
+    const flash = (event as CustomEvent).detail?.flash;
+
+    if (!flash?.toast) {
+        return;
+    }
+
+    void import('@/lib/flashToast').then(({ showToast }) => {
+        showToast(flash.toast);
+    });
 });
 
 createInertiaApp({
@@ -54,6 +78,3 @@ createInertiaApp({
 
 // This will set light / dark mode on page load...
 initializeTheme();
-
-// This will listen for flash toast data from the server...
-initializeFlashToast();
