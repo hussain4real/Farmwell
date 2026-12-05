@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue';
 import AppContent from '@/components/AppContent.vue';
 import AppShell from '@/components/AppShell.vue';
 import AppSidebar from '@/components/AppSidebar.vue';
@@ -8,8 +9,11 @@ import MobileQuickActionBar from '@/components/farm/MobileQuickActionBar.vue';
 import OfflineStatusBar from '@/components/farm/OfflineStatusBar.vue';
 import PlatformAccessBanner from '@/components/PlatformAccessBanner.vue';
 import PlatformImpersonationBanner from '@/components/PlatformImpersonationBanner.vue';
-import { Toaster } from '@/components/ui/sonner';
 import type { BreadcrumbItem } from '@/types';
+
+const Toaster = defineAsyncComponent(
+    () => import('@/components/ui/sonner/Sonner.vue'),
+);
 
 type Props = {
     breadcrumbs?: BreadcrumbItem[];
