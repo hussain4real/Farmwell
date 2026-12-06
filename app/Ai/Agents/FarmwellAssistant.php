@@ -234,7 +234,7 @@ PROMPT;
         $readOnly = $routing?->readOnly ?? false;
         $allows = static fn (string ...$domains): bool => $routing === null || $routing->allowsDomain(...$domains);
 
-        $tools = $this->channel === 'whatsapp'
+        $tools = $this->channel === 'whatsapp' || $readOnly
             ? []
             : [new AskUserInputTool($this->team, $this->user)];
         $gate = Gate::forUser($this->user);

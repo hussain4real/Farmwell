@@ -9,6 +9,10 @@
 
     RewriteEngine On
 
+    # Prevent mod_deflate from buffering assistant SSE streams
+    RewriteCond %{REQUEST_URI} /assistant/
+    RewriteRule ^ - [E=no-gzip:1]
+
     # Handle Authorization Header
     RewriteCond %{HTTP:Authorization} .
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]

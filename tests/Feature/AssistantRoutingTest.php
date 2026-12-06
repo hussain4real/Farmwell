@@ -67,7 +67,7 @@ test('simple read-only finance query routes to fast model and read-only finance 
     $assistant = new FarmwellAssistant($team, $user, routing: $decision);
     $tools = collect(iterator_to_array($assistant->tools()));
 
-    expect($tools->contains(fn ($t) => $t instanceof AskUserInputTool))->toBeTrue()
+    expect($tools->contains(fn ($t) => $t instanceof AskUserInputTool))->toBeFalse()
         ->and($tools->contains(fn ($t) => $t instanceof GetFinanceSummaryTool))->toBeTrue()
         ->and($tools->contains(fn ($t) => $t instanceof RecordExpenseTool))->toBeFalse()
         ->and($tools->contains(fn ($t) => $t instanceof RecordDailyLogTool))->toBeFalse()
@@ -106,7 +106,8 @@ test('write requests and attachments force flagship model even if complexity loo
         ->and($writeDecision->readOnly)->toBeFalse();
 
     $writeTools = collect(iterator_to_array((new FarmwellAssistant($team, $user, routing: $writeDecision))->tools()));
-    expect($writeTools->contains(fn ($t) => $t instanceof RecordExpenseTool))->toBeTrue()
+    expect($writeTools->contains(fn ($t) => $t instanceof AskUserInputTool))->toBeTrue()
+        ->and($writeTools->contains(fn ($t) => $t instanceof RecordExpenseTool))->toBeTrue()
         ->and($writeTools->contains(fn ($t) => $t instanceof RecordDailyLogTool))->toBeFalse();
 
     $attachmentDecision = app(RouteAssistantTurn::class)->handle(
@@ -303,7 +304,8 @@ test('assistant sets thinking_level provider options for Gemini tiers and skips 
         ->and($fastAssistant->providerOptions(Lab::OpenAI))->toBe([]);
 
     $toolClasses = collect($fastAssistant->tools())->map(fn (object $tool): string => $tool::class)->all();
-    expect($toolClasses)->not->toContain(QueryWorkspaceTool::class);
+    expect($toolClasses)->not->toContain(QueryWorkspaceTool::class)
+        ->and($toolClasses)->not->toContain(AskUserInputTool::class);
 
     $flagshipDecision = new AssistantRoutingDecision(
         model: 'gemini-4-hydrogen',
