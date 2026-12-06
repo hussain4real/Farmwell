@@ -8,6 +8,7 @@ use App\Enums\ApprovalRequestStatus;
 use App\Enums\ApprovalRequestType;
 use App\Enums\ApprovalTriggerType;
 use App\Enums\InvestorVisibilityStatus;
+use App\Jobs\AssessApprovalRiskJob;
 use App\Models\ApprovalRequest;
 use App\Models\ApprovalRule;
 use App\Models\ExpenseCategory;
@@ -83,6 +84,7 @@ class CreateApprovalRequest
                     ],
                 );
                 $this->notify->investor($team, $approvalRequest, 'approval.created', 'approval.created:'.$approvalRequest->id);
+                AssessApprovalRiskJob::dispatch($approvalRequest->id)->afterCommit();
             }
 
             if ($subject->isFillable('investor_visibility_status')) {

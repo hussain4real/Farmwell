@@ -16,6 +16,13 @@ return [
     'default' => env('AI_PROVIDER', 'gemini'),
     'summary_model' => env('AI_SUMMARY_MODEL') ?: 'gemini-4-hydrogen',
     'assistant_model' => env('AI_ASSISTANT_MODEL') ?: 'gemini-4-hydrogen',
+    'assistant_fast_model' => env('AI_ASSISTANT_FAST_MODEL') ?: 'gemini-3.8-flash',
+    'default_for_classification' => env('AI_CLASSIFICATION_PROVIDER', 'gemini'),
+    'classification' => [
+        'enabled' => (bool) env('AI_CLASSIFICATION_ENABLED', true),
+        'model' => env('AI_CLASSIFICATION_MODEL') ?: 'gemini-decision-1',
+        'timeout' => (int) env('AI_CLASSIFICATION_TIMEOUT', 10),
+    ],
     'pricing' => [
         'models_dev_url' => env('AI_MODELS_DEV_URL', 'https://models.dev/api.json'),
         'timeout' => (int) env('AI_MODELS_DEV_TIMEOUT', 15),

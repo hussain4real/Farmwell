@@ -156,6 +156,30 @@ type PaginatedCalls = {
     next_page_url: string | null;
 };
 
+type ModelRouting = {
+    routedCalls: number;
+    fastCalls: number;
+    fastSharePercent: number;
+    fastAvgDurationMs: number | null;
+    fastAvgTokens: number;
+    fastCostMicrodollars: number;
+    flagshipCalls: number;
+    flagshipSharePercent: number;
+    flagshipAvgDurationMs: number | null;
+    flagshipAvgTokens: number;
+    flagshipCostMicrodollars: number;
+    readOnlyScopedCalls: number;
+    domainScopedCalls: number;
+    routerCalls: number;
+    routerAvgDurationMs: number | null;
+    routerCostMicrodollars: number;
+    models: {
+        fast: string;
+        flagship: string;
+        classifier: string;
+    };
+};
+
 const props = defineProps<{
     filters: Filters;
     summary: Summary;
@@ -164,6 +188,7 @@ const props = defineProps<{
     byModel: ModelBreakdown[];
     byUser: UserBreakdown[];
     byWorkspace: WorkspaceBreakdown[];
+    modelRouting?: ModelRouting;
     recentCalls: PaginatedCalls;
     filterOptions: {
         workspaces: { id: number; name: string; slug: string }[];
@@ -175,7 +200,12 @@ const props = defineProps<{
         syncedModelsCount: number;
         lastSyncedAt: string | null;
         unpricedModels: { provider: string; model: string }[];
-        activeModels: { assistant: string; summary: string };
+        activeModels: {
+            assistant: string;
+            assistantFast?: string;
+            classification?: string;
+            summary: string;
+        };
     };
 }>();
 
@@ -709,6 +739,133 @@ const lastSyncedText = computed(() => {
                 </p>
             </div>
             <AiDailyUsageChart :days="daily" />
+        </section>
+
+        <section
+            v-if="modelRouting"
+            class="rounded-xl border bg-card p-5"
+            data-testid="model-routing-card"
+        >
+            <div
+                class="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-center"
+            >
+                <div>
+                    <h2 class="text-base font-semibold">
+                        Assistant Model Routing
+                    </h2>
+                    <p class="text-xs text-muted-foreground">
+                        Fast vs flagship routing and tool scoping driven by
+                        <code>{{ modelRouting.models.classifier }}</code>.
+                    </p>
+                </div>
+                <div
+                    class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums"
+                >
+                    <Badge variant="outline">
+                        Router: {{ modelRouting.routerCalls }} calls ·
+                        {{ formatDurationMs(modelRouting.routerAvgDurationMs) }}
+                        ·
+                        {{
+                            formatUsdFromMicrodollars(
+                                modelRouting.routerCostMicrodollars,
+                            )
+                        }}
+                    </Badge>
+                    <Badge variant="secondary">
+                        {{ modelRouting.domainScopedCalls }} domain-scoped
+                    </Badge>
+                    <Badge variant="secondary">
+                        {{ modelRouting.readOnlyScopedCalls }} read-only
+                    </Badge>
+                </div>
+            </div>
+
+            <p
+                v-if="modelRouting.routedCalls === 0"
+                class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground"
+            >
+                No routed assistant calls recorded in this window.
+            </p>
+            <div v-else class="space-y-4">
+                <div
+                    class="flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
+                >
+                    <div
+                        v-if="modelRouting.fastSharePercent > 0"
+                        class="h-full bg-emerald-500 transition-all"
+                        :style="{
+                            width: `${modelRouting.fastSharePercent}%`,
+                        }"
+                    />
+                    <div
+                        v-if="modelRouting.flagshipSharePercent > 0"
+                        class="h-full bg-primary transition-all"
+                        :style="{
+                            width: `${modelRouting.flagshipSharePercent}%`,
+                        }"
+                    />
+                </div>
+                <div class="grid gap-4 md:grid-cols-2">
+                    <div class="rounded-lg border p-3.5 text-xs">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="font-medium">
+                                Fast tier ·
+                                <code>{{ modelRouting.models.fast }}</code>
+                            </span>
+                            <span class="font-semibold tabular-nums">
+                                {{ modelRouting.fastCalls }} calls ({{
+                                    modelRouting.fastSharePercent
+                                }}%)
+                            </span>
+                        </div>
+                        <p class="mt-1.5 text-muted-foreground tabular-nums">
+                            Avg latency:
+                            {{
+                                formatDurationMs(modelRouting.fastAvgDurationMs)
+                            }}
+                            · Avg tokens:
+                            {{ formatTokenCount(modelRouting.fastAvgTokens) }}
+                            · Cost:
+                            {{
+                                formatUsdFromMicrodollars(
+                                    modelRouting.fastCostMicrodollars,
+                                )
+                            }}
+                        </p>
+                    </div>
+                    <div class="rounded-lg border p-3.5 text-xs">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="font-medium">
+                                Flagship tier ·
+                                <code>{{ modelRouting.models.flagship }}</code>
+                            </span>
+                            <span class="font-semibold tabular-nums">
+                                {{ modelRouting.flagshipCalls }} calls ({{
+                                    modelRouting.flagshipSharePercent
+                                }}%)
+                            </span>
+                        </div>
+                        <p class="mt-1.5 text-muted-foreground tabular-nums">
+                            Avg latency:
+                            {{
+                                formatDurationMs(
+                                    modelRouting.flagshipAvgDurationMs,
+                                )
+                            }}
+                            · Avg tokens:
+                            {{
+                                formatTokenCount(modelRouting.flagshipAvgTokens)
+                            }}
+                            · Cost:
+                            {{
+                                formatUsdFromMicrodollars(
+                                    modelRouting.flagshipCostMicrodollars,
+                                )
+                            }}
+                        </p>
+                    </div>
+                </div>
+            </div>
         </section>
 
         <section class="grid gap-6 lg:grid-cols-2">

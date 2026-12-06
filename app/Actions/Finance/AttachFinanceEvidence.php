@@ -2,6 +2,8 @@
 
 namespace App\Actions\Finance;
 
+use App\Ai\ClassificationRunner;
+use App\Jobs\VerifyEvidenceMediaJob;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
 use Spatie\MediaLibrary\HasMedia;
@@ -21,7 +23,7 @@ class AttachFinanceEvidence
         ?string $caption = null,
     ): void {
         foreach ($files as $file) {
-            $model
+            $media = $model
                 ->addMedia($file)
                 ->withCustomProperties([
                     'caption' => $caption,
@@ -29,6 +31,10 @@ class AttachFinanceEvidence
                     'uploaded_by_id' => $uploader?->id,
                 ])
                 ->toMediaCollection($collection, 'farmwell_private');
+
+            if (ClassificationRunner::isSupportedImage($media)) {
+                VerifyEvidenceMediaJob::dispatch($media->id)->afterCommit();
+            }
         }
     }
 }

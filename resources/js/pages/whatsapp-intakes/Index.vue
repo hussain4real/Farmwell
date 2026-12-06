@@ -175,9 +175,29 @@ watch(whatsappFarmId, () => {
                             </span>
                         </p>
                     </div>
-                    <Badge variant="secondary">
-                        {{ intake.reviewStatusLabel }}
-                    </Badge>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <Badge
+                            v-if="intake.aiTriage?.is_urgent"
+                            variant="destructive"
+                        >
+                            Urgent
+                        </Badge>
+                        <Badge
+                            v-if="intake.aiTriage?.record_type"
+                            variant="outline"
+                        >
+                            {{ intake.aiTriage.record_type.replace(/_/g, ' ') }}
+                        </Badge>
+                        <Badge
+                            v-if="intake.aiTriage?.needs_follow_up"
+                            variant="secondary"
+                        >
+                            Needs details
+                        </Badge>
+                        <Badge variant="secondary">
+                            {{ intake.reviewStatusLabel }}
+                        </Badge>
+                    </div>
                 </div>
                 <p class="rounded-xl bg-muted/40 p-3">
                     {{ intake.sourceMessage }}

@@ -164,6 +164,7 @@ test('whatsapp webhook receive verifies hmac signature, deduplicates wamid, and 
 test('whatsapp assistant handles link codes, verified phone auto-linking, disconnected sessions, and unknown senders', function () {
     enableWhatsappCloud();
     Http::fake(['graph.facebook.com/*' => Http::response(['messages' => [['id' => 'out.1']]])]);
+    SuggestAssistantFollowUps::fake(static fn (): array => ['suggestions' => []]);
 
     $proTeam = Team::factory()->pro()->create(['name' => 'Green Valley']);
     $emailUser = attachWhatsappMember($proTeam);
@@ -350,6 +351,7 @@ test('whatsapp assistant processes text, photos, documents, voice notes, unsuppo
         'PDF reviewed.',
         'Voice note understood.',
     ]);
+    SuggestAssistantFollowUps::fake(static fn (): array => ['suggestions' => []]);
 
     // 1. Text turn with long chunked reply (>3800 chars)
     $ev1 = WhatsappInboundEvent::query()->create(['wamid' => 'w.1', 'wa_id' => '97455500033', 'message_type' => 'text', 'status' => 'queued']);
@@ -488,6 +490,8 @@ test('whatsapp assistant handles slash commands, workspace switching, starter pl
     // Interactive approvals: single approval, pending reminder, approve, multi-approval reject_all, stale approval
     $farm = Farm::factory()->for($team2)->create();
     $cat = ExpenseCategory::factory()->for($team2)->create();
+
+    SuggestAssistantFollowUps::fake(static fn (): array => ['suggestions' => []]);
 
     FarmwellAssistant::fake([
         AgentResponse::fakeWithPendingApprovals([

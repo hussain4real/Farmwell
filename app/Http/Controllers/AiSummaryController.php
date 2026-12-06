@@ -58,6 +58,7 @@ class AiSummaryController extends Controller
                 ->with(['investorAgreement', 'farm'])->latest()->get()->map(fn (AiSummary $summary): array => [
                     'id' => $summary->id, 'status' => $summary->status, 'type' => $summary->type,
                     'source_snapshot' => $summary->source_snapshot,
+                    'guardrail_report' => $summary->guardrail_report,
                     'publication_current' => $summary->status === 'published' && ($summary->investorAgreement !== null && $eligibility->isCurrent($summary, $summary->investorAgreement)),
                     'generated_text' => $summary->generated_text, 'final_text' => $summary->final_text,
                     'generated_html' => SummaryMarkdown::render($summary->generated_text), 'final_html' => SummaryMarkdown::render($summary->final_text),

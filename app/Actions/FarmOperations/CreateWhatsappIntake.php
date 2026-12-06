@@ -4,6 +4,7 @@ namespace App\Actions\FarmOperations;
 
 use App\Actions\Audit\RecordAuditEvent;
 use App\Enums\WhatsappIntakeStatus;
+use App\Jobs\TriageWhatsappIntakeJob;
 use App\Models\Team;
 use App\Models\User;
 use App\Models\WhatsappIntake;
@@ -59,6 +60,8 @@ class CreateWhatsappIntake
                     'evidence_count' => count($evidence),
                 ],
             );
+
+            TriageWhatsappIntakeJob::dispatch($intake->id)->afterCommit();
 
             return $intake;
         });

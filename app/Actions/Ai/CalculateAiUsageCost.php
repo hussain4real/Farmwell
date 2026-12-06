@@ -83,19 +83,25 @@ class CalculateAiUsageCost
         $price = $resolvedPrice ?? $this->resolvePrice($provider, $model);
 
         if ($price === null) {
-            return [
-                'pricing_status' => 'unpriced',
-                'input_cost_microdollars' => 0,
-                'output_cost_microdollars' => 0,
-                'cache_cost_microdollars' => 0,
-                'cost_microdollars' => 0,
-                'estimated_cache_savings_microdollars' => 0,
-                'uncached_input_tokens' => $uncachedInput,
-                'price' => null,
-            ];
-        }
+            $fallbackRates = $this->fallbackRatesFor($provider, $model);
 
-        $rates = $this->effectiveRatesFor($price, $inputTokens);
+            if ($fallbackRates === null) {
+                return [
+                    'pricing_status' => 'unpriced',
+                    'input_cost_microdollars' => 0,
+                    'output_cost_microdollars' => 0,
+                    'cache_cost_microdollars' => 0,
+                    'cost_microdollars' => 0,
+                    'estimated_cache_savings_microdollars' => 0,
+                    'uncached_input_tokens' => $uncachedInput,
+                    'price' => null,
+                ];
+            }
+
+            $rates = $fallbackRates;
+        } else {
+            $rates = $this->effectiveRatesFor($price, $inputTokens);
+        }
         $inputRate = $rates['input'];
         $outputRate = $rates['output'];
         $cacheReadRate = $rates['cache_read'] ?? $inputRate;
@@ -168,5 +174,28 @@ class CalculateAiUsageCost
         }
 
         return $rates;
+    }
+
+    /**
+     * Provide built-in fallback per-million USD rates for specialized models not yet in models.dev.
+     *
+     * @return array{input: float, output: float, cache_read: ?float, cache_write: ?float, reasoning: ?float}|null
+     */
+    private function fallbackRatesFor(string $provider, string $model): ?array
+    {
+        $normalizedProvider = $this->normalizeProvider($provider);
+        $cleanModel = strtolower(trim($model));
+
+        if ($normalizedProvider === 'gemini' && $cleanModel === 'gemini-decision-1') {
+            return [
+                'input' => 0.10,
+                'output' => 0.0,
+                'cache_read' => null,
+                'cache_write' => null,
+                'reasoning' => null,
+            ];
+        }
+
+        return null;
     }
 }

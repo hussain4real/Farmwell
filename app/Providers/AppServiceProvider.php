@@ -29,6 +29,9 @@ use Illuminate\Validation\Rules\Password;
 use Laravel\Ai\Events\AgentFailed;
 use Laravel\Ai\Events\AgentPrompted;
 use Laravel\Ai\Events\AgentStreamed;
+use Laravel\Ai\Events\ClassificationFailed;
+use Laravel\Ai\Events\Classified;
+use Laravel\Ai\Events\Classifying;
 use Laravel\Ai\Events\PromptingAgent;
 use Laravel\Ai\Events\StreamingAgent;
 use LogicException;
@@ -54,6 +57,9 @@ class AppServiceProvider extends ServiceProvider
         Event::listen([PromptingAgent::class, StreamingAgent::class], [RecordAiUsage::class, 'handleStarting']);
         Event::listen([AgentPrompted::class, AgentStreamed::class], [RecordAiUsage::class, 'handleCompleted']);
         Event::listen(AgentFailed::class, [RecordAiUsage::class, 'handleFailed']);
+        Event::listen(Classifying::class, [RecordAiUsage::class, 'handleClassificationStarting']);
+        Event::listen(Classified::class, [RecordAiUsage::class, 'handleClassificationCompleted']);
+        Event::listen(ClassificationFailed::class, [RecordAiUsage::class, 'handleClassificationFailed']);
 
         Event::listen(function (Logout $event): void {
             $device = request()->cookie(NotificationSettingsController::DeviceCookie);
