@@ -3,8 +3,10 @@
 use App\Actions\Ai\BuildAiUsageAnalytics;
 use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Classifiers\RouteAssistantTurn;
+use App\Ai\Data\AssistantRoutingDecision;
 use App\Ai\Tools\AskUserInputTool;
 use App\Ai\Tools\GetFinanceSummaryTool;
+use App\Ai\Tools\QueryWorkspaceTool;
 use App\Ai\Tools\RecordDailyLogTool;
 use App\Ai\Tools\RecordExpenseTool;
 use App\Ai\Tools\WorkspaceActionTool;
@@ -18,6 +20,7 @@ use App\Models\WhatsappAssistantSession;
 use App\Models\WhatsappInboundEvent;
 use Illuminate\Support\Facades\Http;
 use Laravel\Ai\Classification;
+use Laravel\Ai\Enums\Lab;
 use Laravel\Ai\Prompts\AgentPrompt;
 use Laravel\Ai\Responses\Data\BooleanAnswer;
 use Laravel\Ai\Responses\Data\ChoiceAnswer;
@@ -276,4 +279,44 @@ test('ai usage analytics aggregates fast vs flagship model routing breakdown', f
         'routerAvgDurationMs' => 400,
         'routerCostMicrodollars' => 60,
     ]);
+});
+
+test('assistant sets thinking_level provider options for Gemini tiers and skips empty QueryWorkspaceTool', function () {
+    $team = Team::factory()->create();
+    $investor = User::factory()->create();
+    $team->members()->attach($investor, ['role' => TeamRole::Investor->value]);
+    $investor->switchTeam($team);
+
+    $fastDecision = new AssistantRoutingDecision(
+        model: 'gemini-3.8-flash',
+        tier: 'fast',
+        domains: ['inventory'],
+        readOnly: true,
+        flaggedOutOfScope: false,
+        flaggedPromptInjection: false,
+    );
+
+    $fastAssistant = new FarmwellAssistant($team, $investor, routing: $fastDecision);
+
+    expect($fastAssistant->providerOptions(Lab::Gemini))->toBe(['thinking_level' => 'low'])
+        ->and($fastAssistant->providerOptions('gemini'))->toBe(['thinking_level' => 'low'])
+        ->and($fastAssistant->providerOptions(Lab::OpenAI))->toBe([]);
+
+    $toolClasses = collect($fastAssistant->tools())->map(fn (object $tool): string => $tool::class)->all();
+    expect($toolClasses)->not->toContain(QueryWorkspaceTool::class);
+
+    $flagshipDecision = new AssistantRoutingDecision(
+        model: 'gemini-4-hydrogen',
+        tier: 'flagship',
+        domains: ['finance'],
+        readOnly: false,
+        flaggedOutOfScope: false,
+        flaggedPromptInjection: false,
+    );
+
+    $flagshipAssistant = new FarmwellAssistant($team, $investor, routing: $flagshipDecision);
+    $defaultAssistant = new FarmwellAssistant($team, $investor);
+
+    expect($flagshipAssistant->providerOptions(Lab::Gemini))->toBe(['thinking_level' => 'medium'])
+        ->and($defaultAssistant->providerOptions('gemini'))->toBe(['thinking_level' => 'medium']);
 });

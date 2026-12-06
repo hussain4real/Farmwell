@@ -555,36 +555,47 @@ class AssistantController extends Controller
                         default => (string) $event,
                     };
 
-                    echo 'data: '.$data."\n\n";
+                    $this->emitStreamChunk($data);
                 }
 
                 if ($stream->conversationId !== null) {
-                    echo 'data: '.json_encode([
+                    $this->emitStreamChunk(json_encode([
                         'type' => 'conversation',
                         'conversation_id' => $stream->conversationId,
-                    ], JSON_THROW_ON_ERROR)."\n\n";
+                    ], JSON_THROW_ON_ERROR));
                 }
             } catch (ApprovalMismatchException $exception) {
-                echo 'data: '.json_encode([
+                $this->emitStreamChunk(json_encode([
                     'type' => 'approval_mismatch',
                     'message' => $exception->getMessage(),
                     'approvals' => $this->presentApprovals->handle($team, $user, $exception->pendingApprovals->values()->all()),
-                ], JSON_THROW_ON_ERROR)."\n\n";
+                ], JSON_THROW_ON_ERROR));
             } catch (Throwable $exception) {
                 report($exception);
 
-                echo 'data: '.json_encode([
+                $this->emitStreamChunk(json_encode([
                     'type' => 'error',
                     'message' => __('The assistant could not complete this request right now. Please try again.'),
-                ], JSON_THROW_ON_ERROR)."\n\n";
+                ], JSON_THROW_ON_ERROR));
             }
 
-            echo "data: [DONE]\n\n";
+            $this->emitStreamChunk('[DONE]');
         }, headers: [
             'Cache-Control' => 'no-cache, no-transform',
             'Content-Type' => 'text/event-stream',
             'X-Accel-Buffering' => 'no',
         ]);
+    }
+
+    private function emitStreamChunk(string $payload): void
+    {
+        echo 'data: '.$payload."\n\n";
+
+        if (ob_get_level() > 0) {
+            ob_flush();
+        }
+
+        flush();
     }
 
     private function presentToolResult(ToolResult $event): string
