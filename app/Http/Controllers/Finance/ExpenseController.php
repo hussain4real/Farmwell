@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Finance;
 
+use App\Actions\Audit\RecordAuditEvent;
 use App\Actions\Finance\BuildFinancePageData;
 use App\Actions\Finance\CorrectExpense;
 use App\Actions\Finance\RecordExpense;
@@ -13,7 +14,9 @@ use App\Models\Team;
 use App\Models\User;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -55,6 +58,70 @@ class ExpenseController extends Controller
         $correctExpense->handle($currentTeam, $request->user(), $expense->id, $request->validated());
 
         Inertia::flash('toast', ['type' => 'success', 'message' => __('Expense correction saved.')]);
+
+        return back();
+    }
+
+    public function applySuggestedCategory(
+        Request $request,
+        Team $currentTeam,
+        Expense $expense,
+        RecordAuditEvent $audit,
+    ): RedirectResponse {
+        Gate::authorize('manageFinance', $currentTeam);
+        abort_unless($expense->team_id === $currentTeam->id, 404);
+
+        $validated = $request->validate([
+            'expense_category_id' => [
+                'required',
+                'integer',
+                Rule::exists('expense_categories', 'id')->where('team_id', $currentTeam->id),
+            ],
+        ]);
+
+        $user = $request->user();
+        assert($user instanceof User);
+
+        $newCategoryId = (int) $validated['expense_category_id'];
+        $previousCategoryId = $expense->expense_category_id;
+
+        DB::transaction(function () use ($currentTeam, $expense, $user, $newCategoryId, $previousCategoryId, $audit): void {
+            if ($previousCategoryId !== $newCategoryId) {
+                $expense->forceFill(['expense_category_id' => $newCategoryId])->save();
+
+                $audit->handle(
+                    team: $currentTeam,
+                    actor: $user,
+                    action: 'expense.category_updated_from_ai',
+                    subject: $expense,
+                    oldValues: ['expense_category_id' => $previousCategoryId],
+                    newValues: ['expense_category_id' => $newCategoryId],
+                );
+            }
+
+            foreach ($expense->getMedia(Expense::ReceiptsCollection) as $media) {
+                $verification = $media->getCustomProperty('ai_verification');
+                if (! is_array($verification) || (int) ($verification['suggested_category_id'] ?? 0) !== $newCategoryId) {
+                    continue;
+                }
+
+                $verification['category_mismatch'] = false;
+
+                if (
+                    ($verification['is_legible'] ?? false) === true
+                    && ($verification['is_relevant_proof'] ?? false) === true
+                    && ($verification['matches_record'] ?? false) === true
+                    && (int) ($verification['audit_readiness_level'] ?? 0) >= 2
+                ) {
+                    $verification['status'] = 'verified';
+                }
+
+                $media->setCustomProperty('ai_verification', $verification);
+                $media->save();
+            }
+        });
+
+        Inertia::flash('toast', ['type' => 'success', 'message' => __('Suggested expense category applied.')]);
 
         return back();
     }

@@ -15,7 +15,9 @@ import { Label } from '@/components/ui/label';
 import { formatCurrency } from '@/lib/currency';
 import { dashboard } from '@/routes';
 import { index as financeIndex } from '@/routes/finance';
+import { reverify as reverifyEvidence } from '@/routes/finance/evidence';
 import {
+    applySuggestedCategory,
     index as expensesIndex,
     store as storeExpense,
     update as updateExpense,
@@ -407,36 +409,103 @@ watch(expenseCycleId, () => {
                                 v-for="file in expense.receipts"
                                 :key="`verify-${file.id}`"
                             >
-                                <Badge
+                                <div
                                     v-if="file.aiVerification"
-                                    :variant="
-                                        file.aiVerification.status === 'flagged'
-                                            ? 'destructive'
-                                            : file.aiVerification.status ===
-                                                'needs_review'
-                                              ? 'secondary'
-                                              : 'outline'
-                                    "
+                                    class="flex flex-wrap items-center gap-1.5"
                                 >
-                                    {{ file.fileName }}:
-                                    {{
-                                        file.aiVerification
-                                            .audit_readiness_label
-                                    }}
-                                    <span
+                                    <Badge
+                                        :variant="
+                                            file.aiVerification.status ===
+                                            'flagged'
+                                                ? 'destructive'
+                                                : file.aiVerification.status ===
+                                                    'needs_review'
+                                                  ? 'secondary'
+                                                  : 'outline'
+                                        "
+                                    >
+                                        {{ file.fileName }}:
+                                        {{
+                                            file.aiVerification
+                                                .audit_readiness_label
+                                        }}
+                                        <span
+                                            v-if="
+                                                file.aiVerification
+                                                    .category_mismatch &&
+                                                file.aiVerification
+                                                    .suggested_category_name
+                                            "
+                                        >
+                                            · Check category ({{
+                                                file.aiVerification
+                                                    .suggested_category_name
+                                            }})
+                                        </span>
+                                    </Badge>
+                                    <Form
                                         v-if="
+                                            permissions.canManageFinance &&
+                                            currentTeamSlug &&
                                             file.aiVerification
                                                 .category_mismatch &&
                                             file.aiVerification
-                                                .suggested_category_name
+                                                .suggested_category_id
                                         "
+                                        v-bind="
+                                            applySuggestedCategory.form([
+                                                currentTeamSlug,
+                                                expense.id,
+                                            ])
+                                        "
+                                        :options="{ preserveScroll: true }"
+                                        v-slot="{ processing }"
                                     >
-                                        · Check category ({{
-                                            file.aiVerification
-                                                .suggested_category_name
-                                        }})
-                                    </span>
-                                </Badge>
+                                        <input
+                                            type="hidden"
+                                            name="expense_category_id"
+                                            :value="
+                                                file.aiVerification
+                                                    .suggested_category_id
+                                            "
+                                        />
+                                        <Button
+                                            type="submit"
+                                            size="sm"
+                                            variant="secondary"
+                                            class="h-6 px-2 text-xs"
+                                            :disabled="processing"
+                                        >
+                                            Apply category
+                                        </Button>
+                                    </Form>
+                                    <Form
+                                        v-if="
+                                            permissions.canManageFinance &&
+                                            currentTeamSlug &&
+                                            file.aiVerification.status !==
+                                                'verified'
+                                        "
+                                        v-bind="
+                                            reverifyEvidence.form([
+                                                currentTeamSlug,
+                                                file.id,
+                                            ])
+                                        "
+                                        :options="{ preserveScroll: true }"
+                                        v-slot="{ processing }"
+                                    >
+                                        <Button
+                                            type="submit"
+                                            size="sm"
+                                            variant="outline"
+                                            class="h-6 px-2 text-xs"
+                                            :disabled="processing"
+                                        >
+                                            Re-verify
+                                        </Button>
+                                    </Form>
+                                </div>
                             </template>
                         </div>
                         <Button

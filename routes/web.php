@@ -228,6 +228,8 @@ Route::prefix('{current_team}')
         Route::post('finance/funding-phases/{funding_phase}/release', [FundingPhaseController::class, 'release'])->name('finance.funding-phases.release');
         Route::post('finance/expenses', [ExpenseController::class, 'store'])->name('finance.expenses.store');
         Route::patch('finance/expenses/{expense}', [ExpenseController::class, 'update'])->name('finance.expenses.update');
+        Route::patch('finance/expenses/{expense}/suggested-category', [ExpenseController::class, 'applySuggestedCategory'])
+            ->name('finance.expenses.apply-suggested-category');
         Route::post('finance/external-transfers', [ExternalTransferController::class, 'store'])->name('finance.external-transfers.store');
         Route::post('finance/external-transfers/{external_transfer}/reconciliations', [TransferReconciliationController::class, 'store'])
             ->name('finance.external-transfers.reconciliations.store');
@@ -246,6 +248,9 @@ Route::prefix('{current_team}')
         Route::get('finance/evidence/{media}', [FinanceEvidenceController::class, 'show'])
             ->withoutScopedBindings()
             ->name('finance.evidence.show');
+        Route::post('finance/evidence/{media}/reverify', [FinanceEvidenceController::class, 'reverify'])
+            ->withoutScopedBindings()
+            ->name('finance.evidence.reverify');
         Route::get('investor-evidence/{media}', [InvestorEvidenceController::class, 'show'])
             ->withoutScopedBindings()
             ->name('investor-evidence.show');
