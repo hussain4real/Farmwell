@@ -546,7 +546,8 @@ class AssistantController extends Controller
     private function streamAgent(StreamableAgentResponse $stream, Team $team, User $user): StreamedResponse
     {
         return response()->stream(function () use ($stream, $team, $user): void {
-            echo ": connected\n\n";
+            ob_implicit_flush(true);
+            echo ": connected\n:".str_repeat(' ', 4096)."\n\n";
             $this->flushStreamOutput();
             $hasVisibleOutput = false;
 
@@ -604,7 +605,7 @@ class AssistantController extends Controller
             $this->emitStreamChunk('[DONE]');
         }, headers: [
             'Cache-Control' => 'no-cache, no-transform',
-            'Content-Type' => 'text/event-stream',
+            'Content-Type' => 'text/event-stream; charset=utf-8',
             'X-Accel-Buffering' => 'no',
         ]);
     }

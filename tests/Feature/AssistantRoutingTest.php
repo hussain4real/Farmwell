@@ -153,7 +153,17 @@ test('web assistant controller passes routed fast model to FarmwellAssistant str
         ]);
 
     $response->assertOk();
-    $response->streamedContent();
+    $response->assertHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    $response->assertHeader('X-Accel-Buffering', 'no');
+    expect((string) $response->headers->get('Cache-Control'))
+        ->toContain('no-cache')
+        ->toContain('no-transform');
+
+    $streamed = $response->streamedContent();
+    expect($streamed)
+        ->toStartWith(': connected'."\n".':'.str_repeat(' ', 4096)."\n\n".'data: ')
+        ->toContain('"type":"text_delta"')
+        ->toContain('"delta":" 12,000."');
 
     FarmwellAssistant::assertPrompted(function (AgentPrompt $prompt): bool {
         return $prompt->model === config('ai.assistant_fast_model');
