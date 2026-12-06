@@ -544,6 +544,9 @@ class AssistantController extends Controller
     private function streamAgent(StreamableAgentResponse $stream, Team $team, User $user): StreamedResponse
     {
         return response()->stream(function () use ($stream, $team, $user): void {
+            echo ": connected\n\n";
+            $this->flushStreamOutput();
+
             try {
                 foreach ($stream as $event) {
                     $data = match (true) {
@@ -590,7 +593,11 @@ class AssistantController extends Controller
     private function emitStreamChunk(string $payload): void
     {
         echo 'data: '.$payload."\n\n";
+        $this->flushStreamOutput();
+    }
 
+    private function flushStreamOutput(): void
+    {
         if (ob_get_level() > 0) {
             ob_flush();
         }
