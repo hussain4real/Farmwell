@@ -4,11 +4,15 @@ use App\Actions\Health\BuildHealthPageData;
 use App\Actions\Health\CreateHealthEvent;
 use App\Actions\Investors\BuildInvestorPageData;
 use App\Actions\Investors\CreateApprovalRequest;
+use App\Ai\Classifiers\AssessApprovalRisk;
 use App\Enums\ApprovalRequestType;
 use App\Enums\ApprovalTriggerType;
 use App\Enums\HealthEventStatus;
 use App\Enums\HealthEventType;
 use App\Enums\TeamRole;
+use App\Jobs\AssessApprovalRiskJob;
+use App\Jobs\AssessHealthEventJob;
+use App\Models\ApprovalRequest;
 use App\Models\Expense;
 use App\Models\ExpenseCategory;
 use App\Models\Farm;
@@ -54,7 +58,7 @@ test('creating an approval request assesses financial risk and exposes aiRiskAss
     Classification::fake([
         [
             'risk_level' => new ScoreAnswer(2.4, [0.02, 0.13, 0.60, 0.25], ['Low', 'Moderate', 'Elevated', 'High'], 0.60),
-            'category_mismatch' => new BooleanAnswer(0.20),
+            'category_mismatch' => new BooleanAnswer(0.85),
             'unusual_description' => new BooleanAnswer(0.88),
             'possible_split_expense' => new BooleanAnswer(0.79),
         ],
@@ -78,7 +82,7 @@ test('creating an approval request assesses financial risk and exposes aiRiskAss
     expect($approvalRequest->ai_risk_assessment)->toMatchArray([
         'risk_level' => 2,
         'risk_label' => 'Elevated',
-        'flags' => ['unusual_description', 'possible_split_expense'],
+        'flags' => ['category_mismatch', 'unusual_description', 'possible_split_expense'],
     ]);
 
     $approvalsData = app(BuildInvestorPageData::class)->approvals($team, $investor);
@@ -148,4 +152,14 @@ test('creating a health event assesses urgency, outbreak risk, and withdrawal ri
         'outbreak_risk' => true,
         'withdrawal_risk' => true,
     ]);
+});
+
+test('approval and health assessment jobs ignore missing records and skip when classification is disabled', function () {
+    AssessApprovalRiskJob::dispatchSync(999_999);
+    AssessHealthEventJob::dispatchSync(999_999);
+
+    config()->set('ai.classification.enabled', false);
+    $approvalRequest = ApprovalRequest::factory()->create();
+    app(AssessApprovalRisk::class)->handle($approvalRequest);
+    expect($approvalRequest->fresh()->ai_risk_assessment)->toBeNull();
 });

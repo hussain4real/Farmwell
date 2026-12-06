@@ -121,10 +121,12 @@ class TriageWhatsappIntake
         $urgentAnswer = $response->answer('is_urgent');
         $followUpAnswer = $response->answer('needs_follow_up');
 
-        $recordType = $recordTypeAnswer instanceof ChoiceAnswer ? $recordTypeAnswer->choice : 'other';
-        $recordTypeConfidence = $recordTypeAnswer instanceof ChoiceAnswer
-            ? round($recordTypeAnswer->probabilityOf($recordType), 4)
-            : null;
+        $recordType = 'other';
+        $recordTypeConfidence = null;
+        if ($recordTypeAnswer instanceof ChoiceAnswer) {
+            $recordType = $recordTypeAnswer->choice;
+            $recordTypeConfidence = round($recordTypeAnswer->probabilityOf($recordType), 4);
+        }
 
         $suggestedFarmId = null;
         $suggestedFarmConfidence = null;

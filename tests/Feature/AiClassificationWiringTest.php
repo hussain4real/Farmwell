@@ -4,9 +4,14 @@ use App\Actions\Ai\CalculateAiUsageCost;
 use App\Ai\ClassificationRunner;
 use App\Enums\AiUsageFeature;
 use App\Models\AiUsageEvent;
+use App\Models\Expense;
+use App\Models\ExpenseCategory;
+use App\Models\Farm;
 use App\Models\Team;
 use App\Models\User;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Ai\Classification;
 use Laravel\Ai\Classification\Boolean;
 use Laravel\Ai\Enums\Lab;
@@ -109,4 +114,33 @@ test('cost calculator provides fallback pricing for gemini-decision-1 and leaves
     $unknownCost = $calculator->calculate('gemini', 'unknown-custom-model', 500_000, 0);
     expect($unknownCost['pricing_status'])->toBe('unpriced')
         ->and($unknownCost['cost_microdollars'])->toBe(0);
+});
+
+test('imageAttachmentFor returns null when file is missing on disk and direct classification uses default context', function () {
+    Storage::fake('farmwell_private');
+
+    $team = Team::factory()->create();
+    $farm = Farm::factory()->create(['team_id' => $team->id]);
+    $category = ExpenseCategory::factory()->create(['team_id' => $team->id]);
+    $expense = Expense::factory()->create([
+        'team_id' => $team->id,
+        'farm_id' => $farm->id,
+        'expense_category_id' => $category->id,
+    ]);
+
+    $missingMedia = $expense->addMedia(UploadedFile::fake()->image('missing.png', 20, 20))
+        ->toMediaCollection(Expense::ReceiptsCollection, 'farmwell_private');
+    Storage::disk('farmwell_private')->delete($missingMedia->getPathRelativeToRoot());
+
+    expect(ClassificationRunner::imageAttachmentFor($missingMedia))->toBeNull();
+
+    Classification::fake([
+        ['ok' => new BooleanAnswer(0.8)],
+    ]);
+
+    Classification::of('Direct check')->question('ok', new Boolean('Ok?'))->classify();
+
+    $event = AiUsageEvent::query()->sole();
+    expect($event->feature)->toBe(AiUsageFeature::Other)
+        ->and($event->agent_class)->toBe(Classification::class);
 });

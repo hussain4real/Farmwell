@@ -1,4 +1,8 @@
-import type { Evidence, EvidenceVerification, FarmOption } from './farm-operations';
+import type {
+    Evidence,
+    EvidenceVerification,
+    FarmOption,
+} from './farm-operations';
 import type { RoleOption, TeamPermissions } from './teams';
 
 export type InvestorUser = {

@@ -116,6 +116,14 @@ test('write requests and attachments force flagship model even if complexity loo
     expect($attachmentDecision->tier)->toBe('flagship')
         ->and($attachmentDecision->model)->toBe(config('ai.assistant_model'))
         ->and($attachmentDecision->readOnly)->toBeFalse();
+
+    $blankDecision = app(RouteAssistantTurn::class)->handle(
+        team: $team,
+        user: $user,
+        message: '   ',
+    );
+    expect($blankDecision->tier)->toBe('flagship')
+        ->and($blankDecision->domains)->toBeNull();
 });
 
 test('web assistant controller passes routed fast model to FarmwellAssistant stream', function () {

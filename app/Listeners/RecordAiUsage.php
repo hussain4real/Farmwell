@@ -64,27 +64,18 @@ class RecordAiUsage
 
     public function handleStarting(PromptingAgent $event): void
     {
-        if (count($this->startedAt) >= 200) {
-            array_shift($this->startedAt);
-        }
-
-        $this->startedAt[$event->invocationId] = hrtime(true);
+        $this->markInvocationStarted($event->invocationId);
     }
 
     public function handleClassificationStarting(Classifying $event): void
     {
-        if (count($this->startedAt) >= 200) {
-            array_shift($this->startedAt);
-        }
-
-        $this->startedAt[$event->invocationId] = hrtime(true);
+        $this->markInvocationStarted($event->invocationId);
     }
 
     public function handleCompleted(AgentPrompted $event): void
     {
-        $durationMs = $this->consumeDurationMs($event->invocationId);
-
-        try {
+        $this->safelyRecord(function () use ($event): void {
+            $durationMs = $this->consumeDurationMs($event->invocationId);
             $agent = $event->prompt->agent;
             $context = $agent instanceof HasUsageContext
                 ? $agent->usageContext()
@@ -156,16 +147,13 @@ class RecordAiUsage
                     'occurred_at' => now(),
                 ],
             );
-        } catch (Throwable $exception) {
-            report($exception);
-        }
+        });
     }
 
     public function handleFailed(AgentFailed $event): void
     {
-        $durationMs = $this->consumeDurationMs($event->invocationId);
-
-        try {
+        $this->safelyRecord(function () use ($event): void {
+            $durationMs = $this->consumeDurationMs($event->invocationId);
             $agent = $event->prompt->agent;
             $context = $agent instanceof HasUsageContext
                 ? $agent->usageContext()
@@ -207,16 +195,13 @@ class RecordAiUsage
                     'occurred_at' => now(),
                 ],
             );
-        } catch (Throwable $exception) {
-            report($exception);
-        }
+        });
     }
 
     public function handleClassificationCompleted(Classified $event): void
     {
-        $durationMs = $this->consumeDurationMs($event->invocationId);
-
-        try {
+        $this->safelyRecord(function () use ($event): void {
+            $durationMs = $this->consumeDurationMs($event->invocationId);
             $context = $this->currentClassificationContext();
             $response = $event->response;
             $provider = $this->calculator->normalizeProvider(
@@ -279,16 +264,13 @@ class RecordAiUsage
                     'occurred_at' => now(),
                 ],
             );
-        } catch (Throwable $exception) {
-            report($exception);
-        }
+        });
     }
 
     public function handleClassificationFailed(ClassificationFailed $event): void
     {
-        $durationMs = $this->consumeDurationMs($event->invocationId);
-
-        try {
+        $this->safelyRecord(function () use ($event): void {
+            $durationMs = $this->consumeDurationMs($event->invocationId);
             $context = $this->currentClassificationContext();
             $provider = $this->calculator->normalizeProvider($event->provider->name());
 
@@ -325,6 +307,22 @@ class RecordAiUsage
                     'occurred_at' => now(),
                 ],
             );
+        });
+    }
+
+    private function markInvocationStarted(string $invocationId): void
+    {
+        if (count($this->startedAt) >= 200) {
+            array_shift($this->startedAt);
+        }
+
+        $this->startedAt[$invocationId] = hrtime(true);
+    }
+
+    private function safelyRecord(callable $callback): void
+    {
+        try {
+            $callback();
         } catch (Throwable $exception) {
             report($exception);
         }

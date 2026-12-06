@@ -2,12 +2,15 @@
 
 use App\Actions\FarmOperations\BuildFarmOperationsPageData;
 use App\Actions\FarmOperations\CreateWhatsappIntake;
+use App\Ai\Classifiers\TriageWhatsappIntake;
 use App\Enums\ProductionCycleStatus;
 use App\Enums\TeamRole;
+use App\Jobs\TriageWhatsappIntakeJob;
 use App\Models\Farm;
 use App\Models\ProductionCycle;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\WhatsappIntake;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
@@ -98,4 +101,13 @@ test('creating a whatsapp intake runs triage, stores ai_triage, and auto-fills h
         'record_type' => 'health_event',
         'is_urgent' => true,
     ]);
+});
+
+test('triage skips missing jobs and leaves ai_triage null when classification is disabled', function () {
+    TriageWhatsappIntakeJob::dispatchSync(999_999);
+
+    config()->set('ai.classification.enabled', false);
+    $disabledIntake = WhatsappIntake::factory()->create();
+    app(TriageWhatsappIntake::class)->handle($disabledIntake);
+    expect($disabledIntake->fresh()->ai_triage)->toBeNull();
 });

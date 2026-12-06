@@ -186,9 +186,7 @@ watch(whatsappFarmId, () => {
                             v-if="intake.aiTriage?.record_type"
                             variant="outline"
                         >
-                            {{
-                                intake.aiTriage.record_type.replace(/_/g, ' ')
-                            }}
+                            {{ intake.aiTriage.record_type.replace(/_/g, ' ') }}
                         </Badge>
                         <Badge
                             v-if="intake.aiTriage?.needs_follow_up"

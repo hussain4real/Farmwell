@@ -1,13 +1,20 @@
 <?php
 
+use App\Actions\FarmOperations\AttachEvidence;
 use App\Actions\Finance\AttachFinanceEvidence;
 use App\Actions\Finance\BuildFinancePageData;
+use App\Actions\Harvests\AttachHarvestEvidence;
+use App\Ai\Classifiers\VerifyEvidenceMedia;
 use App\Enums\TeamRole;
 use App\Jobs\VerifyEvidenceMediaJob;
 use App\Models\AuditEvent;
 use App\Models\Expense;
 use App\Models\ExpenseCategory;
+use App\Models\ExternalTransfer;
 use App\Models\Farm;
+use App\Models\FarmActivity;
+use App\Models\FundingPhase;
+use App\Models\HarvestRecord;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
@@ -19,6 +26,7 @@ use Laravel\Ai\Prompts\ClassificationPrompt;
 use Laravel\Ai\Responses\Data\BooleanAnswer;
 use Laravel\Ai\Responses\Data\ChoiceAnswer;
 use Laravel\Ai\Responses\Data\ScoreAnswer;
+use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 beforeEach(function () {
     $this->withoutVite();
@@ -146,16 +154,30 @@ test('authorized finance managers can apply suggested expense category and clear
                 0.90,
             ),
         ],
+        [
+            'is_legible' => new BooleanAnswer(0.95),
+            'is_relevant_proof' => new BooleanAnswer(0.95),
+            'matches_record' => new BooleanAnswer(0.92),
+            'audit_readiness' => new ScoreAnswer(2.9, [0.01, 0.04, 0.25, 0.70], ['Unusable', 'Incomplete', 'Acceptable', 'Audit-ready'], 0.70),
+            'suggested_category_id' => new ChoiceAnswer(
+                'category_'.$feedCategory->id,
+                ['category_'.$feedCategory->id => 0.90, 'category_'.$fuelCategory->id => 0.10],
+                0.90,
+            ),
+        ],
     ]);
 
     app(AttachFinanceEvidence::class)->handle(
         model: $expense,
-        files: [UploadedFile::fake()->image('receipt.png', 100, 100)],
+        files: [
+            UploadedFile::fake()->image('receipt.png', 100, 100),
+            UploadedFile::fake()->image('receipt-2.png', 100, 100),
+        ],
         collection: Expense::ReceiptsCollection,
         uploader: $owner,
     );
 
-    $media = $expense->getMedia(Expense::ReceiptsCollection)->firstOrFail();
+    $media = $expense->getMedia(Expense::ReceiptsCollection)->firstWhere('file_name', 'receipt.png');
 
     $this->actingAs($operator)
         ->patch(route('finance.expenses.apply-suggested-category', [$team, $expense]), [
@@ -240,4 +262,51 @@ test('authorized finance managers can re-verify image evidence and pdf re-verifi
         ->assertRedirect();
 
     Queue::assertPushed(VerifyEvidenceMediaJob::class, 2);
+});
+
+test('evidence verification handles transfers, funding phases, activities, harvests, missing jobs, and disabled runs', function () {
+    $team = Team::factory()->create();
+    $farm = Farm::factory()->create(['team_id' => $team->id]);
+    $user = User::factory()->create();
+
+    $transfer = ExternalTransfer::factory()->create(['team_id' => $team->id, 'farm_id' => $farm->id]);
+    $phase = FundingPhase::factory()->create(['team_id' => $team->id, 'farm_id' => $farm->id]);
+    $activity = FarmActivity::factory()->create(['team_id' => $team->id, 'farm_id' => $farm->id]);
+    $harvest = HarvestRecord::factory()->create(['team_id' => $team->id, 'farm_id' => $farm->id]);
+
+    Classification::fake(fn () => [
+        'is_legible' => new BooleanAnswer(0.95),
+        'is_relevant_proof' => new BooleanAnswer(0.95),
+        'matches_record' => new BooleanAnswer(0.95),
+        'audit_readiness' => new ScoreAnswer(2.9, [0.01, 0.04, 0.25, 0.70], ['Unusable', 'Incomplete', 'Acceptable', 'Audit-ready'], 0.70),
+    ]);
+
+    app(AttachFinanceEvidence::class)->handle($transfer, [UploadedFile::fake()->image('transfer.png', 50, 50)], ExternalTransfer::ProofCollection, $user);
+    app(AttachFinanceEvidence::class)->handle($phase, [UploadedFile::fake()->image('phase.png', 50, 50)], FundingPhase::EvidenceCollection, $user);
+    app(AttachEvidence::class)->handle($activity, [UploadedFile::fake()->image('activity.png', 50, 50)], $user, 'Field photo');
+    app(AttachHarvestEvidence::class)->handle($harvest, [UploadedFile::fake()->image('harvest.png', 50, 50)], HarvestRecord::EvidenceCollection, $user);
+
+    $genericMedia = $transfer->getMedia(ExternalTransfer::ProofCollection)->firstOrFail();
+    $genericMedia->setRelation('model', $user);
+    app(VerifyEvidenceMedia::class)->handle($genericMedia);
+    expect($genericMedia->fresh()->getCustomProperty('ai_verification')['status'])->toBe('verified');
+
+    VerifyEvidenceMediaJob::dispatchSync(999_999);
+    expect(Media::query()->find(999_999))->toBeNull();
+
+    $pdfMedia = new Media(['disk' => 'farmwell_private', 'mime_type' => 'application/pdf', 'file_name' => 'doc.pdf']);
+    app(VerifyEvidenceMedia::class)->handle($pdfMedia);
+    expect($pdfMedia->getCustomProperty('ai_verification'))->toBeNull();
+});
+
+test('evidence verification skips saving when classification is disabled', function () {
+    $team = Team::factory()->create();
+    $farm = Farm::factory()->create(['team_id' => $team->id]);
+    $user = User::factory()->create();
+    $transfer = ExternalTransfer::factory()->create(['team_id' => $team->id, 'farm_id' => $farm->id]);
+
+    config()->set('ai.classification.enabled', false);
+    app(AttachFinanceEvidence::class)->handle($transfer, [UploadedFile::fake()->image('disabled.png', 50, 50)], ExternalTransfer::ProofCollection, $user);
+    $disabledMedia = $transfer->getMedia(ExternalTransfer::ProofCollection)->firstWhere('file_name', 'disabled.png');
+    expect($disabledMedia->getCustomProperty('ai_verification'))->toBeNull();
 });

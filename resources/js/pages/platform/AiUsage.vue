@@ -818,14 +818,10 @@ const lastSyncedText = computed(() => {
                                 }}%)
                             </span>
                         </div>
-                        <p
-                            class="mt-1.5 text-muted-foreground tabular-nums"
-                        >
+                        <p class="mt-1.5 text-muted-foreground tabular-nums">
                             Avg latency:
                             {{
-                                formatDurationMs(
-                                    modelRouting.fastAvgDurationMs,
-                                )
+                                formatDurationMs(modelRouting.fastAvgDurationMs)
                             }}
                             · Avg tokens:
                             {{ formatTokenCount(modelRouting.fastAvgTokens) }}
@@ -849,9 +845,7 @@ const lastSyncedText = computed(() => {
                                 }}%)
                             </span>
                         </div>
-                        <p
-                            class="mt-1.5 text-muted-foreground tabular-nums"
-                        >
+                        <p class="mt-1.5 text-muted-foreground tabular-nums">
                             Avg latency:
                             {{
                                 formatDurationMs(
