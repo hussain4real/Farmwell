@@ -6,6 +6,8 @@ use App\Ai\Classifiers\RouteAssistantTurn;
 use App\Ai\Data\AssistantRoutingDecision;
 use App\Ai\Tools\AskUserInputTool;
 use App\Ai\Tools\GetFinanceSummaryTool;
+use App\Ai\Tools\GetInvestorSummaryTool;
+use App\Ai\Tools\ListPendingApprovalsTool;
 use App\Ai\Tools\QueryWorkspaceTool;
 use App\Ai\Tools\RecordDailyLogTool;
 use App\Ai\Tools\RecordExpenseTool;
@@ -304,8 +306,10 @@ test('assistant sets thinking_level provider options for Gemini tiers and skips 
         ->and($fastAssistant->providerOptions(Lab::OpenAI))->toBe([]);
 
     $toolClasses = collect($fastAssistant->tools())->map(fn (object $tool): string => $tool::class)->all();
-    expect($toolClasses)->not->toContain(QueryWorkspaceTool::class)
-        ->and($toolClasses)->not->toContain(AskUserInputTool::class);
+    expect($toolClasses)->not->toContain(AskUserInputTool::class)
+        ->and($toolClasses)->toContain(GetInvestorSummaryTool::class)
+        ->and($toolClasses)->toContain(ListPendingApprovalsTool::class)
+        ->and($toolClasses)->toContain(QueryWorkspaceTool::class);
 
     $flagshipDecision = new AssistantRoutingDecision(
         model: 'gemini-4-hydrogen',
@@ -321,4 +325,30 @@ test('assistant sets thinking_level provider options for Gemini tiers and skips 
 
     expect($flagshipAssistant->providerOptions(Lab::Gemini))->toBe(['thinking_level' => 'medium'])
         ->and($defaultAssistant->providerOptions('gemini'))->toBe(['thinking_level' => 'medium']);
+});
+
+test('web assistant stream emits error fallback when provider returns no visible output', function () {
+    [$team, $user] = createAssistantUser();
+
+    Classification::fake([
+        [
+            'primary_domain' => new ChoiceAnswer('inventory', ['inventory' => 0.90, 'general' => 0.10], 0.90),
+            'is_write_request' => new BooleanAnswer(0.05),
+            'complexity' => new ChoiceAnswer('simple', ['simple' => 0.91, 'complex' => 0.09], 0.91),
+            'is_prompt_injection' => new BooleanAnswer(0.01),
+            'is_out_of_scope' => new BooleanAnswer(0.01),
+        ],
+    ]);
+
+    FarmwellAssistant::fake(['']);
+
+    $response = $this->actingAs($user)
+        ->post(route('assistant.messages.store', $team), [
+            'message' => 'What stock items are currently low?',
+        ]);
+
+    $response->assertOk();
+    expect($response->streamedContent())
+        ->toContain('"type":"error"')
+        ->toContain('The assistant did not return a response. Please try again.');
 });
