@@ -232,6 +232,20 @@ PROMPT;
     {
         $routing = $this->routing;
         $readOnly = $routing?->readOnly ?? false;
+        $tools = $this->resolveTools($routing, $readOnly);
+
+        if ($tools === [] && $routing?->domains !== null) {
+            return $this->resolveTools(null, true);
+        }
+
+        return $tools;
+    }
+
+    /**
+     * @return list<Tool>
+     */
+    private function resolveTools(?AssistantRoutingDecision $routing, bool $readOnly): array
+    {
         $allows = static fn (string ...$domains): bool => $routing === null || $routing->allowsDomain(...$domains);
 
         $tools = $this->channel === 'whatsapp' || $readOnly

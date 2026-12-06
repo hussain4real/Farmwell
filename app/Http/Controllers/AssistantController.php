@@ -33,7 +33,9 @@ use Laravel\Ai\Models\Conversation;
 use Laravel\Ai\Models\ConversationMessage;
 use Laravel\Ai\Responses\StreamableAgentResponse;
 use Laravel\Ai\Storage\DatabaseConversationStore;
+use Laravel\Ai\Streaming\Events\TextDelta;
 use Laravel\Ai\Streaming\Events\ToolApprovalRequest;
+use Laravel\Ai\Streaming\Events\ToolCall;
 use Laravel\Ai\Streaming\Events\ToolResult;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
@@ -546,9 +548,19 @@ class AssistantController extends Controller
         return response()->stream(function () use ($stream, $team, $user): void {
             echo ": connected\n\n";
             $this->flushStreamOutput();
+            $hasVisibleOutput = false;
 
             try {
                 foreach ($stream as $event) {
+                    if (
+                        ($event instanceof TextDelta && trim($event->delta) !== '')
+                        || $event instanceof ToolCall
+                        || $event instanceof ToolResult
+                        || $event instanceof ToolApprovalRequest
+                    ) {
+                        $hasVisibleOutput = true;
+                    }
+
                     $data = match (true) {
                         $event instanceof ToolApprovalRequest => json_encode([
                             ...$event->toArray(),
@@ -559,6 +571,13 @@ class AssistantController extends Controller
                     };
 
                     $this->emitStreamChunk($data);
+                }
+
+                if (! $hasVisibleOutput) {
+                    $this->emitStreamChunk(json_encode([
+                        'type' => 'error',
+                        'message' => __('The assistant did not return a response. Please try again.'),
+                    ], JSON_THROW_ON_ERROR));
                 }
 
                 if ($stream->conversationId !== null) {
