@@ -156,7 +156,7 @@ class WorkspaceToolCatalog
         } elseif (isset($queries['workspace_team']) && $user->can('cancelInvitation', $team)) {
             $queries['workspace_team'][3][] = 'invitations';
         }
-        $tools = [new QueryWorkspaceTool($team, $user, $queries)];
+        $tools = $queries === [] ? [] : [new QueryWorkspaceTool($team, $user, $queries)];
 
         if ($readOnly) {
             return $tools;
