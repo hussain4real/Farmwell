@@ -69,6 +69,7 @@ class BuildAiUsageAnalytics
                 'cost_microdollars',
                 'pricing_status',
                 'duration_ms',
+                'metadata',
                 'occurred_at',
             ]);
 
@@ -158,6 +159,7 @@ class BuildAiUsageAnalytics
             'byModel' => $this->buildByModel($events, $priceMap),
             'byUser' => $this->buildByUser($events),
             'byWorkspace' => $this->buildByWorkspace($events),
+            'modelRouting' => $this->buildModelRouting($events),
             'recentCalls' => $recentCalls,
             'filterOptions' => [
                 'workspaces' => Team::query()->orderBy('name')->get(['id', 'name', 'slug'])->map(static fn (Team $team): array => [
@@ -179,6 +181,8 @@ class BuildAiUsageAnalytics
                 'unpricedModels' => $unpricedModels,
                 'activeModels' => [
                     'assistant' => (string) (config('ai.assistant_model') ?: 'gemini-4-hydrogen'),
+                    'assistantFast' => (string) (config('ai.assistant_fast_model') ?: 'gemini-3.8-flash'),
+                    'classification' => (string) (config('ai.classification.model') ?: 'gemini-decision-1'),
                     'summary' => (string) (config('ai.summary_model') ?: 'gemini-4-hydrogen'),
                 ],
             ],
@@ -586,6 +590,75 @@ class BuildAiUsageAnalytics
             ->sortByDesc('costMicrodollars')
             ->values()
             ->all();
+    }
+
+    /**
+     * Summarize assistant model routing (fast vs flagship), tool scoping, and Decisions API router overhead.
+     *
+     * @param  Collection<int, AiUsageEvent>  $events
+     * @return array<string, mixed>
+     */
+    private function buildModelRouting(Collection $events): array
+    {
+        $routedAssistant = $events->filter(
+            static fn (AiUsageEvent $event): bool => $event->feature === AiUsageFeature::Assistant
+                && is_string($event->metadata['routing_tier'] ?? null),
+        );
+
+        $fastGroup = $routedAssistant->filter(
+            static fn (AiUsageEvent $event): bool => ($event->metadata['routing_tier'] ?? null) === 'fast',
+        );
+        $flagshipGroup = $routedAssistant->filter(
+            static fn (AiUsageEvent $event): bool => ($event->metadata['routing_tier'] ?? null) === 'flagship',
+        );
+        $routerGroup = $events->filter(
+            static fn (AiUsageEvent $event): bool => $event->feature === AiUsageFeature::AssistantRouting,
+        );
+
+        $routedCalls = $routedAssistant->count();
+        $fastCalls = $fastGroup->count();
+        $flagshipCalls = $flagshipGroup->count();
+
+        $readOnlyScopedCalls = $routedAssistant->filter(
+            static fn (AiUsageEvent $event): bool => ($event->metadata['read_only'] ?? false) === true,
+        )->count();
+        $domainScopedCalls = $routedAssistant->filter(static function (AiUsageEvent $event): bool {
+            $domains = $event->metadata['routed_domains'] ?? null;
+
+            return is_array($domains) && $domains !== [] && $domains !== ['all'];
+        })->count();
+
+        $avgLatency = static function (Collection $group): ?int {
+            $latencies = $group->pluck('duration_ms')->filter(static fn (mixed $value): bool => is_int($value));
+
+            return $latencies->isNotEmpty() ? (int) round($latencies->avg()) : null;
+        };
+
+        $routerCalls = $routerGroup->count();
+
+        return [
+            'routedCalls' => $routedCalls,
+            'fastCalls' => $fastCalls,
+            'fastSharePercent' => $routedCalls > 0 ? round(($fastCalls / $routedCalls) * 100, 1) : 0.0,
+            'fastAvgDurationMs' => $avgLatency($fastGroup),
+            'fastAvgTokens' => $fastCalls > 0 ? (int) round($fastGroup->sum('total_tokens') / $fastCalls) : 0,
+            'fastCostMicrodollars' => (int) $fastGroup->sum('cost_microdollars'),
+            'flagshipCalls' => $flagshipCalls,
+            'flagshipSharePercent' => $routedCalls > 0 ? round(($flagshipCalls / $routedCalls) * 100, 1) : 0.0,
+            'flagshipAvgDurationMs' => $avgLatency($flagshipGroup),
+            'flagshipAvgTokens' => $flagshipCalls > 0 ? (int) round($flagshipGroup->sum('total_tokens') / $flagshipCalls) : 0,
+            'flagshipCostMicrodollars' => (int) $flagshipGroup->sum('cost_microdollars'),
+            'readOnlyScopedCalls' => $readOnlyScopedCalls,
+            'domainScopedCalls' => $domainScopedCalls,
+            'routerCalls' => $routerCalls,
+            'routerAvgDurationMs' => $avgLatency($routerGroup),
+            'routerCostMicrodollars' => (int) $routerGroup->sum('cost_microdollars'),
+            'models' => [
+                'fast' => (string) (config('ai.assistant_fast_model') ?: 'gemini-3.8-flash'),
+                'flagship' => (string) (config('ai.assistant_model') ?: 'gemini-4-hydrogen'),
+                'classifier' => (string) (config('ai.classification.model') ?: 'gemini-decision-1'),
+            ],
+        ];
     }
 
     private function sanitizeCsvCell(string $value): string

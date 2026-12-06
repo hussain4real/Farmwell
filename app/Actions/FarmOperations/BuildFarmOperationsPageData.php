@@ -703,6 +703,7 @@ class BuildFarmOperationsPageData
             'normalizedInvestorSafeSummary' => $intake->normalized_investor_safe_summary,
             'reviewStatus' => $intake->review_status->value,
             'reviewStatusLabel' => $intake->review_status->label(),
+            'aiTriage' => $intake->ai_triage,
             'importedBy' => $intake->importedBy?->name,
             'evidence' => $intake->media->map(fn (Media $media) => $this->mediaPayload($media, $team)),
         ];
@@ -724,6 +725,7 @@ class BuildFarmOperationsPageData
             'caption' => $media->getCustomProperty('caption'),
             'visibility' => $media->getCustomProperty('visibility', 'private'),
             'capturedOn' => $media->getCustomProperty('captured_on'),
+            'aiVerification' => $media->getCustomProperty('ai_verification'),
             'downloadUrl' => route('farm-evidence.show', [$team, $media]),
             'thumbnailUrl' => $isPhoto ? route('farm-evidence.show', [$team, $media, 'thumb' => 1]) : null,
             'previewUrl' => $isPhoto ? route('farm-evidence.show', [$team, $media, 'preview' => 1]) : null,

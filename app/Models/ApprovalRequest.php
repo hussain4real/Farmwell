@@ -27,6 +27,7 @@ use Illuminate\Support\Carbon;
  * @property string $currency
  * @property Carbon $requested_at
  * @property Carbon|null $decided_at
+ * @property array<string, mixed>|null $ai_risk_assessment
  * @property-read InvestorAgreement $investorAgreement
  */
 class ApprovalRequest extends Model
@@ -59,6 +60,7 @@ class ApprovalRequest extends Model
         'decision_comment',
         'requested_at',
         'decided_at',
+        'ai_risk_assessment',
     ];
 
     /**
@@ -148,6 +150,7 @@ class ApprovalRequest extends Model
             'approved_amount_minor' => 'integer',
             'requested_at' => 'datetime',
             'decided_at' => 'datetime',
+            'ai_risk_assessment' => 'array',
         ];
     }
 }

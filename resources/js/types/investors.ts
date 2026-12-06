@@ -1,4 +1,4 @@
-import type { Evidence, FarmOption } from './farm-operations';
+import type { Evidence, EvidenceVerification, FarmOption } from './farm-operations';
 import type { RoleOption, TeamPermissions } from './teams';
 
 export type InvestorUser = {
@@ -138,6 +138,14 @@ export type InvestorApprovalSettings = {
     expenseThreshold: string;
 };
 
+export type InvestorApprovalRiskAssessment = {
+    risk_level: number;
+    risk_label: 'Low' | 'Moderate' | 'Elevated' | 'High';
+    risk_score: number | null;
+    flags: string[];
+    assessed_at: string;
+};
+
 export type InvestorApprovalRequest = {
     id: number;
     investorAgreementId: number;
@@ -157,9 +165,15 @@ export type InvestorApprovalRequest = {
     expenseDescription: string | null;
     milestone: string | null;
     expectedOn: string | null;
-    milestoneEvidence: { id: number; fileName: string; downloadUrl: string }[];
+    milestoneEvidence: {
+        id: number;
+        fileName: string;
+        downloadUrl: string;
+        aiVerification?: EvidenceVerification | null;
+    }[];
     requesterComment: string | null;
     decisionComment: string | null;
+    aiRiskAssessment?: InvestorApprovalRiskAssessment | null;
     reviewToken: string | null;
     editableFundingPhaseId: number | null;
     canReplyToClarification: boolean;

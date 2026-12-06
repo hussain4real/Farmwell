@@ -395,6 +395,50 @@ watch(expenseCycleId, () => {
                             compact
                             dialog-title="Expense receipts"
                         />
+                        <div
+                            v-if="
+                                expense.receipts?.some(
+                                    (file) => file.aiVerification,
+                                )
+                            "
+                            class="flex flex-wrap gap-1.5"
+                        >
+                            <template
+                                v-for="file in expense.receipts"
+                                :key="`verify-${file.id}`"
+                            >
+                                <Badge
+                                    v-if="file.aiVerification"
+                                    :variant="
+                                        file.aiVerification.status === 'flagged'
+                                            ? 'destructive'
+                                            : file.aiVerification.status ===
+                                                'needs_review'
+                                              ? 'secondary'
+                                              : 'outline'
+                                    "
+                                >
+                                    {{ file.fileName }}:
+                                    {{
+                                        file.aiVerification
+                                            .audit_readiness_label
+                                    }}
+                                    <span
+                                        v-if="
+                                            file.aiVerification
+                                                .category_mismatch &&
+                                            file.aiVerification
+                                                .suggested_category_name
+                                        "
+                                    >
+                                        · Check category ({{
+                                            file.aiVerification
+                                                .suggested_category_name
+                                        }})
+                                    </span>
+                                </Badge>
+                            </template>
+                        </div>
                         <Button
                             v-if="
                                 permissions.canManageFinance &&

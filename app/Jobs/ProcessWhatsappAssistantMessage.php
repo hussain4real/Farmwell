@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Agents\SuggestAssistantFollowUps;
+use App\Ai\Classifiers\RouteAssistantTurn;
 use App\Ai\PresentPendingApprovals;
 use App\Models\Membership;
 use App\Models\Team;
@@ -555,9 +556,17 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             }
         }
 
-        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
+        $routing = app(RouteAssistantTurn::class)->handle(
+            team: $team,
+            user: $user,
+            message: $text,
+            channel: 'whatsapp',
+            hasAttachments: $attachments !== [],
+        );
+
+        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id, routing: $routing))
             ->continueOrStart($session->conversation_id, as: $membership)
-            ->prompt($text, attachments: $attachments, model: $this->assistantModel(), timeout: 65);
+            ->prompt($text, attachments: $attachments, model: $routing->model ?? $this->assistantModel(), timeout: 65);
 
         if (is_string($response->conversationId) && $response->conversationId !== '') {
             $session->update(['conversation_id' => $response->conversationId]);

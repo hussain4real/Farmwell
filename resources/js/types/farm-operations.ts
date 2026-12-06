@@ -99,6 +99,20 @@ export type FarmInvestorAgreement = {
     productionCycleId: number | null;
 };
 
+export type EvidenceVerification = {
+    status: 'verified' | 'needs_review' | 'flagged';
+    is_legible: boolean;
+    is_relevant_proof: boolean;
+    matches_record: boolean;
+    audit_readiness_level: number;
+    audit_readiness_label: string;
+    audit_readiness_score: number | null;
+    suggested_category_id: number | null;
+    suggested_category_name: string | null;
+    category_mismatch: boolean;
+    verified_at: string;
+};
+
 export type Evidence = {
     id: number;
     name: string;
@@ -108,6 +122,7 @@ export type Evidence = {
     caption: string | null;
     visibility: string;
     capturedOn: string | null;
+    aiVerification?: EvidenceVerification | null;
     downloadUrl: string;
     thumbnailUrl?: string | null;
     previewUrl?: string | null;
@@ -157,6 +172,20 @@ export type FarmTask = {
     investorVisible: boolean;
 };
 
+export type WhatsappIntakeTriage = {
+    record_type: string;
+    record_type_confidence: number | null;
+    suggested_farm_id: number | null;
+    suggested_farm_confidence: number | null;
+    suggested_cycle_id: number | null;
+    suggested_cycle_confidence: number | null;
+    is_urgent: boolean;
+    urgent_probability: number | null;
+    needs_follow_up: boolean;
+    follow_up_probability: number | null;
+    triaged_at: string;
+};
+
 export type WhatsappIntake = {
     id: number;
     farmId: number | null;
@@ -175,6 +204,7 @@ export type WhatsappIntake = {
     normalizedInvestorSafeSummary: string | null;
     reviewStatus: string;
     reviewStatusLabel: string;
+    aiTriage: WhatsappIntakeTriage | null;
     importedBy: string | null;
     evidence: Evidence[];
 };

@@ -342,6 +342,20 @@ function decisionOptionsFor(request: InvestorApprovalRequest): Array<{
                                 <Badge variant="outline">
                                     {{ request.triggerTypeLabel }}
                                 </Badge>
+                                <Badge
+                                    v-if="
+                                        request.aiRiskAssessment &&
+                                        request.aiRiskAssessment.risk_level >= 1
+                                    "
+                                    :variant="
+                                        request.aiRiskAssessment.risk_level >= 2
+                                            ? 'destructive'
+                                            : 'secondary'
+                                    "
+                                >
+                                    Risk:
+                                    {{ request.aiRiskAssessment.risk_label }}
+                                </Badge>
                             </div>
                             <p class="text-xs text-muted-foreground">
                                 {{ request.agreementTitle }}
@@ -451,6 +465,20 @@ function decisionOptionsFor(request: InvestorApprovalRequest): Array<{
                         >
                             <Paperclip class="size-3.5" aria-hidden="true" />
                             {{ file.fileName }}
+                            <span
+                                v-if="file.aiVerification"
+                                class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                :class="
+                                    file.aiVerification.status === 'flagged'
+                                        ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200'
+                                        : file.aiVerification.status ===
+                                            'needs_review'
+                                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
+                                "
+                            >
+                                {{ file.aiVerification.audit_readiness_label }}
+                            </span>
                         </a>
                     </div>
 
