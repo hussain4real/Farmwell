@@ -5,6 +5,7 @@ namespace App\Actions\Health;
 use App\Actions\Audit\RecordAuditEvent;
 use App\Actions\Finance\ResolveTeamFinanceCurrency;
 use App\Enums\HealthEventStatus;
+use App\Jobs\AssessHealthEventJob;
 use App\Models\HealthEvent;
 use App\Models\Team;
 use App\Models\User;
@@ -52,6 +53,8 @@ class CreateHealthEvent
                     'status' => $event->status->value,
                 ],
             );
+
+            AssessHealthEventJob::dispatch($event->id)->afterCommit();
 
             return $event;
         });

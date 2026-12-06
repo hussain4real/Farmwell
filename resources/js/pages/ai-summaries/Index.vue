@@ -20,12 +20,20 @@ import {
 } from '@/routes/ai-summaries';
 import type { Team } from '@/types';
 
+type GuardrailReport = {
+    passed: boolean;
+    flags: string[];
+    scores: Record<string, number>;
+    checked_at: string;
+};
+
 type Summary = {
     id: number;
     status:
         'queued' | 'draft' | 'approved' | 'rejected' | 'failed' | 'published';
     type: string;
     publication_current: boolean;
+    guardrail_report: GuardrailReport | null;
     source_snapshot:
         | {
               id: number;
@@ -94,6 +102,12 @@ const typeLabels: Record<string, string> = {
     weekly: 'Weekly summary',
     risk_decision: 'Risks and decisions',
     intake_cleanup: 'Intake cleanup',
+};
+const guardrailLabels: Record<string, string> = {
+    contains_financial_promises: 'Financial promise',
+    claims_approval_or_publication: 'Claims approval',
+    contains_ungrounded_numbers: 'Ungrounded numbers',
+    leaks_internal_notes: 'Internal notes exposed',
 };
 const page = usePage();
 const currentTeam = computed(() => page.props.currentTeam);
@@ -338,9 +352,44 @@ defineOptions({
                                 {{ summary.created_at }}
                             </p>
                         </div>
-                        <Badge variant="secondary" class="capitalize">{{
-                            summary.status
-                        }}</Badge>
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <Badge
+                                v-if="
+                                    summary.guardrail_report &&
+                                    !summary.guardrail_report.passed
+                                "
+                                variant="destructive"
+                            >
+                                Guardrail warning
+                            </Badge>
+                            <Badge
+                                v-else-if="summary.guardrail_report?.passed"
+                                variant="outline"
+                            >
+                                Guardrails passed
+                            </Badge>
+                            <Badge variant="secondary" class="capitalize">{{
+                                summary.status
+                            }}</Badge>
+                        </div>
+                    </div>
+                    <div
+                        v-if="
+                            summary.guardrail_report &&
+                            !summary.guardrail_report.passed
+                        "
+                        class="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/50 dark:text-amber-200"
+                    >
+                        <span class="font-medium"
+                            >Review before approving:</span
+                        >
+                        <Badge
+                            v-for="flag in summary.guardrail_report.flags"
+                            :key="flag"
+                            variant="outline"
+                        >
+                            {{ guardrailLabels[flag] ?? flag }}
+                        </Badge>
                     </div>
                     <p
                         v-if="summary.status === 'queued'"

@@ -54,6 +54,15 @@ type HealthEventRow = {
     cost: string;
     currency: string;
     notes: string | null;
+    aiAssessment?: {
+        urgency_level: number;
+        urgency_label: string;
+        urgency_score: number | null;
+        outbreak_risk: boolean;
+        withdrawal_risk: boolean;
+        suggested_event_type: string;
+        assessed_at: string;
+    } | null;
 };
 
 const props = defineProps<{
@@ -283,6 +292,31 @@ const today = new Date().toISOString().slice(0, 10);
                             "
                         >
                             {{ ev.isOverdue ? 'Overdue' : ev.statusLabel }}
+                        </Badge>
+                        <Badge
+                            v-if="
+                                ev.aiAssessment &&
+                                ev.aiAssessment.urgency_level >= 1
+                            "
+                            :variant="
+                                ev.aiAssessment.urgency_level >= 2
+                                    ? 'destructive'
+                                    : 'secondary'
+                            "
+                        >
+                            {{ ev.aiAssessment.urgency_label }}
+                        </Badge>
+                        <Badge
+                            v-if="ev.aiAssessment?.outbreak_risk"
+                            variant="destructive"
+                        >
+                            Outbreak risk
+                        </Badge>
+                        <Badge
+                            v-if="ev.aiAssessment?.withdrawal_risk"
+                            variant="secondary"
+                        >
+                            Check withdrawal
                         </Badge>
                     </div>
                     <p class="text-xs text-muted-foreground">

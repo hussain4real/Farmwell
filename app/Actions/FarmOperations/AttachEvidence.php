@@ -2,6 +2,8 @@
 
 namespace App\Actions\FarmOperations;
 
+use App\Ai\ClassificationRunner;
+use App\Jobs\VerifyEvidenceMediaJob;
 use App\Models\User;
 use Carbon\CarbonInterface;
 use Illuminate\Http\UploadedFile;
@@ -23,7 +25,7 @@ class AttachEvidence
         ?CarbonInterface $capturedOn = null,
     ): void {
         foreach ($files as $file) {
-            $model
+            $media = $model
                 ->addMedia($file)
                 ->withCustomProperties([
                     'caption' => $caption,
@@ -32,6 +34,10 @@ class AttachEvidence
                     'uploaded_by_id' => $uploader?->id,
                 ])
                 ->toMediaCollection('evidence', 'farmwell_private');
+
+            if (ClassificationRunner::isSupportedImage($media)) {
+                VerifyEvidenceMediaJob::dispatch($media->id)->afterCommit();
+            }
         }
     }
 }

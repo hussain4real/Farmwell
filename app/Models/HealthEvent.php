@@ -33,6 +33,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $currency
  * @property string|null $notes
  * @property string|null $outcome_notes
+ * @property array<string, mixed>|null $ai_assessment
  * @property-read Team $team
  * @property-read Farm $farm
  * @property-read ProductionCycle|null $productionCycle
@@ -61,6 +62,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'currency',
     'notes',
     'outcome_notes',
+    'ai_assessment',
 ])]
 class HealthEvent extends Model
 {
@@ -152,6 +154,7 @@ class HealthEvent extends Model
             'withdrawal_days' => 'integer',
             'affected_count' => 'integer',
             'cost_minor' => 'integer',
+            'ai_assessment' => 'array',
         ];
     }
 }

@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Agents\SuggestAssistantFollowUps;
+use App\Ai\Classifiers\RouteAssistantTurn;
 use App\Ai\PresentPendingApprovals;
 use App\Enums\TeamRole;
 use App\Http\Requests\Assistant\ResolveAssistantApprovalsRequest;
@@ -191,13 +192,21 @@ class AssistantController extends Controller
             $messageText = 'Please review the attached file(s).';
         }
 
-        $assistant = (new FarmwellAssistant($currentTeam, $user))
+        $routing = app(RouteAssistantTurn::class)->handle(
+            team: $currentTeam,
+            user: $user,
+            message: $messageText,
+            channel: 'web',
+            hasAttachments: $attachments !== [],
+        );
+
+        $assistant = (new FarmwellAssistant($currentTeam, $user, routing: $routing))
             ->continueOrStart($conversationId, as: $membership);
 
         $stream = $assistant->stream(
             $messageText,
             attachments: $attachments,
-            model: $this->assistantModel(),
+            model: $routing->model ?? $this->assistantModel(),
         );
 
         return $this->streamAgent($stream, $currentTeam, $user);

@@ -34,6 +34,7 @@ use Spatie\MediaLibrary\InteractsWithMedia;
  * @property WhatsappIntakeStatus $review_status
  * @property Carbon|null $reviewed_at
  * @property string|null $rejection_reason
+ * @property array<string, mixed>|null $ai_triage
  * @property-read Team $team
  * @property-read Farm|null $farm
  * @property-read ProductionUnit|null $productionUnit
@@ -64,6 +65,7 @@ use Spatie\MediaLibrary\InteractsWithMedia;
     'review_status',
     'reviewed_at',
     'rejection_reason',
+    'ai_triage',
 ])]
 class WhatsappIntake extends Model implements HasMedia
 {
@@ -173,6 +175,7 @@ class WhatsappIntake extends Model implements HasMedia
             'normalized_cost' => 'decimal:2',
             'review_status' => WhatsappIntakeStatus::class,
             'reviewed_at' => 'datetime',
+            'ai_triage' => 'array',
         ];
     }
 }

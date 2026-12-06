@@ -6,6 +6,7 @@ use App\Actions\Finance\ResolveTeamFinanceCurrency;
 use App\Actions\Investors\ReplyToClarification;
 use App\Actions\Teams\ResolveWorkspacePlan;
 use App\Ai\Contracts\HasUsageContext;
+use App\Ai\Data\AssistantRoutingDecision;
 use App\Ai\Tools\AskUserInputTool;
 use App\Ai\Tools\CorrectExpenseTool;
 use App\Ai\Tools\CreateFundingPhaseTool;
@@ -60,17 +61,29 @@ class FarmwellAssistant implements Agent, Conversational, HasTools, HasUsageCont
         public User $user,
         public string $channel = 'web',
         public ?string $whatsappRecipientWaId = null,
+        public ?AssistantRoutingDecision $routing = null,
     ) {}
 
     /**
-     * @return array{team_id: int, user_id: int, feature: AiUsageFeature}
+     * @return array{team_id: int, user_id: int, feature: AiUsageFeature, metadata?: array<string, mixed>}
      */
     public function usageContext(): array
     {
+        $metadata = $this->routing === null ? [] : [
+            'routing_tier' => $this->routing->tier,
+            'routed_domains' => $this->routing->domains ?? ['all'],
+            'read_only' => $this->routing->readOnly,
+            'complexity' => $this->routing->metadata['complexity'] ?? null,
+            'simple_probability' => $this->routing->metadata['simple_probability'] ?? null,
+            'flagged_out_of_scope' => $this->routing->flaggedOutOfScope,
+            'flagged_prompt_injection' => $this->routing->flaggedPromptInjection,
+        ];
+
         return [
             'team_id' => $this->team->id,
             'user_id' => $this->user->id,
             'feature' => AiUsageFeature::Assistant,
+            ...($metadata !== [] ? ['metadata' => $metadata] : []),
         ];
     }
 
@@ -199,28 +212,32 @@ PROMPT;
      */
     public function tools(): iterable
     {
+        $routing = $this->routing;
+        $readOnly = $routing?->readOnly ?? false;
+        $allows = static fn (string ...$domains): bool => $routing === null || $routing->allowsDomain(...$domains);
+
         $tools = $this->channel === 'whatsapp'
             ? []
             : [new AskUserInputTool($this->team, $this->user)];
         $gate = Gate::forUser($this->user);
 
-        if ($gate->allows('viewFieldWork', $this->team)) {
+        if ($allows('field_work', 'general') && $gate->allows('viewFieldWork', $this->team)) {
             $tools[] = new GetWorkspaceOverviewTool($this->team, $this->user);
         }
 
-        if ($gate->allows('viewFinance', $this->team)) {
+        if ($allows('finance') && $gate->allows('viewFinance', $this->team)) {
             $tools[] = new GetFinanceSummaryTool($this->team, $this->user);
         }
 
-        if ($gate->allows('viewInvestorPortal', $this->team) || $gate->allows('viewInvestorAgreements', $this->team)) {
+        if ($allows('investors', 'approvals') && ($gate->allows('viewInvestorPortal', $this->team) || $gate->allows('viewInvestorAgreements', $this->team))) {
             $tools[] = new GetInvestorSummaryTool($this->team, $this->user);
         }
 
-        if ($gate->allows('viewInvestorPortal', $this->team) || $gate->allows('viewApprovalRequests', $this->team)) {
+        if ($allows('approvals', 'investors') && ($gate->allows('viewInvestorPortal', $this->team) || $gate->allows('viewApprovalRequests', $this->team))) {
             $tools[] = new ListPendingApprovalsTool($this->team, $this->user);
         }
 
-        if ($gate->allows('manageFinance', $this->team)) {
+        if (! $readOnly && $allows('finance') && $gate->allows('manageFinance', $this->team)) {
             $tools[] = new RecordExpenseTool($this->team, $this->user);
             $tools[] = new CreateFundingPhaseTool($this->team, $this->user);
             $tools[] = new RecordFundingReleaseTool($this->team, $this->user);
@@ -228,25 +245,26 @@ PROMPT;
             $tools[] = new CorrectExpenseTool($this->team, $this->user);
         }
 
-        if (ReplyToClarification::canReply($this->user, $this->team)) {
+        if (! $readOnly && $allows('approvals', 'investors') && ReplyToClarification::canReply($this->user, $this->team)) {
             $tools[] = new ReplyToClarificationTool($this->team, $this->user);
         }
 
-        if ($gate->allows('manageInvestorAgreements', $this->team)) {
+        if (! $readOnly && $allows('investors') && $gate->allows('manageInvestorAgreements', $this->team)) {
             $tools[] = new UpdateAgreementFundingTool($this->team, $this->user);
         }
 
-        if ($gate->allows('manageFieldWork', $this->team)) {
+        if (! $readOnly && $allows('field_work') && $gate->allows('manageFieldWork', $this->team)) {
             $tools[] = new RecordDailyLogTool($this->team, $this->user);
             $tools[] = new RecordFarmActivityTool($this->team, $this->user);
         }
 
-        if ($this->user->teamRole($this->team) === TeamRole::Investor && $gate->allows('viewInvestorPortal', $this->team)) {
+        if (! $readOnly && $allows('approvals') && $this->user->teamRole($this->team) === TeamRole::Investor && $gate->allows('viewInvestorPortal', $this->team)) {
             $tools[] = new DecideApprovalRequestTool($this->team, $this->user);
         }
 
         if (
             $this->channel === 'whatsapp'
+            && $allows('reports', 'investors', 'field_work')
             && is_string($this->whatsappRecipientWaId)
             && $this->whatsappRecipientWaId !== ''
             && $gate->any(['viewInvestorPortal', 'viewInvestorAgreements', 'viewFieldWork'], $this->team)
@@ -254,6 +272,6 @@ PROMPT;
             $tools[] = new SendWhatsappReportPdfTool($this->team, $this->user, $this->whatsappRecipientWaId);
         }
 
-        return [...$tools, ...app(WorkspaceToolCatalog::class)->for($this->team, $this->user)];
+        return [...$tools, ...app(WorkspaceToolCatalog::class)->for($this->team, $this->user, $routing?->domains, $readOnly)];
     }
 }

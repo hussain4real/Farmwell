@@ -895,6 +895,7 @@ class BuildInvestorPageData
                 ? $subject->getMedia(FundingPhase::EvidenceCollection)->map(fn (Media $media) => $this->mediaPayload($media, $approvalRequest->investorAgreement->team))->values() : collect(),
             'requesterComment' => $approvalRequest->requester_comment,
             'decisionComment' => $approvalRequest->decision_comment,
+            'aiRiskAssessment' => $approvalRequest->ai_risk_assessment,
             'reviewToken' => $approvalRequest->reviewToken(),
             'editableFundingPhaseId' => $requester !== null && $requester->can('manageFinance', $approvalRequest->investorAgreement->team)
                 && $approvalRequest->request_type === ApprovalRequestType::FundingRelease && $subject instanceof FundingPhase
@@ -1151,6 +1152,7 @@ class BuildInvestorPageData
             'mimeType' => $media->mime_type,
             'size' => $media->size,
             'caption' => $media->getCustomProperty('caption'),
+            'aiVerification' => $media->getCustomProperty('ai_verification'),
             'downloadUrl' => route('investor-evidence.show', [$team, $media]),
         ];
     }
