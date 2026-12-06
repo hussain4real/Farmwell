@@ -1,5 +1,5 @@
 import { router, usePage } from '@inertiajs/vue3';
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import type {
     AssistantApprovalDecision,
     PendingApprovalItem,
@@ -594,13 +594,13 @@ export function useFarmwellAssistant(
             tool_calls: [],
         });
 
-        const assistantDraft: AssistantMessage = {
+        const assistantDraft = reactive<AssistantMessage>({
             id: `assistant-${Date.now()}`,
             role: 'assistant',
             content: '',
             attachments: [],
             tool_calls: [],
-        };
+        });
         messages.value.push(assistantDraft);
         await scrollDown();
 
@@ -697,13 +697,13 @@ export function useFarmwellAssistant(
         errorMessage.value = null;
         streaming.value = true;
 
-        const assistantDraft: AssistantMessage = {
+        const assistantDraft = reactive<AssistantMessage>({
             id: `assistant-resume-${Date.now()}`,
             role: 'assistant',
             content: '',
             attachments: [],
             tool_calls: [],
-        };
+        });
         messages.value.push(assistantDraft);
         await scrollDown();
 
