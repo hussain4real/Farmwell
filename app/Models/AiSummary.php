@@ -14,7 +14,7 @@ class AiSummary extends Model
 
     protected $fillable = [
         'team_id', 'investor_agreement_id', 'farm_id', 'production_cycle_id', 'requested_by_id', 'status', 'prompt',
-        'source_activity_ids', 'type', 'whatsapp_intake_id', 'input_text', 'source_records', 'source_snapshot', 'generation_context', 'published_by_id', 'published_at', 'generated_text', 'final_text', 'reviewed_by_id', 'reviewed_at',
+        'source_activity_ids', 'type', 'whatsapp_intake_id', 'input_text', 'source_records', 'source_snapshot', 'generation_context', 'guardrail_report', 'published_by_id', 'published_at', 'generated_text', 'final_text', 'reviewed_by_id', 'reviewed_at',
     ];
 
     protected $attributes = ['status' => 'queued', 'type' => 'investor_progress'];
@@ -58,6 +58,6 @@ class AiSummary extends Model
     /** @return array<string, string> */
     protected function casts(): array
     {
-        return ['source_activity_ids' => 'array', 'source_records' => 'array', 'source_snapshot' => 'array', 'generation_context' => 'array', 'reviewed_at' => 'datetime', 'published_at' => 'datetime'];
+        return ['source_activity_ids' => 'array', 'source_records' => 'array', 'source_snapshot' => 'array', 'generation_context' => 'array', 'guardrail_report' => 'array', 'reviewed_at' => 'datetime', 'published_at' => 'datetime'];
     }
 }

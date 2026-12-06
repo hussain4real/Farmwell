@@ -576,6 +576,7 @@ class BuildFinancePageData
             'mimeType' => $media->mime_type,
             'size' => $media->size,
             'caption' => $media->getCustomProperty('caption'),
+            'aiVerification' => $media->getCustomProperty('ai_verification'),
             'downloadUrl' => route('finance.evidence.show', [$team, $media]),
             'thumbnailUrl' => $isPhoto ? route('finance.evidence.show', [$team, $media, 'thumb' => 1]) : null,
             'previewUrl' => $isPhoto ? route('finance.evidence.show', [$team, $media, 'preview' => 1]) : null,

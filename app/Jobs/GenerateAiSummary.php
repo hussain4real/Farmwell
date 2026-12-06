@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Ai\Agents\InternalFarmSummary;
 use App\Ai\Agents\InvestorProgressSummary;
+use App\Ai\Classifiers\CheckAiSummaryGuardrails;
 use App\Enums\AiUsageFeature;
 use App\Enums\FarmTaskStatus;
 use App\Enums\InvestorAgreementStatus;
@@ -195,9 +196,11 @@ class GenerateAiSummary implements ShouldQueue
             ? new InvestorProgressSummary($summary->team_id, $summary->requested_by_id, $summary->id)
             : new InternalFarmSummary($summary->team_id, $summary->requested_by_id, AiUsageFeature::fromSummaryType($type), $summary->id);
         $response = $agent->prompt($prompt, model: is_string($model) && $model !== '' ? $model : null, timeout: self::ProviderTimeout);
+        $guardrailReport = app(CheckAiSummaryGuardrails::class)->handle($summary, $records, $response->text);
+        $summary->fill(['guardrail_report' => $guardrailReport]);
 
         AiSummary::query()->whereKey($summary->id)->where('status', 'queued')->update([...Arr::only($summary->getAttributes(), [
-            'prompt', 'source_activity_ids', 'source_records', 'source_snapshot', 'generation_context',
+            'prompt', 'source_activity_ids', 'source_records', 'source_snapshot', 'generation_context', 'guardrail_report',
         ]),
             'generated_text' => $response->text,
             'status' => 'draft',

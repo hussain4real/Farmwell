@@ -40,10 +40,117 @@ use Laravel\Ai\Contracts\Tool;
 
 class WorkspaceToolCatalog
 {
-    /** @return list<Tool> */
-    public function for(Team $team, User $user): array
+    /** @var array<string, list<string>> */
+    private const array QueryDomains = [
+        'dashboard' => ['general', 'field_work', 'finance', 'harvests', 'health', 'inventory', 'investors', 'approvals', 'reports'],
+        'onboarding' => ['field_work', 'general'],
+        'farms' => ['field_work'],
+        'farm' => ['field_work'],
+        'production_cycle' => ['field_work', 'health', 'inventory', 'harvests'],
+        'field_diary' => ['field_work'],
+        'tasks' => ['field_work'],
+        'whatsapp_intake' => ['field_work'],
+        'inventory' => ['inventory', 'field_work'],
+        'health' => ['health', 'field_work'],
+        'finance' => ['finance'],
+        'budgets' => ['finance'],
+        'expenses' => ['finance'],
+        'funding_phases' => ['finance', 'investors'],
+        'external_transfers' => ['finance'],
+        'harvests' => ['harvests', 'finance'],
+        'investors' => ['investors', 'approvals'],
+        'investor_portal' => ['investors', 'approvals'],
+        'approvals' => ['approvals', 'investors'],
+        'summaries' => ['reports', 'investors', 'field_work'],
+        'activity_exports' => ['reports', 'field_work'],
+        'budget_exports' => ['reports', 'finance'],
+        'harvest_exports' => ['reports', 'harvests'],
+        'sales_exports' => ['reports', 'harvests', 'finance'],
+        'distribution_exports' => ['reports', 'harvests', 'finance'],
+        'investor_statements' => ['reports', 'investors'],
+        'workspace_team' => ['general'],
+        'notifications' => ['general'],
+        'notification_preferences' => ['general'],
+    ];
+
+    /** @var array<string, list<string>> */
+    private const array ActionDomains = [
+        'SetUpFarmTool' => ['field_work', 'general'],
+        'CreateFarmTool' => ['field_work'],
+        'UpdateFarmTool' => ['field_work'],
+        'CreateCommodityTool' => ['field_work'],
+        'CreateProductionUnitTool' => ['field_work'],
+        'UpdateProductionUnitTool' => ['field_work'],
+        'CreateProductionCycleTool' => ['field_work'],
+        'UpdateProductionCycleTool' => ['field_work'],
+        'RecordProductionPlanChangeTool' => ['field_work', 'approvals'],
+        'RecordProductionLogTool' => ['field_work'],
+        'RemoveProductionLogTool' => ['field_work'],
+        'RecordEggCrateSaleTool' => ['harvests', 'finance'],
+        'TransferFishGradeTool' => ['field_work'],
+        'ApplyHealthScheduleTool' => ['health', 'field_work'],
+        'RecordFieldDiaryActivityTool' => ['field_work'],
+        'ScheduleFarmTaskTool' => ['field_work'],
+        'UpdateFarmTaskStatusTool' => ['field_work'],
+        'QueueWhatsAppIntakeTool' => ['field_work'],
+        'ConvertWhatsAppIntakeTool' => ['field_work'],
+        'RejectWhatsAppIntakeTool' => ['field_work'],
+        'CreateInventoryItemTool' => ['inventory'],
+        'UpdateInventoryItemTool' => ['inventory'],
+        'RecordInventoryMovementTool' => ['inventory', 'field_work'],
+        'ScheduleHealthEventTool' => ['health'],
+        'UpdateHealthEventTool' => ['health'],
+        'CreateBudgetTool' => ['finance'],
+        'UpdateBudgetTool' => ['finance'],
+        'AddBudgetLineTool' => ['finance'],
+        'UpdateBudgetLineTool' => ['finance'],
+        'RecordDetailedExpenseTool' => ['finance'],
+        'SaveFundingPhaseTool' => ['finance', 'investors'],
+        'SubmitFundingPhaseTool' => ['finance', 'investors', 'approvals'],
+        'RecordExternalTransferTool' => ['finance'],
+        'ReconcileExternalTransferTool' => ['finance'],
+        'UpdateFinanceCurrencyTool' => ['finance'],
+        'RecordHarvestTool' => ['harvests'],
+        'RecordHarvestSaleTool' => ['harvests', 'finance'],
+        'CreateInvestorAgreementTool' => ['investors'],
+        'UpdateInvestorAgreementTool' => ['investors'],
+        'PostInvestorCommentTool' => ['investors', 'approvals'],
+        'UpdateInvestorApprovalSettingsTool' => ['approvals', 'investors'],
+        'DecideWorkspaceApprovalTool' => ['approvals'],
+        'GenerateFieldDiaryExportTool' => ['reports', 'field_work'],
+        'GenerateBudgetExportTool' => ['reports', 'finance'],
+        'GenerateHarvestExportTool' => ['reports', 'harvests'],
+        'GenerateSalesExportTool' => ['reports', 'harvests', 'finance'],
+        'GenerateDistributionExportTool' => ['reports', 'harvests', 'finance'],
+        'GenerateInvestorStatementTool' => ['reports', 'investors'],
+        'GenerateFarmSummaryTool' => ['reports', 'investors', 'field_work'],
+        'ReviewFarmSummaryTool' => ['reports', 'investors', 'field_work'],
+        'PublishInvestorSummaryTool' => ['reports', 'investors'],
+        'WithdrawInvestorSummaryTool' => ['reports', 'investors'],
+        'RenameWorkspaceTool' => ['general'],
+        'InviteWorkspaceMemberTool' => ['general'],
+        'CancelWorkspaceInvitationTool' => ['general'],
+        'UpdateWorkspaceMemberRoleTool' => ['general'],
+        'RemoveWorkspaceMemberTool' => ['general'],
+        'UpdateDailyFarmDigestTool' => ['general', 'field_work'],
+        'UpdateInvestorTransparencyTool' => ['general', 'investors'],
+        'MarkNotificationReadTool' => ['general'],
+        'MarkAllNotificationsReadTool' => ['general'],
+        'UpdateNotificationPreferencesTool' => ['general'],
+    ];
+
+    /**
+     * @param  list<string>|null  $domains
+     * @return list<Tool>
+     */
+    public function for(Team $team, User $user, ?array $domains = null, bool $readOnly = false): array
     {
-        $queries = array_filter(self::Queries, fn (array $definition): bool => $user->canAny($definition[1], $team));
+        $queries = array_filter(
+            self::Queries,
+            fn (array $definition, string $key): bool => $user->canAny($definition[1], $team)
+                && ($domains === null || $this->matchesDomain(self::QueryDomains[$key] ?? ['general'], $domains)),
+            ARRAY_FILTER_USE_BOTH,
+        );
         if ($user->teamRole($team) === TeamRole::Operator) {
             unset($queries['workspace_team']);
         } elseif (isset($queries['workspace_team']) && $user->can('cancelInvitation', $team)) {
@@ -51,13 +158,30 @@ class WorkspaceToolCatalog
         }
         $tools = [new QueryWorkspaceTool($team, $user, $queries)];
 
+        if ($readOnly) {
+            return $tools;
+        }
+
         foreach ($this->actions() as [$name, $label, $route, $abilities, $fields, $fixedParameters]) {
+            if ($domains !== null && ! $this->matchesDomain(self::ActionDomains[$name] ?? ['general'], $domains)) {
+                continue;
+            }
+
             if ($user->canAny($abilities, $team)) {
                 $tools[] = new WorkspaceActionTool($team, $user, $name, $label, $route, $abilities, $fields, $fixedParameters);
             }
         }
 
         return $tools;
+    }
+
+    /**
+     * @param  list<string>  $itemDomains
+     * @param  list<string>  $targetDomains
+     */
+    private function matchesDomain(array $itemDomains, array $targetDomains): bool
+    {
+        return array_intersect($itemDomains, $targetDomains) !== [];
     }
 
     /**

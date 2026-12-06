@@ -120,6 +120,7 @@ class BuildHealthPageData
             'currency' => $event->currency,
             'notes' => $event->notes,
             'outcomeNotes' => $event->outcome_notes,
+            'aiAssessment' => $event->ai_assessment,
         ];
     }
 }
