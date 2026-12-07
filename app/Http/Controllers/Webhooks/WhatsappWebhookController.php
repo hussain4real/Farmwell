@@ -10,6 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class WhatsappWebhookController extends Controller
 {
@@ -50,7 +51,18 @@ class WhatsappWebhookController extends Controller
 
         foreach (is_array($entries) ? $entries : [] as $entry) {
             foreach (is_array($entry['changes'] ?? null) ? $entry['changes'] : [] as $change) {
-                $messages = $change['value']['messages'] ?? [];
+                $value = is_array($change['value'] ?? null) ? $change['value'] : [];
+                $messages = $value['messages'] ?? [];
+                $statuses = is_array($value['statuses'] ?? null) ? $value['statuses'] : [];
+
+                if ($messages === [] && $statuses === []) {
+                    Log::warning('WhatsApp webhook received change without messages or statuses.', [
+                        'field' => $change['field'] ?? null,
+                        'value_keys' => array_keys($value),
+                        'phone_number_id' => $value['metadata']['phone_number_id'] ?? null,
+                    ]);
+                }
+
                 foreach (is_array($messages) ? $messages : [] as $message) {
                     if (! is_array($message)) {
                         continue;
@@ -61,6 +73,13 @@ class WhatsappWebhookController extends Controller
                     $type = is_string($message['type'] ?? null) ? $message['type'] : 'unknown';
 
                     if ($wamid === '' || $waId === '') {
+                        Log::warning('WhatsApp webhook skipped message without wamid or numeric sender.', [
+                            'keys' => array_keys($message),
+                            'type' => $type,
+                            'has_id' => $wamid !== '',
+                            'has_from' => $waId !== '',
+                        ]);
+
                         continue;
                     }
 
