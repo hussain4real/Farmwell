@@ -35,54 +35,56 @@ class RecordFarmActivityTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageFieldWork')) {
-            return $this->encodeResult(['error' => 'Not authorized to record farm activities.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageFieldWork')) {
+                return $this->encodeResult(['error' => 'Not authorized to record farm activities.']);
+            }
 
-        $activityDate = $this->parseDateString($request['activity_date'] ?? null);
-        $activityType = trim((string) ($request['activity_type'] ?? ''));
-        $description = trim((string) ($request['description'] ?? ''));
+            $activityDate = $this->parseDateString($request['activity_date'] ?? null);
+            $activityType = trim((string) ($request['activity_type'] ?? ''));
+            $description = trim((string) ($request['description'] ?? ''));
 
-        if ($activityDate === null || $activityType === '' || $description === '') {
-            return $this->encodeResult(['error' => 'YYYY-MM-DD activity_date, activity_type, and description are required.']);
-        }
+            if ($activityDate === null || $activityType === '' || $description === '') {
+                return $this->encodeResult(['error' => 'YYYY-MM-DD activity_date, activity_type, and description are required.']);
+            }
 
-        $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
-        if ($farm === null) {
-            return $this->encodeResult(['error' => 'Farm not found in this workspace.']);
-        }
+            $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
+            if ($farm === null) {
+                return $this->encodeResult(['error' => 'Farm not found in this workspace.']);
+            }
 
-        $cycleId = $request->integer('production_cycle_id');
-        if ($cycleId > 0 && ! ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($cycleId)->exists()) {
-            return $this->encodeResult(['error' => 'Production cycle not found on the selected farm.']);
-        }
+            $cycleId = $request->integer('production_cycle_id');
+            if ($cycleId > 0 && ! ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($cycleId)->exists()) {
+                return $this->encodeResult(['error' => 'Production cycle not found on the selected farm.']);
+            }
 
-        $status = FarmActivityStatus::tryFrom((string) ($request['status'] ?? FarmActivityStatus::Completed->value))
-            ?? FarmActivityStatus::Completed;
+            $status = FarmActivityStatus::tryFrom((string) ($request['status'] ?? FarmActivityStatus::Completed->value))
+                ?? FarmActivityStatus::Completed;
 
-        $activity = app(RecordFarmActivity::class)->handle($this->team, $this->user, [
-            'farm_id' => $farm->id,
-            'production_cycle_id' => $cycleId > 0 ? $cycleId : null,
-            'activity_date' => $activityDate,
-            'activity_type' => $activityType,
-            'description' => $description,
-            'status' => $status->value,
-            'investor_safe_summary' => $request->filled('investor_safe_summary')
-                ? trim((string) $request['investor_safe_summary'])
-                : null,
-        ]);
+            $activity = app(RecordFarmActivity::class)->handle($this->team, $this->user, [
+                'farm_id' => $farm->id,
+                'production_cycle_id' => $cycleId > 0 ? $cycleId : null,
+                'activity_date' => $activityDate,
+                'activity_type' => $activityType,
+                'description' => $description,
+                'status' => $status->value,
+                'investor_safe_summary' => $request->filled('investor_safe_summary')
+                    ? trim((string) $request['investor_safe_summary'])
+                    : null,
+            ]);
 
-        $this->recordAssistantAudit('farm_activity_recorded', $activity, ['farm_activity_id' => $activity->id]);
+            $this->recordAssistantAudit('farm_activity_recorded', $activity, ['farm_activity_id' => $activity->id]);
 
-        return $this->encodeResult([
-            'recorded' => true,
-            'farm_activity_id' => $activity->id,
-            'farm' => $farm->name,
-            'activity_type' => $activity->activity_type,
-            'activity_date' => $activityDate,
-            'status' => $activity->status->value,
-            'saved_record' => ['description' => $activity->description],
-        ]);
+            return $this->encodeResult([
+                'recorded' => true,
+                'farm_activity_id' => $activity->id,
+                'farm' => $farm->name,
+                'activity_type' => $activity->activity_type,
+                'activity_date' => $activityDate,
+                'status' => $activity->status->value,
+                'saved_record' => ['description' => $activity->description],
+            ]);
+        });
     }
 
     /**

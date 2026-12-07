@@ -53,24 +53,26 @@ class WorkspaceActionTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->user->canAny($this->abilities, $this->team)) {
-            return $this->encodeResult(['error' => 'You do not have permission for this operation.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! $this->user->canAny($this->abilities, $this->team)) {
+                return $this->encodeResult(['error' => 'You do not have permission for this operation.']);
+            }
 
-        $arguments = $request->all();
-        if (! $this->containsOnlyDeclaredFields($arguments, $this->fields)) {
-            return $this->encodeResult(['error' => 'The operation contains unsupported form fields.']);
-        }
+            $arguments = $request->all();
+            if (! $this->containsOnlyDeclaredFields($arguments, $this->fields)) {
+                return $this->encodeResult(['error' => 'The operation contains unsupported form fields.']);
+            }
 
-        $result = app(RunWorkspaceToolRoute::class)->handle(
-            $this->team, $this->user, $this->route, $arguments, $this->fixedParameters,
-        );
+            $result = app(RunWorkspaceToolRoute::class)->handle(
+                $this->team, $this->user, $this->route, $arguments, $this->fixedParameters,
+            );
 
-        if ($result['saved'] ?? false) {
-            $this->recordAssistantAudit('workspace_operation', metadata: ['operation' => $this->toolName]);
-        }
+            if ($result['saved'] ?? false) {
+                $this->recordAssistantAudit('workspace_operation', metadata: ['operation' => $this->toolName]);
+            }
 
-        return $this->encodeResult($result);
+            return $this->encodeResult($result);
+        });
     }
 
     /** @return array<string, Type> */

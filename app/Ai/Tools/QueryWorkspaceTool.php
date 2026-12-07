@@ -56,104 +56,106 @@ class QueryWorkspaceTool implements Tool
 
     public function handle(Request $request): string
     {
-        $query = $this->queries[$request->string('resource')->toString()] ?? null;
-        if ($query === null || ! $this->user->canAny($query[1], $this->team)) {
-            return $this->encodeResult(['error' => 'You do not have access to this workspace resource.']);
-        }
-
-        [$route, , $component, $sections] = $query;
-        if ($request->filled('section')) {
-            $section = $request->string('section')->toString();
-            if (! in_array($section, $sections, true)) {
-                return $this->encodeResult(['error' => 'That section is unavailable for this resource.', 'sections' => $sections]);
-            }
-            $sections = [$section];
-        }
-
-        $page = max(1, min(10000, $request->integer('page', 1)));
-        $limit = max(1, min(20, $request->integer('limit', 10)));
-        $search = Str::limit($request->string('search')->trim()->toString(), 150, '');
-
-        $arguments = [
-            ...$request->all(['farm_id', 'production_cycle_id', 'budget_id', 'investor_agreement_id', 'task', 'filter']),
-            'page' => $page,
-            'limit' => $limit,
-            'search' => $search,
-        ];
-
-        $result = app(RunWorkspaceToolRoute::class)->handle($this->team, $this->user, $route, $arguments, component: $component, props: $sections);
-        if (! isset($result['data'])) {
-            return $this->encodeResult($result);
-        }
-
-        if ($route === 'farms.production-cycles.show') {
-            $result['summary_pdf'] = route('farms.production-cycles.summary-pdf', [
-                'current_team' => $this->team,
-                'farm' => $arguments['farm_id'],
-                'production_cycle' => $arguments['production_cycle_id'],
-            ], absolute: false);
-        }
-
-        $needle = Str::lower($search);
-        $pagination = [];
-
-        foreach ($result['data'] as $section => $records) {
-            if (! is_array($records)) {
-                continue;
+        return $this->safely(function () use ($request): string {
+            $query = $this->queries[$request->string('resource')->toString()] ?? null;
+            if ($query === null || ! $this->user->canAny($query[1], $this->team)) {
+                return $this->encodeResult(['error' => 'You do not have access to this workspace resource.']);
             }
 
-            if (isset($records['data'], $records['current_page'])) {
-                if ($search !== '' && (self::SourceSearchSections[$route] ?? null) !== $section) {
-                    return $this->encodeResult([
-                        'error' => 'Search is unavailable for '.$section.'. Browse its pages to find the record.',
-                        'section' => $section,
-                    ]);
+            [$route, , $component, $sections] = $query;
+            if ($request->filled('section')) {
+                $section = $request->string('section')->toString();
+                if (! in_array($section, $sections, true)) {
+                    return $this->encodeResult(['error' => 'That section is unavailable for this resource.', 'sections' => $sections]);
+                }
+                $sections = [$section];
+            }
+
+            $page = max(1, min(10000, $request->integer('page', 1)));
+            $limit = max(1, min(20, $request->integer('limit', 10)));
+            $search = Str::limit($request->string('search')->trim()->toString(), 150, '');
+
+            $arguments = [
+                ...$request->all(['farm_id', 'production_cycle_id', 'budget_id', 'investor_agreement_id', 'task', 'filter']),
+                'page' => $page,
+                'limit' => $limit,
+                'search' => $search,
+            ];
+
+            $result = app(RunWorkspaceToolRoute::class)->handle($this->team, $this->user, $route, $arguments, component: $component, props: $sections);
+            if (! isset($result['data'])) {
+                return $this->encodeResult($result);
+            }
+
+            if ($route === 'farms.production-cycles.show') {
+                $result['summary_pdf'] = route('farms.production-cycles.summary-pdf', [
+                    'current_team' => $this->team,
+                    'farm' => $arguments['farm_id'],
+                    'production_cycle' => $arguments['production_cycle_id'],
+                ], absolute: false);
+            }
+
+            $needle = Str::lower($search);
+            $pagination = [];
+
+            foreach ($result['data'] as $section => $records) {
+                if (! is_array($records)) {
+                    continue;
                 }
 
-                $result['data'][$section] = $this->reportLinks($route, $arguments, $records['data']);
+                if (isset($records['data'], $records['current_page'])) {
+                    if ($search !== '' && (self::SourceSearchSections[$route] ?? null) !== $section) {
+                        return $this->encodeResult([
+                            'error' => 'Search is unavailable for '.$section.'. Browse its pages to find the record.',
+                            'section' => $section,
+                        ]);
+                    }
+
+                    $result['data'][$section] = $this->reportLinks($route, $arguments, $records['data']);
+                    $pagination[$section] = [
+                        'page' => $records['current_page'],
+                        'total' => $records['total'],
+                        'next_page' => $records['next_page_url'] === null ? null : $page + 1,
+                    ];
+
+                    continue;
+                }
+
+                if (! array_is_list($records)) {
+                    continue;
+                }
+
+                $records = match ($section) {
+                    'approvalRequests' => array_map(fn (array $record): array => array_diff_key($record, ['reviewToken' => true]), $records),
+                    'invitations' => array_map(fn (array $record): array => array_diff_key($record, ['phone_url' => true]), $records),
+                    'summaries' => array_map(fn (array $record): array => array_diff_key($record, [
+                        'source_snapshot' => true, 'generated_html' => true, 'final_html' => true,
+                    ]), $records),
+                    default => $records,
+                };
+
+                if ($needle !== '') {
+                    $records = array_values(array_filter($records, fn ($record): bool => Str::contains(
+                        Str::lower(json_encode($record, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)), $needle,
+                    )));
+                }
+
+                $offset = ($page - 1) * $limit;
+                $result['data'][$section] = array_slice($records, $offset, $limit);
+                $totalKey = in_array($section, self::SnapshotSections[$route] ?? [], true) ? 'total_in_snapshot' : 'total';
                 $pagination[$section] = [
-                    'page' => $records['current_page'],
-                    'total' => $records['total'],
-                    'next_page' => $records['next_page_url'] === null ? null : $page + 1,
+                    'page' => $page,
+                    $totalKey => count($records),
+                    'next_page' => count($records) > $offset + $limit ? $page + 1 : null,
                 ];
-
-                continue;
             }
 
-            if (! array_is_list($records)) {
-                continue;
+            if ($pagination !== []) {
+                $result['pagination'] = $pagination;
             }
 
-            $records = match ($section) {
-                'approvalRequests' => array_map(fn (array $record): array => array_diff_key($record, ['reviewToken' => true]), $records),
-                'invitations' => array_map(fn (array $record): array => array_diff_key($record, ['phone_url' => true]), $records),
-                'summaries' => array_map(fn (array $record): array => array_diff_key($record, [
-                    'source_snapshot' => true, 'generated_html' => true, 'final_html' => true,
-                ]), $records),
-                default => $records,
-            };
-
-            if ($needle !== '') {
-                $records = array_values(array_filter($records, fn ($record): bool => Str::contains(
-                    Str::lower(json_encode($record, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)), $needle,
-                )));
-            }
-
-            $offset = ($page - 1) * $limit;
-            $result['data'][$section] = array_slice($records, $offset, $limit);
-            $totalKey = in_array($section, self::SnapshotSections[$route] ?? [], true) ? 'total_in_snapshot' : 'total';
-            $pagination[$section] = [
-                'page' => $page,
-                $totalKey => count($records),
-                'next_page' => count($records) > $offset + $limit ? $page + 1 : null,
-            ];
-        }
-
-        if ($pagination !== []) {
-            $result['pagination'] = $pagination;
-        }
-
-        return $this->encodeResult($result);
+            return $this->encodeResult($result);
+        });
     }
 
     /**
