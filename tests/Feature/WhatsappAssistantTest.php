@@ -928,3 +928,89 @@ test('whatsapp pdf report tool sends investor statements and cycle summaries and
     Http::assertSent(fn (HttpClientRequest $req): bool => ($req['type'] ?? null) === 'document'
         && ($req['document']['id'] ?? null) === 'pdf-media-99');
 });
+
+test('whatsapp webhook and assistant support BSUID from_user_id linking and replies via recipient', function () {
+    enableWhatsappCloud();
+    Http::fake(['graph.facebook.com/*' => Http::response(['messages' => [['id' => 'out.bsuid.1']]])]);
+
+    $team = Team::factory()->pro()->create(['name' => 'Kano Orchard']);
+    $user = attachWhatsappMember($team);
+    $bsuid = 'NG.13491208655302741918';
+
+    // Unlinked BSUID sender skips phone lookup and gets onboarding notice via recipient
+    $unlinkedPayload = json_encode([
+        'entry' => [[
+            'changes' => [[
+                'value' => [
+                    'messages' => [[
+                        'from_user_id' => $bsuid,
+                        'id' => 'wamid.bsuid.unlinked',
+                        'timestamp' => '1796630000',
+                        'type' => 'text',
+                        'text' => ['body' => 'Hello'],
+                    ]],
+                ],
+            ]],
+        ]],
+    ], JSON_THROW_ON_ERROR);
+
+    $this->call('POST', route('webhooks.whatsapp.receive'), [], [], [], [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_HUB_SIGNATURE_256' => signWhatsappPayload($unlinkedPayload),
+    ], $unlinkedPayload)->assertOk();
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['recipient'] ?? null) === $bsuid
+        && ! isset($req->data()['to'])
+        && str_contains((string) ($req['text']['body'] ?? ''), 'reply with LINK <code>'));
+
+    // Generate LINK code and submit LINK <code> from BSUID webhook payload
+    $this->actingAs($user)
+        ->post(route('settings.whatsapp-assistant.link-code'))
+        ->assertRedirect();
+
+    $code = WhatsappAssistantLinkCode::query()
+        ->where('user_id', $user->id)
+        ->latest('id')
+        ->firstOrFail();
+
+    // Generate a real known code since stored column is hashed
+    $plainCode = '847291';
+    $code->update(['code_hash' => hash('sha256', $plainCode)]);
+
+    $linkPayload = json_encode([
+        'entry' => [[
+            'changes' => [[
+                'value' => [
+                    'messages' => [[
+                        'from_user_id' => $bsuid,
+                        'id' => 'wamid.bsuid.link',
+                        'timestamp' => '1796630010',
+                        'type' => 'text',
+                        'text' => ['body' => "LINK {$plainCode}"],
+                    ]],
+                ],
+            ]],
+        ]],
+    ], JSON_THROW_ON_ERROR);
+
+    $this->call('POST', route('webhooks.whatsapp.receive'), [], [], [], [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_HUB_SIGNATURE_256' => signWhatsappPayload($linkPayload),
+    ], $linkPayload)
+        ->assertOk()
+        ->assertHeader(SignalQueuedWork::Header, '1');
+
+    expect(WhatsappInboundEvent::query()->where('wamid', 'wamid.bsuid.link')->value('wa_id'))->toBe($bsuid);
+
+    $session = WhatsappAssistantSession::query()->where('wa_id', $bsuid)->first();
+    expect($session)->not->toBeNull()
+        ->and($session->user_id)->toBe($user->id)
+        ->and($session->is_active)->toBeTrue();
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['status'] ?? null) === 'read'
+        && ($req['message_id'] ?? null) === 'wamid.bsuid.link');
+
+    Http::assertSent(fn (HttpClientRequest $req): bool => ($req['recipient'] ?? null) === $bsuid
+        && ! isset($req->data()['to'])
+        && str_contains((string) ($req['text']['body'] ?? ''), 'Your WhatsApp is now connected to Farmwell'));
+});

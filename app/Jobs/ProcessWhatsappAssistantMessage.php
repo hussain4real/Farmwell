@@ -56,7 +56,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             return;
         }
 
-        $waId = preg_replace('/\D+/', '', (string) ($this->payload['from'] ?? '')) ?? '';
+        $waId = WhatsappCloudClient::resolveSenderId($this->payload);
         $wamid = (string) ($this->payload['id'] ?? '');
         $client->markAsRead($wamid);
 
@@ -290,10 +290,12 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             return $session;
         }
 
-        $user = User::query()
-            ->where('phone', '+'.$waId)
-            ->whereNotNull('phone_verified_at')
-            ->first();
+        $user = ctype_digit($waId)
+            ? User::query()
+                ->where('phone', '+'.$waId)
+                ->whereNotNull('phone_verified_at')
+                ->first()
+            : null;
 
         if (! $user instanceof User) {
             $this->sendRateLimitedNotice(
