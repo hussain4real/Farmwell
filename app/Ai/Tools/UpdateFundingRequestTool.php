@@ -33,27 +33,29 @@ class UpdateFundingRequestTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageFinance')) {
-            return $this->encodeResult(['error' => 'Only finance managers can edit funding requests.']);
-        }
-
-        try {
-            $data = $request->validate(UpdateFundingRequest::rules() + ['funding_phase_id' => ['required', 'integer', 'min:1']]);
-            $id = (int) $data['funding_phase_id'];
-            unset($data['funding_phase_id']);
-
-            if ($data === []) {
-                return $this->encodeResult(['error' => 'Provide at least one funding request detail to change.']);
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageFinance')) {
+                return $this->encodeResult(['error' => 'Only finance managers can edit funding requests.']);
             }
 
-            app(UpdateFundingRequest::class)->handle($this->team, $this->user, $id, $data);
-        } catch (ValidationException $exception) {
-            return $this->encodeResult(['error' => $exception->getMessage(), 'fields' => $exception->errors()]);
-        } catch (ModelNotFoundException) {
-            return $this->encodeResult(['error' => 'Record not found in this workspace.']);
-        }
+            try {
+                $data = $request->validate(UpdateFundingRequest::rules() + ['funding_phase_id' => ['required', 'integer', 'min:1']]);
+                $id = (int) $data['funding_phase_id'];
+                unset($data['funding_phase_id']);
 
-        return $this->encodeResult(['updated' => true, 'funding_phase_id' => $id]);
+                if ($data === []) {
+                    return $this->encodeResult(['error' => 'Provide at least one funding request detail to change.']);
+                }
+
+                app(UpdateFundingRequest::class)->handle($this->team, $this->user, $id, $data);
+            } catch (ValidationException $exception) {
+                return $this->encodeResult(['error' => $exception->getMessage(), 'fields' => $exception->errors()]);
+            } catch (ModelNotFoundException) {
+                return $this->encodeResult(['error' => 'Record not found in this workspace.']);
+            }
+
+            return $this->encodeResult(['updated' => true, 'funding_phase_id' => $id]);
+        });
     }
 
     /** @return array<string, Type> */

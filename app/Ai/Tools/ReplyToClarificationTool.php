@@ -33,23 +33,25 @@ class ReplyToClarificationTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! ReplyToClarification::canReply($this->user, $this->team)) {
-            return $this->encodeResult(['error' => 'You do not have permission to reply to clarification requests.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! ReplyToClarification::canReply($this->user, $this->team)) {
+                return $this->encodeResult(['error' => 'You do not have permission to reply to clarification requests.']);
+            }
 
-        try {
-            $data = $request->validate(ReplyToClarification::rules() + ['approval_request_id' => ['required', 'integer', 'min:1']]);
-            $id = (int) $data['approval_request_id'];
-            unset($data['approval_request_id']);
+            try {
+                $data = $request->validate(ReplyToClarification::rules() + ['approval_request_id' => ['required', 'integer', 'min:1']]);
+                $id = (int) $data['approval_request_id'];
+                unset($data['approval_request_id']);
 
-            app(ReplyToClarification::class)->handle($this->team, $this->user, $id, $data['body']);
-        } catch (ValidationException $exception) {
-            return $this->encodeResult(['error' => $exception->getMessage(), 'fields' => $exception->errors()]);
-        } catch (ModelNotFoundException) {
-            return $this->encodeResult(['error' => 'Record not found in this workspace.']);
-        }
+                app(ReplyToClarification::class)->handle($this->team, $this->user, $id, $data['body']);
+            } catch (ValidationException $exception) {
+                return $this->encodeResult(['error' => $exception->getMessage(), 'fields' => $exception->errors()]);
+            } catch (ModelNotFoundException) {
+                return $this->encodeResult(['error' => 'Record not found in this workspace.']);
+            }
 
-        return $this->encodeResult(['replied' => true, 'approval_request_id' => $id]);
+            return $this->encodeResult(['replied' => true, 'approval_request_id' => $id]);
+        });
     }
 
     /** @return array<string, Type> */

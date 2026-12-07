@@ -3,11 +3,15 @@
 namespace App\Ai\Tools\Concerns;
 
 use App\Actions\Audit\RecordAuditEvent;
+use App\Ai\Exceptions\SafeToolException;
 use App\Models\Team;
 use App\Models\User;
 use App\Support\Money;
+use Closure;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\ValidationException;
+use Throwable;
 
 trait InteractsWithFarmwellContext
 {
@@ -68,6 +72,22 @@ trait InteractsWithFarmwellContext
             subject: $subject,
             metadata: ['via' => 'farmwell_assistant', ...$metadata],
         );
+    }
+
+    /**
+     * Execute tool logic while ensuring unexpected exceptions never leak internal details to the model or user.
+     *
+     * @param  Closure(): string  $callback
+     */
+    protected function safely(Closure $callback, string $fallbackMessage = 'Unable to complete that action right now. Please try again.'): string
+    {
+        try {
+            return $callback();
+        } catch (ValidationException|SafeToolException $exception) {
+            throw $exception;
+        } catch (Throwable $exception) {
+            throw new SafeToolException($fallbackMessage, previous: $exception);
+        }
     }
 
     /**

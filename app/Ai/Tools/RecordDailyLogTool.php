@@ -36,64 +36,66 @@ class RecordDailyLogTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageFieldWork')) {
-            return $this->encodeResult(['error' => 'Not authorized to record production logs.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageFieldWork')) {
+                return $this->encodeResult(['error' => 'Not authorized to record production logs.']);
+            }
 
-        $logDate = $this->parseDateString($request['log_date'] ?? null);
-        if ($logDate === null) {
-            return $this->encodeResult(['error' => 'log_date must use YYYY-MM-DD format.']);
-        }
+            $logDate = $this->parseDateString($request['log_date'] ?? null);
+            if ($logDate === null) {
+                return $this->encodeResult(['error' => 'log_date must use YYYY-MM-DD format.']);
+            }
 
-        $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
-        if ($farm === null) {
-            return $this->encodeResult(['error' => 'Farm not found in this workspace.']);
-        }
+            $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
+            if ($farm === null) {
+                return $this->encodeResult(['error' => 'Farm not found in this workspace.']);
+            }
 
-        $cycleId = $request->integer('production_cycle_id');
-        $cycle = $cycleId > 0
-            ? ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->find($cycleId)
-            : null;
+            $cycleId = $request->integer('production_cycle_id');
+            $cycle = $cycleId > 0
+                ? ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->find($cycleId)
+                : null;
 
-        if ($cycleId > 0 && $cycle === null) {
-            return $this->encodeResult(['error' => 'Production cycle not found on the selected farm.']);
-        }
+            if ($cycleId > 0 && $cycle === null) {
+                return $this->encodeResult(['error' => 'Production cycle not found on the selected farm.']);
+            }
 
-        $inventoryItemId = $request->integer('inventory_item_id');
-        if ($inventoryItemId > 0 && ! InventoryItem::query()->where('team_id', $this->team->id)->whereKey($inventoryItemId)->exists()) {
-            return $this->encodeResult(['error' => 'Inventory item not found in this workspace.']);
-        }
+            $inventoryItemId = $request->integer('inventory_item_id');
+            if ($inventoryItemId > 0 && ! InventoryItem::query()->where('team_id', $this->team->id)->whereKey($inventoryItemId)->exists()) {
+                return $this->encodeResult(['error' => 'Inventory item not found in this workspace.']);
+            }
 
-        $attributes = array_filter([
-            'production_cycle_id' => $cycle?->id,
-            'inventory_item_id' => $inventoryItemId > 0 ? $inventoryItemId : null,
-            'log_date' => $logDate,
-            'domain' => ProductionLogDomain::fromFarmType($farm->farm_type)->value,
-            'feed_used_kg' => $request['feed_used_kg'] ?? null,
-            'mortality_count' => $request['mortality_count'] ?? 0,
-            'cull_count' => $request['cull_count'] ?? 0,
-            'eggs_collected' => $request['eggs_collected'] ?? null,
-            'eggs_damaged' => $request['eggs_damaged'] ?? null,
-            'average_weight_g' => $request['average_weight_g'] ?? null,
-            'water_ph' => $request['water_ph'] ?? null,
-            'water_temp_c' => $request['water_temp_c'] ?? null,
-            'dissolved_oxygen_mg_l' => $request['dissolved_oxygen_mg_l'] ?? null,
-            'ammonia_mg_l' => $request['ammonia_mg_l'] ?? null,
-            'rainfall_mm' => $request['rainfall_mm'] ?? null,
-            'notes' => $request->filled('notes') ? trim((string) $request['notes']) : null,
-        ], static fn (mixed $value): bool => $value !== null);
+            $attributes = array_filter([
+                'production_cycle_id' => $cycle?->id,
+                'inventory_item_id' => $inventoryItemId > 0 ? $inventoryItemId : null,
+                'log_date' => $logDate,
+                'domain' => ProductionLogDomain::fromFarmType($farm->farm_type)->value,
+                'feed_used_kg' => $request['feed_used_kg'] ?? null,
+                'mortality_count' => $request['mortality_count'] ?? 0,
+                'cull_count' => $request['cull_count'] ?? 0,
+                'eggs_collected' => $request['eggs_collected'] ?? null,
+                'eggs_damaged' => $request['eggs_damaged'] ?? null,
+                'average_weight_g' => $request['average_weight_g'] ?? null,
+                'water_ph' => $request['water_ph'] ?? null,
+                'water_temp_c' => $request['water_temp_c'] ?? null,
+                'dissolved_oxygen_mg_l' => $request['dissolved_oxygen_mg_l'] ?? null,
+                'ammonia_mg_l' => $request['ammonia_mg_l'] ?? null,
+                'rainfall_mm' => $request['rainfall_mm'] ?? null,
+                'notes' => $request->filled('notes') ? trim((string) $request['notes']) : null,
+            ], static fn (mixed $value): bool => $value !== null);
 
-        $log = app(RecordProductionLog::class)->handle($this->team, $farm, $this->user, $attributes, $cycle);
+            $log = app(RecordProductionLog::class)->handle($this->team, $farm, $this->user, $attributes, $cycle);
 
-        $this->recordAssistantAudit('daily_log_recorded', $log, ['production_log_id' => $log->id]);
+            $this->recordAssistantAudit('daily_log_recorded', $log, ['production_log_id' => $log->id]);
 
-        return $this->encodeResult([
-            'recorded' => true,
-            'production_log_id' => $log->id,
-            'farm' => $farm->name,
-            'log_date' => $logDate,
-            'domain' => $log->domain->value,
-        ]);
+            return $this->encodeResult([
+                'recorded' => true,
+                'production_log_id' => $log->id,
+                'farm' => $farm->name,
+                'log_date' => $logDate,
+                'domain' => $log->domain->value,
+            ]);
+        });
     }
 
     /**

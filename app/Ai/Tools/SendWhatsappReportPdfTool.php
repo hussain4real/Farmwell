@@ -37,11 +37,14 @@ class SendWhatsappReportPdfTool implements Tool
 
     public function handle(Request $request): string
     {
-        return match ($request['report_type'] ?? null) {
-            'investor_statement' => $this->sendInvestorStatement($request),
-            'cycle_summary' => $this->sendCycleSummary($request),
-            default => $this->encodeResult(['error' => 'Unsupported report type. Use investor_statement or cycle_summary.']),
-        };
+        return $this->safely(
+            fn (): string => match ($request['report_type'] ?? null) {
+                'investor_statement' => $this->sendInvestorStatement($request),
+                'cycle_summary' => $this->sendCycleSummary($request),
+                default => $this->encodeResult(['error' => 'Unsupported report type. Use investor_statement or cycle_summary.']),
+            },
+            'Unable to generate or send the PDF report right now. Please try again shortly.',
+        );
     }
 
     /**
