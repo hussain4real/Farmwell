@@ -30,13 +30,31 @@ class WhatsappCloudClient
         'audio/aac' => ['ext' => 'aac', 'kind' => 'audio'],
     ];
 
+    /**
+     * Resolve the sender identifier from a Meta inbound webhook message (digits-only phone or BSUID).
+     *
+     * @param  array<string, mixed>  $message
+     */
+    public static function resolveSenderId(array $message): string
+    {
+        $from = preg_replace('/\D+/', '', is_string($message['from'] ?? null) ? $message['from'] : '') ?? '';
+
+        if ($from !== '') {
+            return $from;
+        }
+
+        return is_string($message['from_user_id'] ?? null)
+            ? trim($message['from_user_id'])
+            : '';
+    }
+
     public function sendText(string $toWaId, string $body): void
     {
         foreach ($this->splitText($body) as $chunk) {
             $this->postMessage([
                 'messaging_product' => 'whatsapp',
                 'recipient_type' => 'individual',
-                'to' => $toWaId,
+                ...$this->recipientField($toWaId),
                 'type' => 'text',
                 'text' => [
                     'preview_url' => false,
@@ -70,7 +88,7 @@ class WhatsappCloudClient
         $this->postMessage([
             'messaging_product' => 'whatsapp',
             'recipient_type' => 'individual',
-            'to' => $toWaId,
+            ...$this->recipientField($toWaId),
             'type' => 'interactive',
             'interactive' => $this->withInteractiveChrome([
                 'type' => 'button',
@@ -108,7 +126,7 @@ class WhatsappCloudClient
         $this->postMessage([
             'messaging_product' => 'whatsapp',
             'recipient_type' => 'individual',
-            'to' => $toWaId,
+            ...$this->recipientField($toWaId),
             'type' => 'interactive',
             'interactive' => $this->withInteractiveChrome([
                 'type' => 'list',
@@ -166,7 +184,7 @@ class WhatsappCloudClient
         $this->postMessage([
             'messaging_product' => 'whatsapp',
             'recipient_type' => 'individual',
-            'to' => $toWaId,
+            ...$this->recipientField($toWaId),
             'type' => 'document',
             'document' => $document,
         ]);
@@ -202,7 +220,7 @@ class WhatsappCloudClient
         $this->postMessage([
             'messaging_product' => 'whatsapp',
             'recipient_type' => 'individual',
-            'to' => $toWaId,
+            ...$this->recipientField($toWaId),
             'type' => 'template',
             'template' => $template,
         ]);
@@ -321,6 +339,16 @@ class WhatsappCloudClient
         }
 
         return $interactive;
+    }
+
+    /**
+     * @return array{to: string}|array{recipient: string}
+     */
+    private function recipientField(string $toWaId): array
+    {
+        return ctype_digit($toWaId)
+            ? ['to' => $toWaId]
+            : ['recipient' => $toWaId];
     }
 
     private function sanitizeInlineText(string $text, int $maxLength): string

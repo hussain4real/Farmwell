@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Middleware\SignalQueuedWork;
 use App\Jobs\ProcessWhatsappAssistantMessage;
 use App\Models\WhatsappInboundEvent;
+use App\Services\WhatsappCloudClient;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -69,11 +70,11 @@ class WhatsappWebhookController extends Controller
                     }
 
                     $wamid = is_string($message['id'] ?? null) ? $message['id'] : '';
-                    $waId = preg_replace('/\D+/', '', is_string($message['from'] ?? null) ? $message['from'] : '') ?? '';
+                    $waId = WhatsappCloudClient::resolveSenderId($message);
                     $type = is_string($message['type'] ?? null) ? $message['type'] : 'unknown';
 
                     if ($wamid === '' || $waId === '') {
-                        Log::warning('WhatsApp webhook skipped message without wamid or numeric sender.', [
+                        Log::warning('WhatsApp webhook skipped message without wamid or sender.', [
                             'keys' => array_keys($message),
                             'type' => $type,
                             'has_id' => $wamid !== '',
