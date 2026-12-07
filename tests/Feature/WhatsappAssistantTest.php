@@ -22,6 +22,7 @@ use App\Services\WhatsappCloudClient;
 use Illuminate\Http\Client\Request as HttpClientRequest;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -145,13 +146,23 @@ test('whatsapp webhook receive verifies hmac signature, deduplicates wamid, and 
     Queue::assertPushed(ProcessWhatsappAssistantMessage::class, 1);
 
     // Non-message entries or malformed message items are ignored cleanly
+    Log::spy();
+
     $ignoredPayload = json_encode([
         'entry' => [[
-            'changes' => [[
-                'value' => [
-                    'messages' => ['not-an-array', ['id' => '', 'from' => '12345']],
+            'changes' => [
+                [
+                    'value' => [
+                        'messages' => ['not-an-array', ['id' => '', 'from' => '12345']],
+                    ],
                 ],
-            ]],
+                [
+                    'field' => 'messages',
+                    'value' => [
+                        'metadata' => ['phone_number_id' => '999000111'],
+                    ],
+                ],
+            ],
         ]],
     ], JSON_THROW_ON_ERROR);
 
@@ -159,6 +170,8 @@ test('whatsapp webhook receive verifies hmac signature, deduplicates wamid, and 
         'CONTENT_TYPE' => 'application/json',
         'HTTP_X_HUB_SIGNATURE_256' => signWhatsappPayload($ignoredPayload),
     ], $ignoredPayload)->assertOk()->assertHeaderMissing(SignalQueuedWork::Header);
+
+    Log::shouldHaveReceived('warning')->twice();
 });
 
 test('whatsapp assistant handles link codes, verified phone auto-linking, disconnected sessions, and unknown senders', function () {
