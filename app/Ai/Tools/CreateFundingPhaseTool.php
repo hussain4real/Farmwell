@@ -38,62 +38,64 @@ class CreateFundingPhaseTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageFinance')) {
-            return $this->encodeResult(['error' => 'Not authorized to create funding phases.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageFinance')) {
+                return $this->encodeResult(['error' => 'Not authorized to create funding phases.']);
+            }
 
-        $requestedMinor = $this->parsePositiveMinorAmount($request['requested_amount'] ?? null);
-        $name = trim((string) ($request['name'] ?? ''));
+            $requestedMinor = $this->parsePositiveMinorAmount($request['requested_amount'] ?? null);
+            $name = trim((string) ($request['name'] ?? ''));
 
-        if ($requestedMinor === null || $name === '') {
-            return $this->encodeResult(['error' => 'Phase name and positive requested_amount are required.']);
-        }
+            if ($requestedMinor === null || $name === '') {
+                return $this->encodeResult(['error' => 'Phase name and positive requested_amount are required.']);
+            }
 
-        $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
-        $agreement = InvestorAgreement::query()
-            ->where('team_id', $this->team->id)
-            ->find($request->integer('investor_agreement_id'));
+            $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
+            $agreement = InvestorAgreement::query()
+                ->where('team_id', $this->team->id)
+                ->find($request->integer('investor_agreement_id'));
 
-        if ($farm === null || $agreement === null || $agreement->farm_id !== $farm->id) {
-            return $this->encodeResult(['error' => 'The farm and investor agreement must belong together in this workspace.']);
-        }
+            if ($farm === null || $agreement === null || $agreement->farm_id !== $farm->id) {
+                return $this->encodeResult(['error' => 'The farm and investor agreement must belong together in this workspace.']);
+            }
 
-        $cycleId = $request->integer('production_cycle_id');
-        if ($cycleId > 0 && ! ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($cycleId)->exists()) {
-            return $this->encodeResult(['error' => 'The production cycle does not belong to the selected farm.']);
-        }
+            $cycleId = $request->integer('production_cycle_id');
+            if ($cycleId > 0 && ! ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($cycleId)->exists()) {
+                return $this->encodeResult(['error' => 'The production cycle does not belong to the selected farm.']);
+            }
 
-        $expectedOn = $request->filled('expected_on') ? $this->parseDateString($request['expected_on']) : null;
-        if ($request->filled('expected_on') && $expectedOn === null) {
-            return $this->encodeResult(['error' => 'expected_on must use YYYY-MM-DD format.']);
-        }
+            $expectedOn = $request->filled('expected_on') ? $this->parseDateString($request['expected_on']) : null;
+            if ($request->filled('expected_on') && $expectedOn === null) {
+                return $this->encodeResult(['error' => 'expected_on must use YYYY-MM-DD format.']);
+            }
 
-        $phase = app(CreateFundingPhase::class)->handle($this->team, $this->user, [
-            'farm_id' => $farm->id,
-            'production_cycle_id' => $cycleId > 0 ? $cycleId : null,
-            'investor_agreement_id' => $agreement->id,
-            'name' => $name,
-            'milestone' => $request->filled('milestone') ? trim((string) $request['milestone']) : null,
-            'status' => FundingPhaseStatus::Requested->value,
-            'investor_visibility_status' => InvestorVisibilityStatus::Approved->value,
-            'planned_amount_minor' => $requestedMinor,
-            'requested_amount_minor' => $requestedMinor,
-            'approved_amount_minor' => 0,
-            'externally_released_amount_minor' => 0,
-            'expected_on' => $expectedOn,
-            'notes' => $request->filled('notes') ? trim((string) $request['notes']) : null,
-        ]);
+            $phase = app(CreateFundingPhase::class)->handle($this->team, $this->user, [
+                'farm_id' => $farm->id,
+                'production_cycle_id' => $cycleId > 0 ? $cycleId : null,
+                'investor_agreement_id' => $agreement->id,
+                'name' => $name,
+                'milestone' => $request->filled('milestone') ? trim((string) $request['milestone']) : null,
+                'status' => FundingPhaseStatus::Requested->value,
+                'investor_visibility_status' => InvestorVisibilityStatus::Approved->value,
+                'planned_amount_minor' => $requestedMinor,
+                'requested_amount_minor' => $requestedMinor,
+                'approved_amount_minor' => 0,
+                'externally_released_amount_minor' => 0,
+                'expected_on' => $expectedOn,
+                'notes' => $request->filled('notes') ? trim((string) $request['notes']) : null,
+            ]);
 
-        $this->recordAssistantAudit('funding_phase_requested', $phase, ['funding_phase_id' => $phase->id]);
+            $this->recordAssistantAudit('funding_phase_requested', $phase, ['funding_phase_id' => $phase->id]);
 
-        return $this->encodeResult([
-            'created' => true,
-            'funding_phase_id' => $phase->id,
-            'name' => $phase->name,
-            'status' => $phase->status->value,
-            'requested_amount' => Money::toDecimal($phase->requested_amount_minor),
-            'currency' => $phase->currency,
-        ]);
+            return $this->encodeResult([
+                'created' => true,
+                'funding_phase_id' => $phase->id,
+                'name' => $phase->name,
+                'status' => $phase->status->value,
+                'requested_amount' => Money::toDecimal($phase->requested_amount_minor),
+                'currency' => $phase->currency,
+            ]);
+        });
     }
 
     /**

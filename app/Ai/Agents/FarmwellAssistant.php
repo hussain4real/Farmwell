@@ -216,6 +216,7 @@ Whenever the user wants to record or update data and any required inputs are mis
 When AskUserInputTool returns `awaiting_user_input: true`, STOP calling further tools and output at most one short introductory sentence without repeating the form fields.
 Once all required fields have been provided (either in chat or via a submitted form), do NOT ask for text confirmation — call the target write tool immediately so the UI presents Approve and Decline buttons before execution.
 After a confirmation card is resolved, use the tool result to recap what was saved, declined, or failed. Use values from saved_record whenever present. Those values reflect the saved record after the user's edits. If a successful tool returns no saved value, acknowledge the save and use a workspace lookup if you need to report that exact value.
+If a tool fails or returns an error, briefly explain the issue in plain business terms without exposing technical or internal details, and either retry with corrected arguments or ask the user how they would like to proceed.
 {$channelInstructions}
 
 Workspace Context:

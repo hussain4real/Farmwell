@@ -34,46 +34,48 @@ class UpdateAgreementFundingTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageInvestorAgreements')) {
-            return $this->encodeResult(['error' => 'Not authorized to update investor agreement funding.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageInvestorAgreements')) {
+                return $this->encodeResult(['error' => 'Not authorized to update investor agreement funding.']);
+            }
 
-        $fundedMinor = $this->parseNonNegativeMinorAmount($request['amount_funded'] ?? null);
-        if ($fundedMinor === null) {
-            return $this->encodeResult(['error' => 'A valid non-negative decimal amount_funded is required.']);
-        }
+            $fundedMinor = $this->parseNonNegativeMinorAmount($request['amount_funded'] ?? null);
+            if ($fundedMinor === null) {
+                return $this->encodeResult(['error' => 'A valid non-negative decimal amount_funded is required.']);
+            }
 
-        $agreement = InvestorAgreement::query()
-            ->where('team_id', $this->team->id)
-            ->find($request->integer('investor_agreement_id'));
+            $agreement = InvestorAgreement::query()
+                ->where('team_id', $this->team->id)
+                ->find($request->integer('investor_agreement_id'));
 
-        if ($agreement === null) {
-            return $this->encodeResult(['error' => 'Investor agreement not found in this workspace.']);
-        }
+            if ($agreement === null) {
+                return $this->encodeResult(['error' => 'Investor agreement not found in this workspace.']);
+            }
 
-        $updated = app(UpdateInvestorAgreement::class)->handle($this->team, $agreement, $this->user, [
-            'title' => $agreement->title,
-            'status' => $agreement->status->value,
-            'production_cycle_id' => $agreement->production_cycle_id,
-            'currency' => $agreement->currency,
-            'amount_committed_minor' => $agreement->amount_committed_minor,
-            'amount_funded_minor' => $fundedMinor,
-            'capital_recovery_rule' => $agreement->capital_recovery_rule->value,
-            'investor_profit_share_percentage' => $agreement->investor_profit_share_percentage,
-            'farm_profit_share_percentage' => $agreement->farm_profit_share_percentage,
-            'starts_on' => $agreement->starts_on?->toDateString(),
-            'ends_on' => $agreement->ends_on?->toDateString(),
-        ]);
+            $updated = app(UpdateInvestorAgreement::class)->handle($this->team, $agreement, $this->user, [
+                'title' => $agreement->title,
+                'status' => $agreement->status->value,
+                'production_cycle_id' => $agreement->production_cycle_id,
+                'currency' => $agreement->currency,
+                'amount_committed_minor' => $agreement->amount_committed_minor,
+                'amount_funded_minor' => $fundedMinor,
+                'capital_recovery_rule' => $agreement->capital_recovery_rule->value,
+                'investor_profit_share_percentage' => $agreement->investor_profit_share_percentage,
+                'farm_profit_share_percentage' => $agreement->farm_profit_share_percentage,
+                'starts_on' => $agreement->starts_on?->toDateString(),
+                'ends_on' => $agreement->ends_on?->toDateString(),
+            ]);
 
-        $this->recordAssistantAudit('agreement_funding_updated', $updated, ['investor_agreement_id' => $updated->id]);
+            $this->recordAssistantAudit('agreement_funding_updated', $updated, ['investor_agreement_id' => $updated->id]);
 
-        return $this->encodeResult([
-            'updated' => true,
-            'investor_agreement_id' => $updated->id,
-            'title' => $updated->title,
-            'amount_funded' => Money::toDecimal($updated->amount_funded_minor),
-            'currency' => $updated->currency,
-        ]);
+            return $this->encodeResult([
+                'updated' => true,
+                'investor_agreement_id' => $updated->id,
+                'title' => $updated->title,
+                'amount_funded' => Money::toDecimal($updated->amount_funded_minor),
+                'currency' => $updated->currency,
+            ]);
+        });
     }
 
     /**
