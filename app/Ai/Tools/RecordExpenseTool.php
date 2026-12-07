@@ -40,63 +40,65 @@ class RecordExpenseTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageFinance')) {
-            return $this->encodeResult(['error' => 'Not authorized to record expenses.']);
-        }
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageFinance')) {
+                return $this->encodeResult(['error' => 'Not authorized to record expenses.']);
+            }
 
-        $amountMinor = $this->parsePositiveMinorAmount($request['amount'] ?? null);
-        $incurredOn = $this->parseDateString($request['incurred_on'] ?? null);
-        $description = trim((string) ($request['description'] ?? ''));
+            $amountMinor = $this->parsePositiveMinorAmount($request['amount'] ?? null);
+            $incurredOn = $this->parseDateString($request['incurred_on'] ?? null);
+            $description = trim((string) ($request['description'] ?? ''));
 
-        if ($amountMinor === null || $incurredOn === null || $description === '') {
-            return $this->encodeResult(['error' => 'Valid positive amount, YYYY-MM-DD incurred_on date, and description are required.']);
-        }
+            if ($amountMinor === null || $incurredOn === null || $description === '') {
+                return $this->encodeResult(['error' => 'Valid positive amount, YYYY-MM-DD incurred_on date, and description are required.']);
+            }
 
-        $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
-        $category = ExpenseCategory::query()->where('team_id', $this->team->id)->find($request->integer('expense_category_id'));
+            $farm = Farm::query()->where('team_id', $this->team->id)->find($request->integer('farm_id'));
+            $category = ExpenseCategory::query()->where('team_id', $this->team->id)->find($request->integer('expense_category_id'));
 
-        if ($farm === null || $category === null) {
-            return $this->encodeResult(['error' => 'The selected farm or expense category was not found in this workspace.']);
-        }
+            if ($farm === null || $category === null) {
+                return $this->encodeResult(['error' => 'The selected farm or expense category was not found in this workspace.']);
+            }
 
-        $cycleId = $request->integer('production_cycle_id');
-        if ($cycleId > 0 && ! ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($cycleId)->exists()) {
-            return $this->encodeResult(['error' => 'The production cycle does not belong to the selected farm.']);
-        }
+            $cycleId = $request->integer('production_cycle_id');
+            if ($cycleId > 0 && ! ProductionCycle::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($cycleId)->exists()) {
+                return $this->encodeResult(['error' => 'The production cycle does not belong to the selected farm.']);
+            }
 
-        $agreementId = $request->integer('investor_agreement_id');
-        if ($agreementId > 0 && ! InvestorAgreement::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($agreementId)->exists()) {
-            return $this->encodeResult(['error' => 'The investor agreement does not belong to the selected farm.']);
-        }
+            $agreementId = $request->integer('investor_agreement_id');
+            if ($agreementId > 0 && ! InvestorAgreement::query()->where('team_id', $this->team->id)->where('farm_id', $farm->id)->whereKey($agreementId)->exists()) {
+                return $this->encodeResult(['error' => 'The investor agreement does not belong to the selected farm.']);
+            }
 
-        $visibility = InvestorVisibilityStatus::tryFrom((string) ($request['investor_visibility_status'] ?? InvestorVisibilityStatus::Private->value))
-            ?? InvestorVisibilityStatus::Private;
+            $visibility = InvestorVisibilityStatus::tryFrom((string) ($request['investor_visibility_status'] ?? InvestorVisibilityStatus::Private->value))
+                ?? InvestorVisibilityStatus::Private;
 
-        $expense = app(RecordExpense::class)->handle($this->team, $this->user, [
-            'farm_id' => $farm->id,
-            'production_cycle_id' => $cycleId > 0 ? $cycleId : null,
-            'investor_agreement_id' => $agreementId > 0 ? $agreementId : null,
-            'expense_category_id' => $category->id,
-            'incurred_on' => $incurredOn,
-            'vendor' => $request->filled('vendor') ? trim((string) $request['vendor']) : null,
-            'description' => $description,
-            'amount_minor' => $amountMinor,
-            'status' => ExpenseStatus::Approved->value,
-            'investor_visibility_status' => $visibility,
-        ]);
+            $expense = app(RecordExpense::class)->handle($this->team, $this->user, [
+                'farm_id' => $farm->id,
+                'production_cycle_id' => $cycleId > 0 ? $cycleId : null,
+                'investor_agreement_id' => $agreementId > 0 ? $agreementId : null,
+                'expense_category_id' => $category->id,
+                'incurred_on' => $incurredOn,
+                'vendor' => $request->filled('vendor') ? trim((string) $request['vendor']) : null,
+                'description' => $description,
+                'amount_minor' => $amountMinor,
+                'status' => ExpenseStatus::Approved->value,
+                'investor_visibility_status' => $visibility,
+            ]);
 
-        $this->recordAssistantAudit('expense_recorded', $expense, ['expense_id' => $expense->id]);
+            $this->recordAssistantAudit('expense_recorded', $expense, ['expense_id' => $expense->id]);
 
-        return $this->encodeResult([
-            'recorded' => true,
-            'expense_id' => $expense->id,
-            'farm' => $farm->name,
-            'category' => $category->name,
-            'amount' => Money::toDecimal($expense->amount_minor),
-            'currency' => $expense->currency,
-            'incurred_on' => $incurredOn,
-            'status' => $expense->status->value,
-        ]);
+            return $this->encodeResult([
+                'recorded' => true,
+                'expense_id' => $expense->id,
+                'farm' => $farm->name,
+                'category' => $category->name,
+                'amount' => Money::toDecimal($expense->amount_minor),
+                'currency' => $expense->currency,
+                'incurred_on' => $incurredOn,
+                'status' => $expense->status->value,
+            ]);
+        });
     }
 
     /**

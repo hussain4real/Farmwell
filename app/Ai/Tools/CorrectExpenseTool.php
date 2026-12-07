@@ -33,27 +33,29 @@ class CorrectExpenseTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('manageFinance')) {
-            return $this->encodeResult(['error' => 'Only finance managers can correct expenses.']);
-        }
-
-        try {
-            $data = $request->validate(CorrectExpense::rules() + ['expense_id' => ['required', 'integer', 'min:1']]);
-            $id = (int) $data['expense_id'];
-            unset($data['expense_id']);
-
-            if (count($data) === 1) {
-                return $this->encodeResult(['error' => 'Provide at least one expense detail to correct.']);
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('manageFinance')) {
+                return $this->encodeResult(['error' => 'Only finance managers can correct expenses.']);
             }
 
-            app(CorrectExpense::class)->handle($this->team, $this->user, $id, $data);
-        } catch (ValidationException $exception) {
-            return $this->encodeResult(['error' => $exception->getMessage(), 'fields' => $exception->errors()]);
-        } catch (ModelNotFoundException) {
-            return $this->encodeResult(['error' => 'Record not found in this workspace.']);
-        }
+            try {
+                $data = $request->validate(CorrectExpense::rules() + ['expense_id' => ['required', 'integer', 'min:1']]);
+                $id = (int) $data['expense_id'];
+                unset($data['expense_id']);
 
-        return $this->encodeResult(['corrected' => true, 'expense_id' => $id]);
+                if (count($data) === 1) {
+                    return $this->encodeResult(['error' => 'Provide at least one expense detail to correct.']);
+                }
+
+                app(CorrectExpense::class)->handle($this->team, $this->user, $id, $data);
+            } catch (ValidationException $exception) {
+                return $this->encodeResult(['error' => $exception->getMessage(), 'fields' => $exception->errors()]);
+            } catch (ModelNotFoundException) {
+                return $this->encodeResult(['error' => 'Record not found in this workspace.']);
+            }
+
+            return $this->encodeResult(['corrected' => true, 'expense_id' => $id]);
+        });
     }
 
     /** @return array<string, Type> */

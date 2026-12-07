@@ -37,59 +37,61 @@ class DecideApprovalRequestTool implements Approvable, Tool
 
     public function handle(Request $request): string
     {
-        if (! $this->allows('viewInvestorPortal') || $this->user->teamRole($this->team) !== TeamRole::Investor) {
-            return $this->encodeResult(['error' => 'Only the assigned investor can decide investor approval requests.']);
-        }
-
-        $decision = ApprovalRequestStatus::tryFrom((string) ($request['decision'] ?? ''));
-        if (! in_array($decision, [
-            ApprovalRequestStatus::Approved,
-            ApprovalRequestStatus::Rejected,
-            ApprovalRequestStatus::ClarificationRequested,
-        ], true)) {
-            return $this->encodeResult(['error' => 'Decision must be approved, rejected, or clarification_requested.']);
-        }
-
-        $approvalRequest = ApprovalRequest::query()
-            ->where('team_id', $this->team->id)
-            ->with('investorAgreement')
-            ->find($request->integer('approval_request_id'));
-
-        if ($approvalRequest === null || $approvalRequest->investorAgreement->investor_id !== $this->user->id) {
-            return $this->encodeResult(['error' => 'Approval request not found for your investor agreements.']);
-        }
-
-        $approvedMinor = null;
-        if ($request->filled('approved_amount')) {
-            $approvedMinor = $this->parsePositiveMinorAmount($request['approved_amount']);
-            if ($approvedMinor === null) {
-                return $this->encodeResult(['error' => 'approved_amount must be a positive decimal amount.']);
+        return $this->safely(function () use ($request): string {
+            if (! $this->allows('viewInvestorPortal') || $this->user->teamRole($this->team) !== TeamRole::Investor) {
+                return $this->encodeResult(['error' => 'Only the assigned investor can decide investor approval requests.']);
             }
-        }
 
-        try {
-            $decided = app(DecideApprovalRequest::class)->handle(
-                team: $this->team,
-                approvalRequest: $approvalRequest,
-                actor: $this->user,
-                status: $decision,
-                approvedAmountMinor: $approvedMinor,
-                comment: $request->filled('comment') ? trim((string) $request['comment']) : null,
-                reviewToken: $request->filled('review_token') ? (string) $request['review_token'] : null,
-            );
-        } catch (ValidationException $exception) {
-            return $this->encodeResult(['error' => $exception->getMessage()]);
-        }
+            $decision = ApprovalRequestStatus::tryFrom((string) ($request['decision'] ?? ''));
+            if (! in_array($decision, [
+                ApprovalRequestStatus::Approved,
+                ApprovalRequestStatus::Rejected,
+                ApprovalRequestStatus::ClarificationRequested,
+            ], true)) {
+                return $this->encodeResult(['error' => 'Decision must be approved, rejected, or clarification_requested.']);
+            }
 
-        $this->recordAssistantAudit('approval_decided', $decided, ['approval_request_id' => $decided->id]);
+            $approvalRequest = ApprovalRequest::query()
+                ->where('team_id', $this->team->id)
+                ->with('investorAgreement')
+                ->find($request->integer('approval_request_id'));
 
-        return $this->encodeResult([
-            'decided' => true,
-            'approval_request_id' => $decided->id,
-            'status' => $decided->status->value,
-            'approved_amount' => $decided->approved_amount_minor !== null ? Money::toDecimal($decided->approved_amount_minor) : null,
-            'currency' => $decided->currency,
-        ]);
+            if ($approvalRequest === null || $approvalRequest->investorAgreement->investor_id !== $this->user->id) {
+                return $this->encodeResult(['error' => 'Approval request not found for your investor agreements.']);
+            }
+
+            $approvedMinor = null;
+            if ($request->filled('approved_amount')) {
+                $approvedMinor = $this->parsePositiveMinorAmount($request['approved_amount']);
+                if ($approvedMinor === null) {
+                    return $this->encodeResult(['error' => 'approved_amount must be a positive decimal amount.']);
+                }
+            }
+
+            try {
+                $decided = app(DecideApprovalRequest::class)->handle(
+                    team: $this->team,
+                    approvalRequest: $approvalRequest,
+                    actor: $this->user,
+                    status: $decision,
+                    approvedAmountMinor: $approvedMinor,
+                    comment: $request->filled('comment') ? trim((string) $request['comment']) : null,
+                    reviewToken: $request->filled('review_token') ? (string) $request['review_token'] : null,
+                );
+            } catch (ValidationException $exception) {
+                return $this->encodeResult(['error' => $exception->getMessage()]);
+            }
+
+            $this->recordAssistantAudit('approval_decided', $decided, ['approval_request_id' => $decided->id]);
+
+            return $this->encodeResult([
+                'decided' => true,
+                'approval_request_id' => $decided->id,
+                'status' => $decided->status->value,
+                'approved_amount' => $decided->approved_amount_minor !== null ? Money::toDecimal($decided->approved_amount_minor) : null,
+                'currency' => $decided->currency,
+            ]);
+        });
     }
 
     /**

@@ -26,61 +26,63 @@ class ListPendingApprovalsTool implements Tool
 
     public function handle(Request $request): string
     {
-        $canViewWorkspace = $this->allows('viewApprovalRequests');
-        $canViewPortal = $this->allows('viewInvestorPortal');
+        return $this->safely(function () use ($request): string {
+            $canViewWorkspace = $this->allows('viewApprovalRequests');
+            $canViewPortal = $this->allows('viewInvestorPortal');
 
-        if (! $canViewWorkspace && ! $canViewPortal) {
-            return $this->encodeResult(['error' => 'Not authorized to view approval requests.']);
-        }
+            if (! $canViewWorkspace && ! $canViewPortal) {
+                return $this->encodeResult(['error' => 'Not authorized to view approval requests.']);
+            }
 
-        $investorOnly = ! $canViewWorkspace || $this->user->teamRole($this->team) === TeamRole::Investor;
+            $investorOnly = ! $canViewWorkspace || $this->user->teamRole($this->team) === TeamRole::Investor;
 
-        $requests = ApprovalRequest::query()
-            ->where('team_id', $this->team->id)
-            ->whereIn('status', [
-                ApprovalRequestStatus::Pending->value,
-                ApprovalRequestStatus::ClarificationRequested->value,
-            ])
-            ->when(
-                $investorOnly,
-                fn ($query) => $query->whereHas('investorAgreement', fn ($agreement) => $agreement->where('investor_id', $this->user->id)),
-            )
-            ->when($request->integer('agreement_id') > 0, fn ($query) => $query->where('investor_agreement_id', $request->integer('agreement_id')))
-            ->when($request->integer('approval_request_id') > 0, fn ($query) => $query->whereKey($request->integer('approval_request_id')))
-            ->with([
-                'investorAgreement:id,title',
-                'subject',
-                'clarificationReplies' => fn ($query) => $query->where('team_id', $this->team->id)->oldest('id'),
-                'clarificationReplies.author:id,name',
-            ])
-            ->latest('id')
-            ->limit(15)
-            ->get();
+            $requests = ApprovalRequest::query()
+                ->where('team_id', $this->team->id)
+                ->whereIn('status', [
+                    ApprovalRequestStatus::Pending->value,
+                    ApprovalRequestStatus::ClarificationRequested->value,
+                ])
+                ->when(
+                    $investorOnly,
+                    fn ($query) => $query->whereHas('investorAgreement', fn ($agreement) => $agreement->where('investor_id', $this->user->id)),
+                )
+                ->when($request->integer('agreement_id') > 0, fn ($query) => $query->where('investor_agreement_id', $request->integer('agreement_id')))
+                ->when($request->integer('approval_request_id') > 0, fn ($query) => $query->whereKey($request->integer('approval_request_id')))
+                ->with([
+                    'investorAgreement:id,title',
+                    'subject',
+                    'clarificationReplies' => fn ($query) => $query->where('team_id', $this->team->id)->oldest('id'),
+                    'clarificationReplies.author:id,name',
+                ])
+                ->latest('id')
+                ->limit(15)
+                ->get();
 
-        return $this->encodeResult([
-            'approval_requests' => $requests->map(fn (ApprovalRequest $item): array => [
-                'id' => $item->id,
-                'agreement_id' => $item->investor_agreement_id,
-                'agreement_title' => $item->investorAgreement?->title,
-                'request_type' => $item->request_type->value,
-                'status' => $item->status->value,
-                'requested_amount' => Money::toDecimal($item->requested_amount_minor),
-                'currency' => $item->currency,
-                'requester_comment' => $item->requester_comment,
-                'decision_comment' => $item->decision_comment,
-                'clarification_replies' => $item->clarificationReplies
-                    ->where('investor_agreement_id', $item->investor_agreement_id)
-                    ->values()
-                    ->map(fn (InvestorComment $reply): array => [
-                        'author_name' => $reply->author?->name,
-                        'body' => $reply->body,
-                        'posted_at' => $reply->created_at?->toISOString(),
-                    ])->all(),
-                'review_token' => $item->reviewToken(),
-                'subject_name' => $this->subjectName($item),
-                'requested_at' => $item->requested_at->toDateString(),
-            ])->all(),
-        ]);
+            return $this->encodeResult([
+                'approval_requests' => $requests->map(fn (ApprovalRequest $item): array => [
+                    'id' => $item->id,
+                    'agreement_id' => $item->investor_agreement_id,
+                    'agreement_title' => $item->investorAgreement?->title,
+                    'request_type' => $item->request_type->value,
+                    'status' => $item->status->value,
+                    'requested_amount' => Money::toDecimal($item->requested_amount_minor),
+                    'currency' => $item->currency,
+                    'requester_comment' => $item->requester_comment,
+                    'decision_comment' => $item->decision_comment,
+                    'clarification_replies' => $item->clarificationReplies
+                        ->where('investor_agreement_id', $item->investor_agreement_id)
+                        ->values()
+                        ->map(fn (InvestorComment $reply): array => [
+                            'author_name' => $reply->author?->name,
+                            'body' => $reply->body,
+                            'posted_at' => $reply->created_at?->toISOString(),
+                        ])->all(),
+                    'review_token' => $item->reviewToken(),
+                    'subject_name' => $this->subjectName($item),
+                    'requested_at' => $item->requested_at->toDateString(),
+                ])->all(),
+            ]);
+        });
     }
 
     private function subjectName(ApprovalRequest $request): ?string
