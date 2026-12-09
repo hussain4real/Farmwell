@@ -16,6 +16,7 @@ final readonly class AssistantRoutingDecision
         public bool $readOnly = false,
         public bool $flaggedOutOfScope = false,
         public bool $flaggedPromptInjection = false,
+        public ?string $reaction = null,
         public array $metadata = [],
     ) {}
 

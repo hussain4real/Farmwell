@@ -114,6 +114,8 @@ class AssistantController extends Controller
                         ];
                     }
 
+                    $rawMeta = $message->getAttribute('meta');
+
                     return [
                         'id' => $message->id,
                         'role' => $message->role,
@@ -121,6 +123,9 @@ class AssistantController extends Controller
                         'attachments' => $this->presentAttachments($currentTeam, $message),
                         'tool_calls' => $visibleToolCalls,
                         'input_form' => $inputForm,
+                        'reaction' => $message->role === 'user' && is_array($rawMeta) && is_string($rawMeta['reaction'] ?? null) && $rawMeta['reaction'] !== ''
+                            ? $rawMeta['reaction']
+                            : null,
                     ];
                 })
                 ->all();
@@ -211,7 +216,7 @@ class AssistantController extends Controller
             model: $routing->model ?? $this->assistantModel(),
         );
 
-        return $this->streamAgent($stream, $currentTeam, $user);
+        return $this->streamAgent($stream, $currentTeam, $user, $routing->reaction);
     }
 
     public function attachment(
@@ -543,13 +548,20 @@ class AssistantController extends Controller
         return is_string($model) && $model !== '' ? $model : null;
     }
 
-    private function streamAgent(StreamableAgentResponse $stream, Team $team, User $user): StreamedResponse
+    private function streamAgent(StreamableAgentResponse $stream, Team $team, User $user, ?string $userReaction = null): StreamedResponse
     {
-        return response()->stream(function () use ($stream, $team, $user): void {
+        return response()->stream(function () use ($stream, $team, $user, $userReaction): void {
             ob_implicit_flush(true);
             echo ": connected\n:".str_repeat(' ', 4096)."\n\n";
             $this->flushStreamOutput();
             $hasVisibleOutput = false;
+
+            if ($userReaction !== null) {
+                $this->emitStreamChunk(json_encode([
+                    'type' => 'user_reaction',
+                    'emoji' => $userReaction,
+                ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+            }
 
             try {
                 foreach ($stream as $event) {
@@ -582,6 +594,8 @@ class AssistantController extends Controller
                 }
 
                 if ($stream->conversationId !== null) {
+                    $this->persistUserReaction($stream->conversationId, $userReaction);
+
                     $this->emitStreamChunk(json_encode([
                         'type' => 'conversation',
                         'conversation_id' => $stream->conversationId,
@@ -608,6 +622,28 @@ class AssistantController extends Controller
             'Content-Type' => 'text/event-stream; charset=utf-8',
             'X-Accel-Buffering' => 'no',
         ]);
+    }
+
+    private function persistUserReaction(string $conversationId, ?string $userReaction): void
+    {
+        if ($userReaction === null) {
+            return;
+        }
+
+        $userMessage = ConversationMessage::query()
+            ->where('conversation_id', $conversationId)
+            ->where('role', 'user')
+            ->latest('id')
+            ->first();
+
+        if ($userMessage instanceof ConversationMessage) {
+            $rawMeta = $userMessage->getAttribute('meta');
+            $userMessage->setAttribute('meta', [
+                ...(is_array($rawMeta) ? $rawMeta : []),
+                'reaction' => $userReaction,
+            ]);
+            $userMessage->save();
+        }
     }
 
     private function emitStreamChunk(string $payload): void

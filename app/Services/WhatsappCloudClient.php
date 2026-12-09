@@ -64,6 +64,24 @@ class WhatsappCloudClient
         }
     }
 
+    public function sendReaction(string $toWaId, string $messageId, string $emoji): void
+    {
+        if ($messageId === '' || $emoji === '') {
+            return;
+        }
+
+        $this->postMessage([
+            'messaging_product' => 'whatsapp',
+            'recipient_type' => 'individual',
+            ...$this->recipientField($toWaId),
+            'type' => 'reaction',
+            'reaction' => [
+                'message_id' => $messageId,
+                'emoji' => $emoji,
+            ],
+        ]);
+    }
+
     /**
      * @param  list<array{id: string, title: string}>  $buttons
      */
