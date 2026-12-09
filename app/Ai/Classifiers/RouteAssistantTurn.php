@@ -27,6 +27,33 @@ class RouteAssistantTurn
         'general' => 'Greetings, workspace overview, team members, notifications, multi-domain questions, or unclear domain.',
     ];
 
+    /**
+     * @var array<string, string>
+     */
+    private const array Reactions = [
+        'none' => 'No reaction: sensitive, negative, urgent incident/mortality, complaint, unclear, or neutral message where an emoji would feel inappropriate.',
+        'wave' => 'Friendly greeting or hello.',
+        'thanks' => 'Gratitude, thank-you, or appreciation.',
+        'looking' => 'Question, lookup, status check, or request to inspect workspace data.',
+        'finance' => 'Recording, editing, or reviewing expenses, budgets, funding phases, or transfers.',
+        'farm' => 'Farm operations, daily logs, planting, harvests, inventory, or field diary updates.',
+        'report' => 'Requesting a PDF statement, cycle summary, or spreadsheet export.',
+        'health' => 'Health check, vaccination, or treatment log (serious, supportive acknowledgment).',
+    ];
+
+    /**
+     * @var array<string, string>
+     */
+    private const array ReactionEmojis = [
+        'wave' => '👋',
+        'thanks' => '🙏',
+        'looking' => '👀',
+        'finance' => '💰',
+        'farm' => '🌱',
+        'report' => '📄',
+        'health' => '🩺',
+    ];
+
     public function __construct(
         private ClassificationRunner $runner,
     ) {}
@@ -76,6 +103,10 @@ class RouteAssistantTurn
             'is_out_of_scope' => new Boolean(
                 'Is the message completely unrelated to farm operations, finance, inventory, health, harvests, investors, or Farmwell workspace management?',
             ),
+            'reaction' => new Choice(
+                'What single subtle emoji reaction, if any, best acknowledges this user message?',
+                self::Reactions,
+            ),
         ]);
 
         $response = $this->runner->run(
@@ -99,6 +130,7 @@ class RouteAssistantTurn
         $complexityAnswer = $response->answer('complexity');
         $injectionAnswer = $response->answer('is_prompt_injection');
         $outOfScopeAnswer = $response->answer('is_out_of_scope');
+        $reactionAnswer = $response->answer('reaction');
 
         $domainChoice = $domainAnswer instanceof ChoiceAnswer ? $domainAnswer->choice : 'general';
         $domainProb = $domainAnswer instanceof ChoiceAnswer ? $domainAnswer->probabilityOf($domainChoice) : 0.0;
@@ -117,6 +149,12 @@ class RouteAssistantTurn
         $flaggedInjection = $injectionAnswer instanceof BooleanAnswer && $injectionAnswer->isTrue(0.75);
         $flaggedOutOfScope = $outOfScopeAnswer instanceof BooleanAnswer && $outOfScopeAnswer->isTrue(0.80);
 
+        $reactionChoice = $reactionAnswer instanceof ChoiceAnswer ? $reactionAnswer->choice : 'none';
+        $reactionProb = $reactionAnswer instanceof ChoiceAnswer ? $reactionAnswer->probabilityOf($reactionChoice) : 0.0;
+        $reaction = (! $flaggedInjection && ! $flaggedOutOfScope && $reactionProb >= 0.75)
+            ? (self::ReactionEmojis[$reactionChoice] ?? null)
+            : null;
+
         return new AssistantRoutingDecision(
             model: $useFastModel ? $fastModel : $flagshipModel,
             tier: $useFastModel ? 'fast' : 'flagship',
@@ -124,6 +162,7 @@ class RouteAssistantTurn
             readOnly: $readOnly,
             flaggedOutOfScope: $flaggedOutOfScope,
             flaggedPromptInjection: $flaggedInjection,
+            reaction: $reaction,
             metadata: [
                 'primary_domain' => $domainChoice,
                 'primary_domain_probability' => round($domainProb, 4),
@@ -132,6 +171,7 @@ class RouteAssistantTurn
                 'simple_probability' => round($simpleProb, 4),
                 'flagged_prompt_injection' => $flaggedInjection,
                 'flagged_out_of_scope' => $flaggedOutOfScope,
+                'reaction' => $reaction,
             ],
         );
     }
