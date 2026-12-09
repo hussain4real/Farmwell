@@ -199,6 +199,15 @@ const showFollowUpSection = computed(() => {
                 >
                     {{ message.content }}
                 </div>
+
+                <span
+                    v-if="message.reaction"
+                    data-testid="assistant-user-reaction"
+                    class="-mt-1.5 mr-1 inline-flex items-center rounded-full border border-border/80 bg-card px-2 py-0.5 text-xs leading-none shadow-xs"
+                    :aria-label="`Assistant reacted with ${message.reaction}`"
+                >
+                    {{ message.reaction }}
+                </span>
             </div>
 
             <template v-else>
