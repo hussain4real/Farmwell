@@ -136,6 +136,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
                     $membership,
                     $suggestedPrompt !== '' ? $suggestedPrompt : 'Help',
                     null,
+                    $wamid,
                     $client,
                     $store,
                     $presentApprovals,
@@ -153,7 +154,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
                 return;
             }
 
-            $this->handleConversationTurn($session, $team, $user, $membership, $text, $media, $client, $store, $presentApprovals);
+            $this->handleConversationTurn($session, $team, $user, $membership, $text, $media, $wamid, $client, $store, $presentApprovals);
             $this->markEvent($event, 'processed');
         } catch (Throwable $exception) {
             report($exception);
@@ -509,6 +510,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         Membership $membership,
         string $text,
         ?array $media,
+        string $wamid,
         WhatsappCloudClient $client,
         DatabaseConversationStore $store,
         PresentPendingApprovals $presentApprovals,
@@ -565,6 +567,14 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             channel: 'whatsapp',
             hasAttachments: $attachments !== [],
         );
+
+        if ($routing->reaction !== null && $wamid !== '') {
+            try {
+                $client->sendReaction($session->wa_id, $wamid, $routing->reaction);
+            } catch (Throwable) {
+                // Emoji reactions are best-effort and must not block message processing.
+            }
+        }
 
         $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id, routing: $routing))
             ->continueOrStart($session->conversation_id, as: $membership)

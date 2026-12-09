@@ -44,6 +44,7 @@ export type AssistantMessage = {
     attachments: AssistantMessageAttachment[];
     tool_calls: ToolCallSummary[];
     input_form?: AssistantInputForm | null;
+    reaction?: string | null;
 };
 
 export type AssistantConversation = {
@@ -582,7 +583,7 @@ export function useFarmwellAssistant(
                 };
             });
 
-        messages.value.push({
+        const userMessage = reactive<AssistantMessage>({
             id: `user-${Date.now()}`,
             role: 'user',
             content:
@@ -592,7 +593,9 @@ export function useFarmwellAssistant(
                     : ''),
             attachments: optimisticAttachments,
             tool_calls: [],
+            reaction: null,
         });
+        messages.value.push(userMessage);
 
         const assistantDraft = reactive<AssistantMessage>({
             id: `assistant-${Date.now()}`,
@@ -650,7 +653,11 @@ export function useFarmwellAssistant(
                 });
             }
 
-            await handleAssistantResponse(response, assistantDraft);
+            await handleAssistantResponse(
+                response,
+                assistantDraft,
+                userMessage,
+            );
         } catch {
             errorMessage.value =
                 'Connection lost while talking to Farmwell Assistant.';
@@ -752,6 +759,7 @@ export function useFarmwellAssistant(
     async function handleAssistantResponse(
         response: Response,
         assistantDraft: AssistantMessage,
+        userMessage?: AssistantMessage,
     ): Promise<void> {
         if (response.status === 409) {
             const payload = (await response.json()) as {
@@ -842,6 +850,12 @@ export function useFarmwellAssistant(
                 const type = event.type;
 
                 if (
+                    type === 'user_reaction' &&
+                    typeof event.emoji === 'string' &&
+                    userMessage
+                ) {
+                    userMessage.reaction = event.emoji;
+                } else if (
                     type === 'conversation' &&
                     typeof event.conversation_id === 'string'
                 ) {
