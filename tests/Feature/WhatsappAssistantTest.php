@@ -5,6 +5,7 @@ use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\Tools\AskUserInputTool;
 use App\Ai\Tools\SendWhatsappReportPdfTool;
+use App\Enums\AiUsageFeature;
 use App\Enums\TeamRole;
 use App\Enums\WorkspacePlan;
 use App\Http\Middleware\SignalQueuedWork;
@@ -767,7 +768,8 @@ test('whatsapp assistant sends rich interactive follow-up cards, handles suggest
 
     $followUpAgent = new SuggestAssistantFollowUps($team, $user, channel: 'whatsapp');
     expect($followUpAgent->instructions())->toContain('max 20 characters')
-        ->and($followUpAgent->usageContext()['team_id'])->toBe($team->id);
+        ->and($followUpAgent->usageContext()['team_id'])->toBe($team->id)
+        ->and($followUpAgent->usageContext()['feature'])->toBe(AiUsageFeature::WhatsappAssistant);
 
     FarmwellAssistant::fake([
         "## Overview\n**Available:** ₦1,200",

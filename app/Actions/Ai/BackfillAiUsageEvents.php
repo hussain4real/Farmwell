@@ -6,6 +6,7 @@ use App\Ai\Agents\FarmwellAssistant;
 use App\Enums\AiUsageFeature;
 use App\Models\AiUsageEvent;
 use App\Models\Membership;
+use App\Models\WhatsappAssistantSession;
 use Laravel\Ai\Models\ConversationMessage;
 
 class BackfillAiUsageEvents
@@ -26,11 +27,23 @@ class BackfillAiUsageEvents
         /** @var array<int, array{team_id: ?int, user_id: ?int}> $memberships */
         $memberships = [];
         $membershipMorph = (new Membership)->getMorphClass();
+        $whatsappConversationIds = WhatsappAssistantSession::query()
+            ->whereNotNull('conversation_id')
+            ->pluck('conversation_id')
+            ->all();
+        $whatsappConversationMap = array_flip($whatsappConversationIds);
+
+        if ($whatsappConversationIds !== []) {
+            AiUsageEvent::query()
+                ->where('feature', AiUsageFeature::Assistant->value)
+                ->whereIn('conversation_id', $whatsappConversationIds)
+                ->update(['feature' => AiUsageFeature::WhatsappAssistant->value]);
+        }
 
         ConversationMessage::query()
             ->where('role', 'assistant')
             ->orderBy('id')
-            ->chunk(100, function ($messages) use (&$imported, &$skipped, &$memberships, $membershipMorph): void {
+            ->chunk(100, function ($messages) use (&$imported, &$skipped, &$memberships, $membershipMorph, $whatsappConversationMap): void {
                 $invocationIds = $messages
                     ->map(static fn (ConversationMessage $message): string => 'backfill:msg:'.$message->id)
                     ->all();
@@ -108,10 +121,13 @@ class BackfillAiUsageEvents
                         $toolCalls,
                     ))));
 
+                    $conversationId = $message->getAttribute('conversation_id');
                     $agentClass = (string) ($message->getAttribute('agent') ?: FarmwellAssistant::class);
-                    $feature = $agentClass === FarmwellAssistant::class
-                        ? AiUsageFeature::Assistant
-                        : AiUsageFeature::Other;
+                    $feature = match (true) {
+                        $agentClass !== FarmwellAssistant::class => AiUsageFeature::Other,
+                        is_string($conversationId) && isset($whatsappConversationMap[$conversationId]) => AiUsageFeature::WhatsappAssistant,
+                        default => AiUsageFeature::Assistant,
+                    };
 
                     $error = is_string($meta['error'] ?? null) && $meta['error'] !== ''
                         ? substr($meta['error'], 0, 255)

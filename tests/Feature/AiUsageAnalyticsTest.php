@@ -6,6 +6,7 @@ use App\Actions\Ai\SyncModelsDevPricing;
 use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Agents\InternalFarmSummary;
 use App\Ai\Agents\InvestorProgressSummary;
+use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Enums\AiUsageFeature;
 use App\Enums\PlatformRole;
 use App\Enums\TeamRole;
@@ -20,6 +21,7 @@ use App\Models\FarmActivity;
 use App\Models\InvestorAgreement;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\WhatsappAssistantSession;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
@@ -641,4 +643,109 @@ test('platform admin ai usage dashboard enforces authorization, aggregates chart
     // Backfill POST route records audit event
     $this->post(route('platform.ai-usage.backfill'))->assertRedirect();
     expect(AuditEvent::query()->where('action', 'platform.ai_usage_backfilled')->exists())->toBeTrue();
+});
+
+test('whatsapp assistant chats and follow-ups are categorized separately in ai usage analytics, routing, and backfill', function () {
+    $superAdmin = User::factory()->create(['platform_role' => PlatformRole::SuperAdmin]);
+    $farmer = User::factory()->create();
+    $team = Team::factory()->create();
+    $team->members()->attach($farmer, ['role' => TeamRole::Owner->value]);
+    $membership = $team->memberships()->where('user_id', $farmer->id)->firstOrFail();
+
+    AiModelPrice::factory()->create([
+        'provider' => 'gemini',
+        'model_id' => 'gemini-4-hydrogen',
+        'input_cost_per_million' => 1.5,
+        'output_cost_per_million' => 6.0,
+    ]);
+
+    // 1. Live WhatsApp assistant + follow-up usage contexts attribute to WhatsappAssistant
+    FarmwellAssistant::fake(['WhatsApp status reply.']);
+    (new FarmwellAssistant($team, $farmer, channel: 'whatsapp', whatsappRecipientWaId: '2348052774408'))
+        ->forUser($membership)
+        ->prompt('How are our ponds?');
+
+    SuggestAssistantFollowUps::fake([
+        ['suggestions' => ['Log feeding', 'Check balance']],
+    ]);
+    (new SuggestAssistantFollowUps($team, $farmer, channel: 'whatsapp'))
+        ->prompt('User: How are our ponds?');
+
+    $whatsappEvents = AiUsageEvent::query()
+        ->where('feature', AiUsageFeature::WhatsappAssistant->value)
+        ->orderBy('id')
+        ->get();
+
+    expect($whatsappEvents)->toHaveCount(2)
+        ->and($whatsappEvents[0]->agent_class)->toBe(FarmwellAssistant::class)
+        ->and($whatsappEvents[0]->metadata['channel'])->toBe('whatsapp')
+        ->and($whatsappEvents[1]->agent_class)->toBe(SuggestAssistantFollowUps::class)
+        ->and($whatsappEvents[1]->metadata['channel'])->toBe('whatsapp');
+
+    // 2. Backfill attributes WhatsApp session conversations and reclassifies legacy assistant rows
+    $waConversationId = (string) Str::uuid7();
+    Conversation::query()->create([
+        'id' => $waConversationId,
+        'participant_type' => $membership->getMorphClass(),
+        'participant_id' => $membership->getKey(),
+        'title' => 'WhatsApp Chat',
+    ]);
+    WhatsappAssistantSession::query()->create([
+        'wa_id' => '2348052774408',
+        'user_id' => $farmer->id,
+        'team_id' => $team->id,
+        'conversation_id' => $waConversationId,
+        'is_active' => true,
+        'last_inbound_at' => now(),
+    ]);
+
+    $legacyEvent = AiUsageEvent::factory()->create([
+        'team_id' => $team->id,
+        'user_id' => $farmer->id,
+        'feature' => AiUsageFeature::Assistant,
+        'conversation_id' => $waConversationId,
+        'metadata' => ['routing_tier' => 'fast', 'routed_domains' => ['field_work'], 'read_only' => true],
+        'occurred_at' => now(),
+    ]);
+
+    $waMsgId = (string) Str::uuid7();
+    ConversationMessage::query()->create([
+        'id' => $waMsgId,
+        'conversation_id' => $waConversationId,
+        'participant_type' => $membership->getMorphClass(),
+        'participant_id' => $membership->getKey(),
+        'agent' => FarmwellAssistant::class,
+        'role' => 'assistant',
+        'content' => 'Recorded feeding.',
+        'attachments' => [],
+        'steps' => [],
+        'usage' => ['input_tokens' => 1000, 'output_tokens' => 200],
+        'meta' => ['provider' => 'gemini', 'model' => 'gemini-4-hydrogen'],
+        'status' => 'completed',
+    ]);
+
+    expect(app(BackfillAiUsageEvents::class)->handle())->toBe(['imported' => 2, 'skipped' => 0]);
+    expect($legacyEvent->fresh()->feature)->toBe(AiUsageFeature::WhatsappAssistant);
+    expect(AiUsageEvent::query()->where('invocation_id', 'backfill:msg:'.$waMsgId)->sole()->feature)
+        ->toBe(AiUsageFeature::WhatsappAssistant);
+
+    // 3. Dashboard exposes filter option, filters by whatsapp_assistant, keeps routed calls in modelRouting, and exports label
+    $this->actingAs($superAdmin)
+        ->get(route('platform.ai-usage.index', ['range' => '30d', 'feature' => AiUsageFeature::WhatsappAssistant->value]))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('filters.feature', AiUsageFeature::WhatsappAssistant->value)
+            ->where('summary.totalCalls', 4)
+            ->where('byFeature.0.feature', AiUsageFeature::WhatsappAssistant->value)
+            ->where('byFeature.0.label', 'WhatsApp Assistant')
+            ->where('modelRouting.routedCalls', 1)
+            ->where('modelRouting.fastCalls', 1)
+            ->where('filterOptions.features', fn ($features) => collect($features)->contains(
+                static fn (array $item): bool => $item['value'] === 'whatsapp_assistant' && $item['label'] === 'WhatsApp Assistant',
+            )));
+
+    $csv = $this->get(route('platform.ai-usage.export', ['range' => '30d', 'feature' => AiUsageFeature::WhatsappAssistant->value]))
+        ->assertOk()
+        ->streamedContent();
+    expect($csv)->toContain('WhatsApp Assistant');
 });
