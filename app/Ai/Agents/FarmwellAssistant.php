@@ -71,20 +71,23 @@ class FarmwellAssistant implements Agent, Conversational, HasProviderOptions, Ha
      */
     public function usageContext(): array
     {
-        $metadata = $this->routing === null ? [] : [
-            'routing_tier' => $this->routing->tier,
-            'routed_domains' => $this->routing->domains ?? ['all'],
-            'read_only' => $this->routing->readOnly,
-            'complexity' => $this->routing->metadata['complexity'] ?? null,
-            'simple_probability' => $this->routing->metadata['simple_probability'] ?? null,
-            'flagged_out_of_scope' => $this->routing->flaggedOutOfScope,
-            'flagged_prompt_injection' => $this->routing->flaggedPromptInjection,
+        $metadata = [
+            ...($this->channel === 'whatsapp' ? ['channel' => 'whatsapp'] : []),
+            ...($this->routing === null ? [] : [
+                'routing_tier' => $this->routing->tier,
+                'routed_domains' => $this->routing->domains ?? ['all'],
+                'read_only' => $this->routing->readOnly,
+                'complexity' => $this->routing->metadata['complexity'] ?? null,
+                'simple_probability' => $this->routing->metadata['simple_probability'] ?? null,
+                'flagged_out_of_scope' => $this->routing->flaggedOutOfScope,
+                'flagged_prompt_injection' => $this->routing->flaggedPromptInjection,
+            ]),
         ];
 
         return [
             'team_id' => $this->team->id,
             'user_id' => $this->user->id,
-            'feature' => AiUsageFeature::Assistant,
+            'feature' => AiUsageFeature::forAssistantChannel($this->channel),
             ...($metadata !== [] ? ['metadata' => $metadata] : []),
         ];
     }

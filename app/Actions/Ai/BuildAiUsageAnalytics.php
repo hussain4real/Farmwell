@@ -601,7 +601,7 @@ class BuildAiUsageAnalytics
     private function buildModelRouting(Collection $events): array
     {
         $routedAssistant = $events->filter(
-            static fn (AiUsageEvent $event): bool => $event->feature === AiUsageFeature::Assistant
+            static fn (AiUsageEvent $event): bool => in_array($event->feature, [AiUsageFeature::Assistant, AiUsageFeature::WhatsappAssistant], true)
                 && is_string($event->metadata['routing_tier'] ?? null),
         );
 
