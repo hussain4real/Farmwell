@@ -45,6 +45,36 @@ class PlatformImpersonation
     }
 
     /**
+     * Resolve the active Super Admin impersonator for an impersonation context, if valid.
+     *
+     * @param  array{
+     *     id: string,
+     *     impersonator_id: int,
+     *     impersonator_name: string,
+     *     target_user_id: int,
+     *     target_user_name: string,
+     *     target_user_email: ?string,
+     *     reason: string,
+     *     started_at: int,
+     *     expires_at: int,
+     * }  $context
+     */
+    public static function resolveImpersonator(array $context): ?User
+    {
+        if ($context['expires_at'] <= now()->timestamp) {
+            return null;
+        }
+
+        $impersonator = User::find($context['impersonator_id']);
+
+        if (! $impersonator instanceof User || $impersonator->platform_role !== PlatformRole::SuperAdmin) {
+            return null;
+        }
+
+        return $impersonator;
+    }
+
+    /**
      * Switch the active session to the target user and record an audit event.
      */
     public function start(Request $request, User $impersonator, User $target, string $reason, RecordAuditEvent $audit): RedirectResponse
@@ -132,7 +162,7 @@ class PlatformImpersonation
         return to_route('platform.index');
     }
 
-    protected function resolveTeam(User $target): ?Team
+    public function resolveTeam(User $target): ?Team
     {
         if ($target->currentTeam instanceof Team && $target->belongsToTeam($target->currentTeam)) {
             return $target->currentTeam;

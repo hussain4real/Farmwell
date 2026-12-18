@@ -6,8 +6,10 @@ use App\Enums\FarmTaskStatus;
 use App\Enums\PlatformRole;
 use App\Enums\TeamRole;
 use App\Http\Controllers\Settings\NotificationSettingsController;
+use App\Http\Middleware\EnsurePlatformImpersonationValid;
 use App\Http\Middleware\SignalQueuedWork;
 use App\Models\ApprovalRequest;
+use App\Models\AuditEvent;
 use App\Models\FarmTask;
 use App\Models\InvestorAgreement;
 use App\Models\NotificationDelivery;
@@ -372,4 +374,134 @@ test('notification settings update push channels, quiet hours, timezone, pause p
 
     $this->withSession($impersonation)->post(route('settings.notifications.pause'), ['preset' => '1h'])->assertForbidden();
     $this->withSession($impersonation)->delete(route('settings.notifications.resume'))->assertForbidden();
+});
+
+test('super admin impersonating a verified user can enable WhatsApp notifications with audit trail while device push and pause stay blocked', function () {
+    config([
+        'services.whatsapp_cloud.enabled' => true,
+        'notifications.vapid.public_key' => 'public',
+        'notifications.vapid.private_key' => 'private',
+    ]);
+
+    $admin = User::factory()->create(['platform_role' => PlatformRole::SuperAdmin]);
+    $farmer = User::factory()->create([
+        'name' => 'Muhammad Ibrahim Sani',
+        'email' => null,
+        'email_verified_at' => null,
+        'phone' => '+2348052774408',
+        'phone_verified_at' => now(),
+    ]);
+    $team = Team::factory()->create(['name' => 'Sani Fish Farm']);
+    $team->members()->attach($farmer, ['role' => TeamRole::Owner->value]);
+    $farmer->switchTeam($team);
+
+    $this->actingAs($admin)
+        ->post(route('platform.impersonate.store'), [
+            'user_id' => $farmer->id,
+            'reason' => 'Help farmer enable WhatsApp notifications',
+        ])
+        ->assertRedirect(route('dashboard', $team));
+
+    $this->get(route('settings.notifications.edit'))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('settings/Notifications')
+            ->where('whatsapp.enabled', true)
+            ->where('whatsapp.linked', true)
+            ->where('preferences.channels.operations.whatsapp', false));
+
+    $this->patch(route('settings.notifications.update'), [
+        'finance_email_enabled' => true,
+        'operations_email_enabled' => true,
+        'finance_push_enabled' => true,
+        'operations_push_enabled' => true,
+        'finance_whatsapp_enabled' => true,
+        'operations_whatsapp_enabled' => true,
+        'quiet_hours_enabled' => false,
+        'quiet_hours_start' => '22:00',
+        'quiet_hours_end' => '07:00',
+        'notification_timezone' => 'Africa/Lagos',
+    ])->assertRedirect();
+
+    $farmerPrefs = $farmer->fresh()->notificationPreferences();
+    expect($farmerPrefs->whatsappEnabled('finance'))->toBeTrue()
+        ->and($farmerPrefs->whatsappEnabled('operations'))->toBeTrue()
+        ->and($farmerPrefs->timezone())->toBe('Africa/Lagos')
+        ->and($admin->fresh()->notificationPreferences()->whatsappEnabled('operations'))->toBeFalse();
+
+    $audit = AuditEvent::query()->where('action', 'platform.notification_preferences_updated')->sole();
+    expect($audit->actor_id)->toBe($admin->id)
+        ->and($audit->subject_id)->toBe($farmer->id)
+        ->and($audit->team_id)->toBe($team->id)
+        ->and($audit->reason)->toBe('Help farmer enable WhatsApp notifications')
+        ->and($audit->old_values['notification_preferences']['channels']['operations']['whatsapp'])->toBeFalse()
+        ->and($audit->new_values['notification_preferences']['channels']['operations']['whatsapp'])->toBeTrue()
+        ->and($audit->metadata['impersonator_id'])->toBe($admin->id)
+        ->and($audit->metadata['target_user_id'])->toBe($farmer->id);
+
+    // Device-bound push actions and pause/resume controls must remain forbidden during impersonation
+    $pushData = [
+        'endpoint' => 'https://fcm.googleapis.com/fcm/send/impersonation-blocked',
+        'keys' => ['auth' => str_repeat('A', 22), 'p256dh' => 'B'.str_repeat('A', 86)],
+    ];
+    $this->postJson(route('settings.notifications.subscribe'), $pushData)->assertForbidden();
+    $this->deleteJson(route('settings.notifications.unsubscribe'))->assertForbidden();
+    $this->post(route('settings.notifications.pause'), ['preset' => '1h'])->assertForbidden();
+    $this->delete(route('settings.notifications.resume'))->assertForbidden();
+    expect(PushSubscription::count())->toBe(0);
+});
+
+test('notification preference updates reject forged, non-super-admin, or expired impersonation contexts', function () {
+    $nonAdmin = User::factory()->create(['platform_role' => null]);
+    $admin = User::factory()->create(['platform_role' => PlatformRole::SuperAdmin]);
+    $farmer = $this->member->refresh();
+
+    $payload = [
+        'finance_email_enabled' => true,
+        'operations_email_enabled' => true,
+        'operations_whatsapp_enabled' => true,
+    ];
+
+    $nonAdminSession = [
+        PlatformImpersonation::SessionKey => [
+            'id' => 'imp-non-admin',
+            'impersonator_id' => $nonAdmin->id,
+            'impersonator_name' => $nonAdmin->name,
+            'target_user_id' => $farmer->id,
+            'target_user_name' => $farmer->name,
+            'target_user_email' => $farmer->email,
+            'reason' => 'Forged session',
+            'started_at' => now()->timestamp,
+            'expires_at' => now()->addMinutes(30)->timestamp,
+        ],
+    ];
+
+    $this->withoutMiddleware(EnsurePlatformImpersonationValid::class)
+        ->actingAs($farmer)
+        ->withSession($nonAdminSession)
+        ->patch(route('settings.notifications.update'), $payload)
+        ->assertForbidden();
+
+    $expiredSession = [
+        PlatformImpersonation::SessionKey => [
+            'id' => 'imp-expired',
+            'impersonator_id' => $admin->id,
+            'impersonator_name' => $admin->name,
+            'target_user_id' => $farmer->id,
+            'target_user_name' => $farmer->name,
+            'target_user_email' => $farmer->email,
+            'reason' => 'Expired session',
+            'started_at' => now()->subHours(2)->timestamp,
+            'expires_at' => now()->subMinute()->timestamp,
+        ],
+    ];
+
+    $this->withoutMiddleware(EnsurePlatformImpersonationValid::class)
+        ->actingAs($farmer)
+        ->withSession($expiredSession)
+        ->patch(route('settings.notifications.update'), $payload)
+        ->assertForbidden();
+
+    expect($farmer->fresh()->notificationPreferences()->whatsappEnabled('operations'))->toBeFalse()
+        ->and(AuditEvent::query()->where('action', 'platform.notification_preferences_updated')->count())->toBe(0);
 });
