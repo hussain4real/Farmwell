@@ -9,6 +9,7 @@ use App\Models\FarmActivity;
 use App\Models\ReportArtifact;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\WhatsappAssistantSession;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -255,4 +256,42 @@ test('super admin can delete a farm only after exact name confirmation and recor
         'confirm_name' => $otherFarm->name,
         'reason' => 'Deleted team check',
     ])->assertNotFound();
+});
+
+test('platform users listing shows active whatsapp assistant link status without exposing phone numbers', function () {
+    $disconnected = User::factory()->create(['name' => 'Disconnected Farmer']);
+    $unlinked = User::factory()->create(['name' => 'Unlinked Farmer']);
+    $this->member->forceFill(['name' => 'Active Farmer'])->save();
+
+    $lastInbound = now()->subHours(3)->startOfSecond();
+
+    WhatsappAssistantSession::query()->create([
+        'wa_id' => '2348011112222',
+        'user_id' => $this->member->id,
+        'team_id' => $this->team->id,
+        'is_active' => true,
+        'last_inbound_at' => $lastInbound,
+    ]);
+
+    WhatsappAssistantSession::query()->create([
+        'wa_id' => '2348033334444',
+        'user_id' => $disconnected->id,
+        'team_id' => $this->team->id,
+        'is_active' => false,
+        'last_inbound_at' => now()->subDay(),
+    ]);
+
+    $this->get(route('platform.index'))
+        ->assertOk()
+        ->assertInertia(function (Assert $page) use ($disconnected, $unlinked): void {
+            $users = collect($page->toArray()['props']['users']['data'])->keyBy('id');
+
+            expect($users[$this->member->id]['whatsapp_linked'])->toBeTrue()
+                ->and($users[$this->member->id]['whatsapp_last_inbound_at'])->not->toBeNull()
+                ->and($users[$disconnected->id]['whatsapp_linked'])->toBeFalse()
+                ->and($users[$disconnected->id]['whatsapp_last_inbound_at'])->toBeNull()
+                ->and($users[$unlinked->id]['whatsapp_linked'])->toBeFalse()
+                ->and($users[$unlinked->id]['whatsapp_last_inbound_at'])->toBeNull()
+                ->and($users[$this->member->id])->not->toHaveKeys(['phone', 'wa_id']);
+        });
 });
