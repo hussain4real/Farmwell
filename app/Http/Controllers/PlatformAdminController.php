@@ -64,8 +64,17 @@ class PlatformAdminController extends Controller
                 }),
             'users' => User::query()->select(['id', 'name', 'email', 'platform_role'])
                 ->with('teams:id,name,slug')
+                ->withExists(['whatsappAssistantSessions as whatsapp_linked' => static fn ($query) => $query->where('is_active', true)])
+                ->withMax(['whatsappAssistantSessions as whatsapp_last_inbound_at' => static fn ($query) => $query->where('is_active', true)], 'last_inbound_at')
                 ->when($search !== '', fn ($query) => $query->where(fn ($q) => $q->where('name', 'like', '%'.$search.'%')->orWhere('email', 'like', '%'.$search.'%')))
-                ->orderBy('name')->paginate(15, ['*'], 'users_page')->withQueryString(),
+                ->orderBy('name')
+                ->paginate(15, ['*'], 'users_page')
+                ->withQueryString()
+                ->through(static fn (User $user): array => [
+                    ...$user->toArray(),
+                    'whatsapp_linked' => (bool) $user->getAttribute('whatsapp_linked'),
+                    'whatsapp_last_inbound_at' => $user->getAttribute('whatsapp_last_inbound_at'),
+                ]),
             'workspaces' => Team::query()
                 ->with(['settings' => $planSettings])
                 ->withCount(['farms', 'memberships'])
