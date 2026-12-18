@@ -91,6 +91,16 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
     }
 
     /**
+     * Get WhatsApp Assistant sessions linked to this user.
+     *
+     * @return HasMany<WhatsappAssistantSession, $this>
+     */
+    public function whatsappAssistantSessions(): HasMany
+    {
+        return $this->hasMany(WhatsappAssistantSession::class);
+    }
+
+    /**
      * Get the user's structured notification preferences.
      */
     public function notificationPreferences(): NotificationPreferences

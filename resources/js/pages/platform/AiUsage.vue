@@ -872,7 +872,7 @@ const lastSyncedText = computed(() => {
             <article class="rounded-xl border bg-card p-5">
                 <h2 class="text-base font-semibold">Cost by Feature</h2>
                 <p class="mb-4 text-xs text-muted-foreground">
-                    Spend and token volume attributed to each AI workflow.
+                    Click a feature to filter the dashboard to that AI workflow.
                 </p>
                 <p
                     v-if="!byFeature.length"
@@ -880,11 +880,26 @@ const lastSyncedText = computed(() => {
                 >
                     No feature usage recorded in this window.
                 </p>
-                <div v-else class="space-y-3">
-                    <div
+                <div v-else class="space-y-1.5">
+                    <button
                         v-for="row in byFeature"
                         :key="row.feature"
-                        class="space-y-1.5"
+                        type="button"
+                        :aria-pressed="filters.feature === row.feature"
+                        :class="[
+                            'w-full space-y-1.5 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+                            filters.feature === row.feature
+                                ? 'border-primary/40 bg-primary/5'
+                                : 'border-transparent hover:bg-muted/50',
+                        ]"
+                        @click="
+                            applyFilter({
+                                feature:
+                                    filters.feature === row.feature
+                                        ? null
+                                        : row.feature,
+                            })
+                        "
                     >
                         <div
                             class="flex items-center justify-between gap-2 text-sm"
@@ -918,7 +933,7 @@ const lastSyncedText = computed(() => {
                             {{ formatTokenCount(row.totalTokens) }} tokens ·
                             {{ row.toolCalls }} tool calls
                         </p>
-                    </div>
+                    </button>
                 </div>
             </article>
 
