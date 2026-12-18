@@ -13,15 +13,20 @@ return new class extends Migration
             return;
         }
 
-        DB::table('ai_usage_events')
-            ->where('feature', AiUsageFeature::Assistant->value)
-            ->whereIn(
-                'conversation_id',
-                DB::table('whatsapp_assistant_sessions')
-                    ->whereNotNull('conversation_id')
-                    ->select('conversation_id'),
-            )
-            ->update(['feature' => AiUsageFeature::WhatsappAssistant->value]);
+        $conversationIds = DB::table('whatsapp_assistant_sessions')
+            ->whereNotNull('conversation_id')
+            ->pluck('conversation_id')
+            ->map(static fn (mixed $id): string => (string) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        foreach (array_chunk($conversationIds, 500) as $chunk) {
+            DB::table('ai_usage_events')
+                ->where('feature', AiUsageFeature::Assistant->value)
+                ->whereIn('conversation_id', $chunk)
+                ->update(['feature' => AiUsageFeature::WhatsappAssistant->value]);
+        }
     }
 
     public function down(): void
