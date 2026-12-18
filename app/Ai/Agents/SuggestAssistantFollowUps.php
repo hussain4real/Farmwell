@@ -29,14 +29,15 @@ class SuggestAssistantFollowUps implements Agent, HasStructuredOutput, HasUsageC
     ) {}
 
     /**
-     * @return array{team_id: int, user_id: int, feature: AiUsageFeature}
+     * @return array{team_id: int, user_id: int, feature: AiUsageFeature, metadata?: array<string, mixed>}
      */
     public function usageContext(): array
     {
         return [
             'team_id' => $this->team->id,
             'user_id' => $this->user->id,
-            'feature' => AiUsageFeature::Assistant,
+            'feature' => AiUsageFeature::forAssistantChannel($this->channel),
+            ...($this->channel === 'whatsapp' ? ['metadata' => ['channel' => 'whatsapp']] : []),
         ];
     }
 
