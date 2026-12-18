@@ -5,6 +5,7 @@ namespace App\Enums;
 enum AiUsageFeature: string
 {
     case Assistant = 'assistant';
+    case WhatsappAssistant = 'whatsapp_assistant';
     case AssistantRouting = 'assistant_routing';
     case WhatsappIntakeTriage = 'whatsapp_intake_triage';
     case EvidenceVerification = 'evidence_verification';
@@ -21,6 +22,7 @@ enum AiUsageFeature: string
     {
         return match ($this) {
             self::Assistant => 'Farmwell Assistant',
+            self::WhatsappAssistant => 'WhatsApp Assistant',
             self::AssistantRouting => 'Assistant Routing',
             self::WhatsappIntakeTriage => 'WhatsApp Intake Triage',
             self::EvidenceVerification => 'Evidence Verification',
@@ -33,6 +35,13 @@ enum AiUsageFeature: string
             self::SummaryIntakeCleanup => 'WhatsApp Intake Cleanup',
             self::Other => 'Other AI Call',
         };
+    }
+
+    public static function forAssistantChannel(string $channel): self
+    {
+        return $channel === 'whatsapp'
+            ? self::WhatsappAssistant
+            : self::Assistant;
     }
 
     public static function fromSummaryType(string $type): self
