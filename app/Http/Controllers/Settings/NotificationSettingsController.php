@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Settings;
 
+use App\Actions\Audit\RecordAuditEvent;
 use App\Actions\Notifications\SendWorkspaceWhatsapp;
 use App\Http\Controllers\Controller;
 use App\Http\Middleware\SignalQueuedWork;
@@ -54,9 +55,12 @@ class NotificationSettingsController extends Controller
         ]);
     }
 
-    public function update(Request $request): RedirectResponse
+    public function update(Request $request, RecordAuditEvent $audit, PlatformImpersonation $platformImpersonation): RedirectResponse
     {
-        abort_if(PlatformImpersonation::context($request) !== null, 403);
+        $impersonation = PlatformImpersonation::context($request);
+        $impersonator = $impersonation !== null ? PlatformImpersonation::resolveImpersonator($impersonation) : null;
+        abort_if($impersonation !== null && ! $impersonator instanceof User, 403);
+
         $validated = $request->validate([
             'finance_email_enabled' => ['required', 'boolean'],
             'operations_email_enabled' => ['required', 'boolean'],
@@ -74,7 +78,14 @@ class NotificationSettingsController extends Controller
         assert($user instanceof User);
         $current = $user->notificationPreferences();
 
-        $user->forceFill([
+        $before = [
+            'finance_email_enabled' => (bool) $user->finance_email_enabled,
+            'operations_email_enabled' => (bool) $user->operations_email_enabled,
+            'notification_timezone' => $current->timezone(),
+            'notification_preferences' => $current->toFrontendArray(),
+        ];
+
+        $attributes = [
             'finance_email_enabled' => (bool) $validated['finance_email_enabled'],
             'operations_email_enabled' => (bool) $validated['operations_email_enabled'],
             'notification_timezone' => $validated['notification_timezone'] ?? $current->timezone(),
@@ -95,7 +106,35 @@ class NotificationSettingsController extends Controller
                     'end' => $validated['quiet_hours_end'] ?? $current->quietHoursEnd(),
                 ],
             ],
-        ])->save();
+        ];
+
+        DB::transaction(function () use ($user, $attributes, $before, $impersonation, $impersonator, $audit, $platformImpersonation): void {
+            $user->forceFill($attributes)->save();
+
+            if ($impersonation !== null && $impersonator instanceof User) {
+                $after = $user->notificationPreferences();
+
+                $audit->handle(
+                    $platformImpersonation->resolveTeam($user),
+                    $impersonator,
+                    'platform.notification_preferences_updated',
+                    $user,
+                    oldValues: $before,
+                    newValues: [
+                        'finance_email_enabled' => (bool) $user->finance_email_enabled,
+                        'operations_email_enabled' => (bool) $user->operations_email_enabled,
+                        'notification_timezone' => $after->timezone(),
+                        'notification_preferences' => $after->toFrontendArray(),
+                    ],
+                    reason: $impersonation['reason'],
+                    metadata: [
+                        'impersonation_id' => $impersonation['id'],
+                        'impersonator_id' => $impersonator->id,
+                        'target_user_id' => $user->id,
+                    ],
+                );
+            }
+        });
 
         Toast::success(__('Notification preferences saved.'))->flash();
 
