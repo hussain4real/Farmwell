@@ -3,6 +3,7 @@ import { Head, Link, router, useForm } from '@inertiajs/vue3';
 import {
     Building2,
     Layers,
+    MessageSquare,
     Power,
     Search,
     ShieldCheck,
@@ -71,6 +72,8 @@ type User = {
     name: string;
     email: string | null;
     platform_role: string | null;
+    whatsapp_linked?: boolean;
+    whatsapp_last_inbound_at?: string | null;
     teams: (Workspace & { pivot: { role: string } })[];
 };
 type Page<T> = {
@@ -602,13 +605,27 @@ function filter() {
                 class="flex flex-col justify-between gap-4 rounded-xl border bg-card p-5 sm:flex-row sm:items-center"
             >
                 <div class="min-w-0">
-                    <h3 class="font-semibold">
-                        {{ user.name }}
+                    <h3 class="flex flex-wrap items-center gap-2 font-semibold">
+                        <span>{{ user.name }}</span>
                         <span
                             v-if="user.platform_role === 'super_admin'"
-                            class="ml-2 text-xs text-primary"
+                            class="text-xs text-primary"
                             >Super Admin</span
                         >
+                        <Badge
+                            v-if="user.whatsapp_linked"
+                            variant="secondary"
+                            data-test="platform-user-whatsapp-badge"
+                            :title="
+                                user.whatsapp_last_inbound_at
+                                    ? `Last WhatsApp message: ${new Date(user.whatsapp_last_inbound_at).toLocaleString()}`
+                                    : 'WhatsApp Assistant linked'
+                            "
+                            class="gap-1 text-emerald-700 dark:text-emerald-300"
+                        >
+                            <MessageSquare class="size-3" aria-hidden="true" />
+                            WhatsApp linked
+                        </Badge>
                     </h3>
                     <p class="mt-1 text-sm break-words text-muted-foreground">
                         {{ user.email || 'Phone sign-in account' }}
