@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { router } from '@inertiajs/vue3';
 import {
+    ExternalLink,
     Maximize2,
     MessageSquarePlus,
     Sparkles,
+    Sprout,
     Trash2,
 } from 'lucide-vue-next';
 import { nextTick, onMounted, ref, watch } from 'vue';
@@ -52,6 +54,9 @@ async function scrollToBottom(): Promise<void> {
 
 const {
     currentTeam,
+    activeTeam,
+    availableWorkspaces,
+    isCrossWorkspaceContext,
     loadingHistory,
     streaming,
     deleting,
@@ -72,6 +77,7 @@ const {
     startNewConversation,
     selectConversation,
     deleteConversation,
+    switchWorkspaceContext,
     sendPrompt,
     resolveApproval,
     addAttachments,
@@ -111,8 +117,22 @@ function handleConversationSelect(value: unknown): void {
     }
 }
 
+function handleWorkspaceSelect(value: unknown): void {
+    if (typeof value !== 'string' || !value) {
+        return;
+    }
+
+    const target = availableWorkspaces.value.find(
+        (workspace) => workspace.slug === value,
+    );
+
+    if (target && target.slug !== activeTeam.value?.slug) {
+        void switchWorkspaceContext(target);
+    }
+}
+
 function openFullPage(): void {
-    const slug = currentTeam.value?.slug;
+    const slug = activeTeam.value?.slug ?? currentTeam.value?.slug;
 
     if (!slug) {
         return;
@@ -151,8 +171,8 @@ function openFullPage(): void {
                                 Farmwell Assistant
                             </SheetTitle>
                             <SheetDescription class="truncate text-xs">
-                                {{ currentTeam?.name }} · Actions require your
-                                approval
+                                {{ activeTeam?.name ?? currentTeam?.name }} ·
+                                Actions require your approval
                             </SheetDescription>
                         </div>
                     </div>
@@ -192,6 +212,77 @@ function openFullPage(): void {
                         >
                             <Trash2 class="size-4" />
                             <span class="sr-only">Delete conversation</span>
+                        </Button>
+                    </div>
+                </div>
+
+                <div v-if="availableWorkspaces.length > 1" class="mt-2.5">
+                    <Select
+                        :model-value="activeTeam?.slug ?? undefined"
+                        :disabled="streaming || loadingHistory"
+                        @update:model-value="handleWorkspaceSelect"
+                    >
+                        <SelectTrigger
+                            aria-label="Assistant workspace"
+                            size="sm"
+                            class="w-full rounded-lg border-input bg-background/85 text-xs font-medium text-foreground"
+                        >
+                            <Sprout class="size-3.5 shrink-0 text-primary" />
+                            <SelectValue
+                                :placeholder="
+                                    activeTeam?.name ?? 'Select workspace'
+                                "
+                            />
+                        </SelectTrigger>
+                        <SelectContent
+                            class="z-[60] max-w-[calc(100vw-2rem)] sm:max-w-[29rem]"
+                        >
+                            <SelectItem
+                                v-for="workspace in availableWorkspaces"
+                                :key="workspace.id"
+                                :value="workspace.slug"
+                                class="text-xs"
+                            >
+                                {{ workspace.name }}
+                            </SelectItem>
+                        </SelectContent>
+                    </Select>
+                </div>
+
+                <div
+                    v-if="isCrossWorkspaceContext && activeTeam && currentTeam"
+                    class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/[0.08] px-2.5 py-1.5 text-[11px]"
+                >
+                    <span class="truncate font-medium text-foreground">
+                        Answering in {{ activeTeam.name }}
+                    </span>
+                    <div class="flex items-center gap-1">
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            class="h-6 gap-1 rounded px-2 text-[10.5px]"
+                            :disabled="streaming"
+                            @click="openFullPage"
+                        >
+                            <ExternalLink class="size-2.5" />
+                            <span>Open</span>
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            class="h-6 rounded px-2 text-[10.5px] text-muted-foreground"
+                            :disabled="streaming"
+                            @click="
+                                switchWorkspaceContext({
+                                    id: currentTeam.id,
+                                    name: currentTeam.name,
+                                    slug: currentTeam.slug,
+                                })
+                            "
+                        >
+                            Reset
                         </Button>
                     </div>
                 </div>
@@ -265,11 +356,22 @@ function openFullPage(): void {
                     :streaming="streaming"
                     :error-message="errorMessage"
                     :copied-message-id="copiedMessageId"
+                    :active-workspace-name="activeTeam?.name ?? null"
+                    :is-cross-workspace="isCrossWorkspaceContext"
+                    :available-workspaces-count="availableWorkspaces.length"
                     variant="drawer"
                     @select-prompt="sendPrompt($event)"
                     @copy-message="copyMessageContent"
                     @resolve-approval="resolveApproval"
                     @clear-approval="approvalChoices.delete($event)"
+                    @select-clarification-workspace="
+                        (workspace, originalPrompt) =>
+                            switchWorkspaceContext(workspace, {
+                                rerunPrompt: originalPrompt,
+                                lockWorkspace: true,
+                            })
+                    "
+                    @switch-workspace="switchWorkspaceContext($event)"
                 />
             </div>
 

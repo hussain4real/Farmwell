@@ -26,6 +26,7 @@ class SendAssistantMessageRequest extends FormRequest
         return [
             'message' => ['required_without:attachments', 'nullable', 'string', 'max:2000'],
             'conversation_id' => ['nullable', 'uuid'],
+            'workspace_locked' => ['sometimes', 'boolean'],
             'attachments' => ['nullable', 'array', 'max:4'],
             'attachments.*' => ['file', 'max:10240', 'mimes:jpg,jpeg,png,webp,gif,pdf,csv,txt'],
         ];
