@@ -11,6 +11,7 @@ use Closure;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
+use Laravel\Ai\Tools\Request;
 use Throwable;
 
 trait InteractsWithFarmwellContext
@@ -18,7 +19,17 @@ trait InteractsWithFarmwellContext
     public function __construct(
         protected Team $team,
         protected User $user,
+        protected ?string $conversationId = null,
     ) {}
+
+    protected function attachEvidencePreference(Request $request): ?bool
+    {
+        if (! $request->has('attach_evidence')) {
+            return null;
+        }
+
+        return $request->boolean('attach_evidence');
+    }
 
     protected function allows(string $ability): bool
     {
