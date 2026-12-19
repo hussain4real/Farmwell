@@ -2,10 +2,13 @@
 
 namespace App\Ai\Tools;
 
+use App\Actions\Audit\RecordAuditEvent;
 use App\Actions\Finance\RecordExpense;
+use App\Ai\AttachConversationEvidence;
 use App\Ai\Tools\Concerns\InteractsWithFarmwellContext;
 use App\Enums\ExpenseStatus;
 use App\Enums\InvestorVisibilityStatus;
+use App\Models\Expense;
 use App\Models\ExpenseCategory;
 use App\Models\Farm;
 use App\Models\InvestorAgreement;
@@ -13,6 +16,7 @@ use App\Models\ProductionCycle;
 use App\Support\Money;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\JsonSchema\Types\Type;
+use Illuminate\Support\Str;
 use Laravel\Ai\Approvals\Approval;
 use Laravel\Ai\Concerns\InteractsWithApprovals;
 use Laravel\Ai\Contracts\Approvable;
@@ -34,8 +38,9 @@ class RecordExpenseTool implements Approvable, Tool
         $amount = (string) ($request['amount'] ?? '0');
         $date = (string) ($request['incurred_on'] ?? now()->toDateString());
         $summary = trim((string) ($request['description'] ?? 'Farm expense'));
+        $suffix = $request->boolean('attach_evidence') ? ' (with chat receipt)' : '';
 
-        return Approval::required("Record expense of {$amount} on {$date}: {$summary}");
+        return Approval::required("Record expense of {$amount} on {$date}: {$summary}{$suffix}");
     }
 
     public function handle(Request $request): string
@@ -86,7 +91,35 @@ class RecordExpenseTool implements Approvable, Tool
                 'investor_visibility_status' => $visibility,
             ]);
 
-            $this->recordAssistantAudit('expense_recorded', $expense, ['expense_id' => $expense->id]);
+            $receiptCaption = $request->filled('receipt_caption')
+                ? Str::limit(trim((string) $request['receipt_caption']), 255, '')
+                : null;
+            $evidenceAttachedCount = app(AttachConversationEvidence::class)->handle(
+                team: $this->team,
+                user: $this->user,
+                conversationId: $this->conversationId,
+                model: $expense,
+                collection: Expense::ReceiptsCollection,
+                attachEvidence: $this->attachEvidencePreference($request),
+                caption: $receiptCaption,
+            );
+
+            if ($evidenceAttachedCount > 0) {
+                app(RecordAuditEvent::class)->handle(
+                    team: $this->team,
+                    actor: $this->user,
+                    action: 'expense_receipt.attached',
+                    subject: $expense,
+                    newValues: [
+                        'receipt_count' => $evidenceAttachedCount,
+                    ],
+                );
+            }
+
+            $this->recordAssistantAudit('expense_recorded', $expense, [
+                'expense_id' => $expense->id,
+                'evidence_attached_count' => $evidenceAttachedCount,
+            ]);
 
             return $this->encodeResult([
                 'recorded' => true,
@@ -97,6 +130,7 @@ class RecordExpenseTool implements Approvable, Tool
                 'currency' => $expense->currency,
                 'incurred_on' => $incurredOn,
                 'status' => $expense->status->value,
+                'evidence_attached_count' => $evidenceAttachedCount,
             ]);
         });
     }
@@ -116,6 +150,8 @@ class RecordExpenseTool implements Approvable, Tool
             'investor_agreement_id' => $schema->integer(),
             'vendor' => $schema->string(),
             'investor_visibility_status' => $schema->string()->enum(['private', 'approved']),
+            'attach_evidence' => $schema->boolean()->description('Attach uploaded chat/WhatsApp receipt images or PDFs from the current turn as permanent receipts.'),
+            'receipt_caption' => $schema->string(),
         ];
     }
 }
