@@ -31,11 +31,13 @@ export type AssistantApprovalDecision =
 
 type Props = {
     approval: PendingApprovalItem;
+    workspaceName?: string | null;
     disabled?: boolean;
     selected?: AssistantApprovalDecision;
 };
 
 const props = withDefaults(defineProps<Props>(), {
+    workspaceName: null,
     disabled: false,
 });
 
@@ -46,12 +48,17 @@ const emit = defineEmits<{
 
 const TOOL_LABELS: Record<string, string> = {
     RecordExpenseTool: 'Record Expense',
+    CorrectExpenseTool: 'Correct Expense',
     CreateFundingPhaseTool: 'Create Funding Phase',
+    UpdateFundingRequestTool: 'Update Funding Request',
     RecordFundingReleaseTool: 'Record Funding Release',
     UpdateAgreementFundingTool: 'Update Agreement Funding',
     RecordDailyLogTool: 'Record Daily Log',
     RecordFarmActivityTool: 'Record Farm Activity',
     DecideApprovalRequestTool: 'Decide Approval Request',
+    DecideWorkspaceApprovalTool: 'Decide Workspace Approval',
+    ReplyToClarificationTool: 'Reply to Clarification',
+    SendWhatsappReportPdfTool: 'Send WhatsApp Report PDF',
 };
 
 const REFERENCE_LABELS: Record<string, string> = {
@@ -182,6 +189,29 @@ const selectionLabels = {
     reject: 'Selected to decline',
 };
 
+const selectionBadgeClasses = {
+    approve:
+        'border-emerald-500/40 bg-emerald-500/12 text-emerald-800 dark:text-emerald-200',
+    edit: 'border-primary/40 bg-primary/12 text-primary',
+    reject: 'border-destructive/40 bg-destructive/12 text-destructive',
+};
+
+function formatDisplayScalar(value: unknown): string {
+    if (typeof value === 'boolean') {
+        return value ? 'Yes' : 'No';
+    }
+
+    const str = String(value);
+
+    if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(str)) {
+        const spaced = str.replace(/_/g, ' ');
+
+        return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+    }
+
+    return str;
+}
+
 const argumentEntries = computed(() =>
     argumentFields(
         props.selected?.action === 'edit'
@@ -205,9 +235,16 @@ const argumentEntries = computed(() =>
                       ? formatCurrency(String(value), currency)
                       : typeof value === 'object'
                         ? JSON.stringify(value)
-                        : String(value);
+                        : formatDisplayScalar(value);
 
-        return { ...field, display, options, currency };
+        return {
+            ...field,
+            display,
+            options,
+            currency,
+            isBoolean: typeof value === 'boolean',
+            isLong: display.length > 60,
+        };
     }),
 );
 
@@ -325,167 +362,210 @@ function submitReject(): void {
 
 <template>
     <div
-        class="rounded-xl border border-amber-300/80 bg-amber-50/70 p-3.5 text-sm shadow-xs dark:border-amber-800/80 dark:bg-amber-950/30"
+        class="overflow-hidden rounded-2xl border border-amber-500/35 bg-card text-sm shadow-sm dark:border-amber-700/60"
         data-testid="assistant-approval-card"
     >
-        <div class="flex items-start justify-between gap-2">
+        <div
+            class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/[0.08] px-3.5 py-2.5 dark:border-amber-800/50 dark:bg-amber-500/[0.12]"
+        >
             <div
-                class="flex items-center gap-2 font-medium text-amber-950 dark:text-amber-100"
+                class="flex min-w-0 items-center gap-2 font-semibold text-amber-950 dark:text-amber-100"
             >
                 <ShieldAlert
                     class="size-4 shrink-0 text-amber-600 dark:text-amber-400"
                 />
-                <span>{{ toolTitle }}</span>
+                <span class="truncate">{{ toolTitle }}</span>
             </div>
-            <Badge
-                variant="outline"
-                class="border-amber-400/70 bg-amber-100/70 text-[11px] text-amber-900 dark:border-amber-700 dark:bg-amber-900/40 dark:text-amber-200"
-            >
-                {{
-                    selected
-                        ? selectionLabels[selected.action]
-                        : 'Approval required'
-                }}
-            </Badge>
-        </div>
-
-        <p
-            v-if="approval.reason"
-            class="mt-2 text-xs leading-relaxed text-amber-900/90 dark:text-amber-100/90"
-        >
-            {{ approval.reason }}
-        </p>
-
-        <dl
-            v-if="!editing && argumentEntries.length > 0"
-            class="mt-2.5 grid grid-cols-1 gap-1.5 rounded-lg border border-amber-200/70 bg-background/80 p-2.5 text-xs dark:border-amber-900/70"
-        >
-            <div
-                v-for="entry in argumentEntries"
-                :key="entry.path"
-                class="flex items-start justify-between gap-3"
-            >
-                <dt
-                    class="max-w-[45%] shrink-0 wrap-break-word text-muted-foreground capitalize"
+            <div class="flex flex-wrap items-center gap-1.5">
+                <Badge
+                    v-if="workspaceName"
+                    variant="outline"
+                    class="border-border/80 bg-background/85 text-[10.5px] font-medium text-foreground"
                 >
-                    {{ entry.label }}
-                </dt>
-                <dd
-                    class="max-w-[65%] min-w-0 text-right font-medium wrap-break-word text-foreground tabular-nums"
-                >
-                    {{ entry.display }}
-                </dd>
-            </div>
-        </dl>
-
-        <div
-            v-else-if="editing"
-            class="mt-2.5 space-y-2 rounded-lg border border-amber-200/70 bg-background p-2.5 dark:border-amber-900/70"
-        >
-            <div
-                v-for="entry in argumentEntries"
-                :key="entry.path"
-                class="space-y-1"
-            >
-                <Label
-                    :for="
-                        entry.options?.length || !entry.reference
-                            ? `approval-${approval.id}-${entry.path}`
-                            : undefined
+                    {{ workspaceName }}
+                </Badge>
+                <Badge
+                    variant="outline"
+                    class="text-[11px]"
+                    :class="
+                        selected
+                            ? selectionBadgeClasses[selected.action]
+                            : 'border-amber-500/40 bg-amber-100/80 text-amber-900 dark:border-amber-700 dark:bg-amber-900/50 dark:text-amber-200'
                     "
-                    class="text-xs text-muted-foreground capitalize"
                 >
-                    {{ entry.label
-                    }}{{ entry.currency ? ` (${entry.currency})` : '' }}
-                </Label>
-                <select
-                    v-if="entry.options?.length"
-                    :id="`approval-${approval.id}-${entry.path}`"
-                    v-model="draftValues[entry.path]"
-                    class="h-9 w-full rounded-md border bg-background px-2 text-xs"
-                    :disabled="disabled"
-                >
-                    <option value="" disabled>
-                        Select {{ entry.label.toLowerCase() }}
-                    </option>
-                    <option
-                        v-for="option in entry.options"
-                        :key="option.id"
-                        :value="String(option.id)"
-                    >
-                        {{ option.name }}
-                    </option>
-                </select>
-                <Input
-                    v-else-if="!entry.reference"
-                    :id="`approval-${approval.id}-${entry.path}`"
-                    v-model="draftValues[entry.path]"
-                    class="h-8 text-xs"
-                    :disabled="disabled"
-                />
-                <p v-else class="text-xs">{{ entry.display }}</p>
+                    {{
+                        selected
+                            ? selectionLabels[selected.action]
+                            : 'Approval required'
+                    }}
+                </Badge>
             </div>
         </div>
 
-        <Button
-            v-if="selected"
-            type="button"
-            variant="outline"
-            size="sm"
-            class="mt-3 min-h-12"
-            :disabled="disabled"
-            @click="emit('clear', approval.id)"
-        >
-            Change choice
-        </Button>
-
-        <div v-else class="mt-3 flex flex-wrap items-center gap-2">
-            <Button
-                v-if="!editing"
-                type="button"
-                size="sm"
-                class="h-8 gap-1.5"
-                :disabled="disabled"
-                @click="submitApprove"
+        <div class="p-3.5">
+            <p
+                v-if="approval.reason"
+                class="text-xs leading-relaxed text-foreground/85"
             >
-                <Check class="size-3.5" />
-                <span>Approve</span>
-            </Button>
-            <Button
-                v-else
-                type="button"
-                size="sm"
-                class="h-8 gap-1.5"
-                :disabled="disabled || hasUnresolvedReference"
-                @click="submitEdit"
+                {{ approval.reason }}
+            </p>
+
+            <dl
+                v-if="!editing && argumentEntries.length > 0"
+                class="mt-3 divide-y divide-border/60 rounded-xl border border-border/75 bg-muted/25 text-xs dark:bg-muted/15"
             >
-                <Check class="size-3.5" />
-                <span>Save &amp; Approve</span>
-            </Button>
+                <div
+                    v-for="entry in argumentEntries"
+                    :key="entry.path"
+                    class="px-3 py-2"
+                    :class="
+                        entry.isLong
+                            ? 'flex flex-col gap-0.5'
+                            : 'grid grid-cols-1 gap-1 sm:grid-cols-[minmax(0,38%)_minmax(0,62%)] sm:items-start sm:gap-3'
+                    "
+                >
+                    <dt
+                        class="wrap-break-word text-muted-foreground capitalize"
+                    >
+                        {{ entry.label }}
+                    </dt>
+                    <dd
+                        class="min-w-0 font-medium wrap-break-word tabular-nums"
+                        :class="[
+                            entry.isLong ? 'text-left' : 'sm:text-right',
+                            entry.currency
+                                ? 'font-semibold text-foreground'
+                                : 'text-foreground/95',
+                        ]"
+                    >
+                        {{ entry.display }}
+                    </dd>
+                </div>
+            </dl>
+
+            <div
+                v-else-if="editing"
+                class="mt-3 space-y-2.5 rounded-xl border border-border/75 bg-muted/20 p-3"
+            >
+                <div
+                    v-for="entry in argumentEntries"
+                    :key="entry.path"
+                    class="space-y-1"
+                >
+                    <Label
+                        :for="
+                            entry.options?.length ||
+                            entry.isBoolean ||
+                            !entry.reference
+                                ? `approval-${approval.id}-${entry.path}`
+                                : undefined
+                        "
+                        class="text-xs text-muted-foreground capitalize"
+                    >
+                        {{ entry.label
+                        }}{{ entry.currency ? ` (${entry.currency})` : '' }}
+                    </Label>
+                    <select
+                        v-if="entry.options?.length"
+                        :id="`approval-${approval.id}-${entry.path}`"
+                        v-model="draftValues[entry.path]"
+                        class="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+                        :disabled="disabled"
+                    >
+                        <option value="" disabled>
+                            Select {{ entry.label.toLowerCase() }}
+                        </option>
+                        <option
+                            v-for="option in entry.options"
+                            :key="option.id"
+                            :value="String(option.id)"
+                        >
+                            {{ option.name }}
+                        </option>
+                    </select>
+                    <select
+                        v-else-if="entry.isBoolean"
+                        :id="`approval-${approval.id}-${entry.path}`"
+                        v-model="draftValues[entry.path]"
+                        class="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+                        :disabled="disabled"
+                    >
+                        <option value="true">Yes</option>
+                        <option value="false">No</option>
+                    </select>
+                    <Input
+                        v-else-if="!entry.reference"
+                        :id="`approval-${approval.id}-${entry.path}`"
+                        v-model="draftValues[entry.path]"
+                        class="h-9 rounded-lg text-xs"
+                        :disabled="disabled"
+                    />
+                    <p v-else class="text-xs text-foreground">
+                        {{ entry.display }}
+                    </p>
+                </div>
+            </div>
 
             <Button
+                v-if="selected"
                 type="button"
                 variant="outline"
                 size="sm"
-                class="h-8 gap-1.5 border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/15 hover:text-destructive"
+                class="mt-3 h-8 rounded-lg text-xs"
                 :disabled="disabled"
-                @click="submitReject"
+                @click="emit('clear', approval.id)"
             >
-                <X class="size-3.5" />
-                <span>Decline</span>
+                Change choice
             </Button>
 
-            <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                class="ml-auto h-8 gap-1.5 text-muted-foreground"
-                :disabled="disabled"
-                @click="editing = !editing"
-            >
-                <Pencil class="size-3.5" />
-                <span>{{ editing ? 'Back' : 'Edit' }}</span>
-            </Button>
+            <div v-else class="mt-3.5 flex flex-wrap items-center gap-2">
+                <Button
+                    v-if="!editing"
+                    type="button"
+                    size="sm"
+                    class="h-8 gap-1.5 rounded-lg"
+                    :disabled="disabled"
+                    @click="submitApprove"
+                >
+                    <Check class="size-3.5" />
+                    <span>Approve</span>
+                </Button>
+                <Button
+                    v-else
+                    type="button"
+                    size="sm"
+                    class="h-8 gap-1.5 rounded-lg"
+                    :disabled="disabled || hasUnresolvedReference"
+                    @click="submitEdit"
+                >
+                    <Check class="size-3.5" />
+                    <span>Save &amp; Approve</span>
+                </Button>
+
+                <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    class="h-8 gap-1.5 rounded-lg border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/15 hover:text-destructive"
+                    :disabled="disabled"
+                    @click="submitReject"
+                >
+                    <X class="size-3.5" />
+                    <span>Decline</span>
+                </Button>
+
+                <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    class="ml-auto h-8 gap-1.5 rounded-lg text-muted-foreground hover:text-foreground"
+                    :disabled="disabled"
+                    @click="editing = !editing"
+                >
+                    <Pencil class="size-3.5" />
+                    <span>{{ editing ? 'Back' : 'Edit' }}</span>
+                </Button>
+            </div>
         </div>
     </div>
 </template>

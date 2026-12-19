@@ -7,6 +7,8 @@ use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\Classifiers\RouteAssistantTurn;
 use App\Ai\PresentPendingApprovals;
+use App\Ai\QueryAuthorizedWorkspaces;
+use App\Ai\ResolveAssistantWorkspace;
 use App\Enums\TeamRole;
 use App\Http\Requests\Assistant\ResolveAssistantApprovalsRequest;
 use App\Http\Requests\Assistant\SendAssistantMessageRequest;
@@ -46,8 +48,13 @@ class AssistantController extends Controller
 
     public function __construct(private PresentPendingApprovals $presentApprovals) {}
 
-    public function index(Request $request, Team $currentTeam, ResolveWorkspacePlan $plans, DatabaseConversationStore $store): InertiaResponse|JsonResponse
-    {
+    public function index(
+        Request $request,
+        Team $currentTeam,
+        ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+        ResolveAssistantWorkspace $workspaceResolver,
+    ): InertiaResponse|JsonResponse {
         $membership = $this->membershipFor($request, $currentTeam, $plans);
         $user = $request->user();
         assert($user instanceof User);
@@ -164,6 +171,7 @@ class AssistantController extends Controller
             'pendingApprovals' => $pendingApprovals,
             'followUpSuggestions' => $followUpSuggestions,
             'starterPrompts' => $this->starterPromptsFor($currentTeam, $user),
+            'availableWorkspaces' => $workspaceResolver->availableWorkspacesFor($user, $plans),
         ]);
     }
 
@@ -172,6 +180,8 @@ class AssistantController extends Controller
         Team $currentTeam,
         ResolveWorkspacePlan $plans,
         DatabaseConversationStore $store,
+        ResolveAssistantWorkspace $workspaceResolver,
+        QueryAuthorizedWorkspaces $allWorkspacesQuery,
     ): StreamedResponse|JsonResponse {
         $membership = $this->membershipFor($request, $currentTeam, $plans);
         $user = $request->user();
@@ -192,23 +202,105 @@ class AssistantController extends Controller
             $conversationId = null;
         }
 
-        $attachments = $this->storeUploadedAttachments($request, $currentTeam, $membership);
         $messageText = trim((string) $request->validated('message'));
+        $targetTeam = $currentTeam;
+        $targetMembership = $membership;
+        $resolvedFromTeam = null;
+
+        if (! $request->boolean('workspace_locked') && $messageText !== '') {
+            $resolution = $workspaceResolver->resolveForMessage($user, $currentTeam, $messageText, $plans);
+
+            if ($resolution->status === 'all_workspaces') {
+                $summary = $allWorkspacesQuery->handle($user, $plans, $resolution->scope ?? 'overview');
+
+                return response()->json([
+                    'type' => 'workspace_notice',
+                    'status' => 'all_workspaces',
+                    'reference' => 'all workspaces',
+                    'message' => $allWorkspacesQuery->formatForWeb($summary),
+                    'active_workspace' => [
+                        'id' => $currentTeam->id,
+                        'name' => $currentTeam->name,
+                        'slug' => $currentTeam->slug,
+                    ],
+                    'available_workspaces' => $workspaceResolver->availableWorkspacesFor($user, $plans),
+                    'summary' => $summary,
+                ]);
+            }
+
+            if ($resolution->status === 'ambiguous') {
+                $reference = $resolution->reference ?? $messageText;
+
+                return response()->json([
+                    'type' => 'workspace_clarification',
+                    'reference' => $reference,
+                    'message' => __('Multiple workspaces match ":reference". Choose which workspace you want to check:', ['reference' => $reference]),
+                    'original_prompt' => $messageText,
+                    'candidates' => array_map(fn (Team $candidate): array => [
+                        'id' => $candidate->id,
+                        'name' => $candidate->name,
+                        'slug' => $candidate->slug,
+                        'role' => $user->teamRole($candidate)?->value,
+                        'farms' => $workspaceResolver->authorizedFarmsForTeam($user, $candidate)->pluck('name')->values()->all(),
+                    ], $resolution->candidates),
+                ]);
+            }
+
+            if ($resolution->status === 'plan_restricted' && $resolution->team instanceof Team) {
+                return response()->json([
+                    'type' => 'workspace_notice',
+                    'status' => 'plan_restricted',
+                    'reference' => $resolution->team->name,
+                    'message' => __(':workspace does not currently include Farmwell Assistant access.', ['workspace' => $resolution->team->name]),
+                    'active_workspace' => [
+                        'id' => $currentTeam->id,
+                        'name' => $currentTeam->name,
+                        'slug' => $currentTeam->slug,
+                    ],
+                    'available_workspaces' => $workspaceResolver->availableWorkspacesFor($user, $plans),
+                ]);
+            }
+
+            if ($resolution->status === 'unmatched' && is_string($resolution->reference)) {
+                return response()->json([
+                    'type' => 'workspace_notice',
+                    'status' => 'unmatched',
+                    'reference' => $resolution->reference,
+                    'message' => __('I could not find an accessible farm or workspace matching ":reference".', ['reference' => $resolution->reference]),
+                    'active_workspace' => [
+                        'id' => $currentTeam->id,
+                        'name' => $currentTeam->name,
+                        'slug' => $currentTeam->slug,
+                    ],
+                    'available_workspaces' => $workspaceResolver->availableWorkspacesFor($user, $plans),
+                ]);
+            }
+
+            if ($resolution->status === 'resolved' && $resolution->team instanceof Team) {
+                $targetTeam = $resolution->team;
+                $targetMembership = $targetTeam->memberships()->where('user_id', $user->id)->firstOrFail();
+                $user->activatePermissionsTeam($targetTeam);
+                $conversationId = null;
+                $resolvedFromTeam = $currentTeam;
+            }
+        }
+
+        $attachments = $this->storeUploadedAttachments($request, $targetTeam, $targetMembership);
 
         if ($messageText === '' && $attachments !== []) {
             $messageText = 'Please review the attached file(s).';
         }
 
         $routing = app(RouteAssistantTurn::class)->handle(
-            team: $currentTeam,
+            team: $targetTeam,
             user: $user,
             message: $messageText,
             channel: 'web',
             hasAttachments: $attachments !== [],
         );
 
-        $assistant = (new FarmwellAssistant($currentTeam, $user, routing: $routing))
-            ->continueOrStart($conversationId, as: $membership);
+        $assistant = (new FarmwellAssistant($targetTeam, $user, routing: $routing))
+            ->continueOrStart($conversationId, as: $targetMembership);
 
         $stream = $assistant->stream(
             $messageText,
@@ -216,7 +308,7 @@ class AssistantController extends Controller
             model: $routing->model ?? $this->assistantModel(),
         );
 
-        return $this->streamAgent($stream, $currentTeam, $user, $routing->reaction);
+        return $this->streamAgent($stream, $targetTeam, $user, $routing->reaction, $resolvedFromTeam);
     }
 
     public function attachment(
@@ -548,13 +640,32 @@ class AssistantController extends Controller
         return is_string($model) && $model !== '' ? $model : null;
     }
 
-    private function streamAgent(StreamableAgentResponse $stream, Team $team, User $user, ?string $userReaction = null): StreamedResponse
-    {
-        return response()->stream(function () use ($stream, $team, $user, $userReaction): void {
+    private function streamAgent(
+        StreamableAgentResponse $stream,
+        Team $team,
+        User $user,
+        ?string $userReaction = null,
+        ?Team $resolvedFromTeam = null,
+    ): StreamedResponse {
+        return response()->stream(function () use ($stream, $team, $user, $userReaction, $resolvedFromTeam): void {
             ob_implicit_flush(true);
             echo ": connected\n:".str_repeat(' ', 4096)."\n\n";
             $this->flushStreamOutput();
             $hasVisibleOutput = false;
+
+            if ($resolvedFromTeam instanceof Team) {
+                $this->emitStreamChunk(json_encode([
+                    'type' => 'workspace_resolved',
+                    'team' => [
+                        'id' => $team->id,
+                        'name' => $team->name,
+                        'slug' => $team->slug,
+                        'role' => $user->teamRole($team)?->value,
+                    ],
+                    'previous_team_name' => $resolvedFromTeam->name,
+                    'assistant_url' => route('assistant.index', ['current_team' => $team]),
+                ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+            }
 
             if ($userReaction !== null) {
                 $this->emitStreamChunk(json_encode([
@@ -599,6 +710,8 @@ class AssistantController extends Controller
                     $this->emitStreamChunk(json_encode([
                         'type' => 'conversation',
                         'conversation_id' => $stream->conversationId,
+                        'team_slug' => $team->slug,
+                        'team_name' => $team->name,
                     ], JSON_THROW_ON_ERROR));
                 }
             } catch (ApprovalMismatchException $exception) {

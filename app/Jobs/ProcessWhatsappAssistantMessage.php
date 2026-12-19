@@ -7,6 +7,8 @@ use App\Ai\Agents\FarmwellAssistant;
 use App\Ai\Agents\SuggestAssistantFollowUps;
 use App\Ai\Classifiers\RouteAssistantTurn;
 use App\Ai\PresentPendingApprovals;
+use App\Ai\QueryAuthorizedWorkspaces;
+use App\Ai\ResolveAssistantWorkspace;
 use App\Models\Membership;
 use App\Models\Team;
 use App\Models\User;
@@ -17,6 +19,7 @@ use App\Services\WhatsappCloudClient;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Laravel\Ai\Approvals\Decision;
@@ -25,6 +28,7 @@ use Laravel\Ai\Approvals\PendingApproval;
 use Laravel\Ai\Files\Audio;
 use Laravel\Ai\Files\Document;
 use Laravel\Ai\Files\Image;
+use Laravel\Ai\Models\Conversation;
 use Laravel\Ai\Responses\AgentResponse;
 use Laravel\Ai\Storage\DatabaseConversationStore;
 use Throwable;
@@ -50,6 +54,8 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         ResolveWorkspacePlan $plans,
         DatabaseConversationStore $store,
         PresentPendingApprovals $presentApprovals,
+        ResolveAssistantWorkspace $workspaceResolver,
+        QueryAuthorizedWorkspaces $allWorkspacesQuery,
     ): void {
         $event = WhatsappInboundEvent::query()->find($this->eventId);
         if (! $event instanceof WhatsappInboundEvent || $event->status === 'processed') {
@@ -114,14 +120,22 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             $membership = $team->memberships()->where('user_id', $user->id)->firstOrFail();
 
             if ($interactiveId !== null && str_starts_with($interactiveId, 'wa_switch:')) {
-                $this->handleWorkspaceSwitch($session, $user, $interactiveId, $client, $plans);
+                $this->clearPendingClarification($session);
+                $this->handleWorkspaceSwitch($session, $user, $interactiveId, $client, $plans, $store, $presentApprovals);
+                $this->markEvent($event, 'processed');
+
+                return;
+            }
+
+            if ($interactiveId !== null && str_starts_with($interactiveId, 'wa_clarify:')) {
+                $this->handleClarificationReply($session, $team, $user, $interactiveId, $client, $plans, $store, $presentApprovals);
                 $this->markEvent($event, 'processed');
 
                 return;
             }
 
             if ($interactiveId !== null && str_starts_with($interactiveId, 'wa_appr:')) {
-                $this->handleApprovalReply($session, $team, $user, $membership, $interactiveId, $client, $store, $presentApprovals);
+                $this->handleApprovalReply($session, $team, $user, $membership, $interactiveId, $client, $plans, $store, $presentApprovals);
                 $this->markEvent($event, 'processed');
 
                 return;
@@ -138,23 +152,40 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
                     null,
                     $wamid,
                     $client,
+                    $plans,
                     $store,
                     $presentApprovals,
+                    $workspaceResolver,
+                    $allWorkspacesQuery,
                 );
                 $this->markEvent($event, 'processed');
 
                 return;
             }
 
-            $command = strtolower(trim($text));
-            if (in_array($command, ['/help', '/new', '/switch'], true)) {
-                $this->handleSlashCommand($command, $session, $team, $user, $client, $plans);
+            $trimmedText = trim($text);
+            $command = strtolower($trimmedText);
+            if (in_array($command, ['/help', '/new'], true) || preg_match('/^\/switch(?:\s+(.+))?$/iu', $trimmedText, $switchMatch)) {
+                $this->clearPendingClarification($session);
+                $switchQuery = isset($switchMatch[1]) ? trim($switchMatch[1]) : null;
+                $this->handleSlashCommand(
+                    $switchQuery !== null ? '/switch' : $command,
+                    $session,
+                    $team,
+                    $user,
+                    $client,
+                    $plans,
+                    $store,
+                    $presentApprovals,
+                    $workspaceResolver,
+                    $switchQuery,
+                );
                 $this->markEvent($event, 'processed');
 
                 return;
             }
 
-            $this->handleConversationTurn($session, $team, $user, $membership, $text, $media, $wamid, $client, $store, $presentApprovals);
+            $this->handleConversationTurn($session, $team, $user, $membership, $text, $media, $wamid, $client, $plans, $store, $presentApprovals, $workspaceResolver, $allWorkspacesQuery);
             $this->markEvent($event, 'processed');
         } catch (Throwable $exception) {
             report($exception);
@@ -254,6 +285,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
                 'user_id' => $user->id,
                 'team_id' => $team?->id,
                 'conversation_id' => null,
+                'workspace_conversations' => null,
                 'is_active' => true,
                 'last_inbound_at' => now(),
             ],
@@ -358,19 +390,73 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         User $user,
         WhatsappCloudClient $client,
         ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+        PresentPendingApprovals $presentApprovals,
+        ResolveAssistantWorkspace $workspaceResolver,
+        ?string $switchQuery = null,
     ): void {
         if ($command === '/help') {
             $client->sendText(
                 $session->wa_id,
-                "*Farmwell Assistant on WhatsApp*\nActive workspace: *{$team->name}*\n\n• Ask about farms, tasks, stock, finance, or investors\n• Send receipt photos, PDFs, or voice notes\n• */switch* — change workspace\n• */new* — start a fresh conversation",
+                "*Farmwell Assistant on WhatsApp*\nActive workspace: *{$team->name}*\n\n• Ask about any of your farms or workspaces directly by name\n• Ask across *all my farms* for a combined check\n• Send receipt photos, PDFs, or voice notes\n• */switch* or */switch <name>* — change workspace (keeps each chat)\n• */new* — start a fresh conversation in this workspace",
             );
 
             return;
         }
 
         if ($command === '/new') {
-            $session->update(['conversation_id' => null]);
+            $map = $session->workspaceConversationMap();
+            unset($map[(string) $team->id]);
+            $session->update([
+                'conversation_id' => null,
+                'workspace_conversations' => $map !== [] ? $map : null,
+            ]);
             $client->sendText($session->wa_id, "Started a fresh conversation in *{$team->name}*.");
+
+            return;
+        }
+
+        if ($switchQuery !== null && $switchQuery !== '') {
+            $resolution = $workspaceResolver->resolveExplicitSwitch($user, $team, $switchQuery, $plans);
+
+            if ($resolution->status === 'stay') {
+                $client->sendText($session->wa_id, "You are already in *{$team->name}*.");
+
+                return;
+            }
+
+            if ($resolution->status === 'resolved' && $resolution->team instanceof Team) {
+                $switchedState = $this->switchSessionTeam($session, $resolution->team, $user, $store);
+                $this->notifyWorkspaceSwitched($session, $resolution->team, $user, $switchedState['resumed'], $client, $store, $presentApprovals);
+
+                return;
+            }
+
+            if ($resolution->status === 'ambiguous') {
+                $this->sendWorkspacePicker(
+                    $session->wa_id,
+                    $team,
+                    collect($resolution->candidates),
+                    $client,
+                    static fn (Team $item): string => 'wa_switch:'.$item->id,
+                    "Multiple workspaces match *{$switchQuery}*.\nSelect which one to switch to:",
+                    header: '🔄 Switch Workspace',
+                    includeNumberedList: true,
+                );
+
+                return;
+            }
+
+            if ($resolution->status === 'plan_restricted' && $resolution->team instanceof Team) {
+                $client->sendText(
+                    $session->wa_id,
+                    "*{$resolution->team->name}* does not currently include WhatsApp Assistant access.\n\nActive workspace: *{$team->name}*.",
+                );
+
+                return;
+            }
+
+            $client->sendText($session->wa_id, $this->unmatchedWorkspaceMessage($switchQuery, $team, $user, $plans));
 
             return;
         }
@@ -382,42 +468,204 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             return;
         }
 
-        if ($teams->count() <= 3) {
-            $buttons = $teams
+        $this->sendWorkspacePicker(
+            $session->wa_id,
+            $team,
+            $teams,
+            $client,
+            static fn (Team $item): string => 'wa_switch:'.$item->id,
+            "Current workspace: *{$team->name}*\nChoose a workspace to switch to:",
+            header: '🔄 Switch Workspace',
+            includeNumberedList: false,
+        );
+    }
+
+    /**
+     * @param  Collection<int, Team>  $teams
+     * @param  callable(Team): string  $idBuilder
+     */
+    private function sendWorkspacePicker(
+        string $waId,
+        Team $currentTeam,
+        Collection $teams,
+        WhatsappCloudClient $client,
+        callable $idBuilder,
+        string $promptText,
+        string $header,
+        bool $includeNumberedList,
+    ): void {
+        $items = $teams->values();
+        $truncatedTitles = $items
+            ->map(static fn (Team $item): string => mb_strtolower(trim(Str::limit($item->name, 20, ''))))
+            ->all();
+        $hasUniqueButtonTitles = count($truncatedTitles) === count(array_unique($truncatedTitles));
+
+        $body = $promptText;
+        if ($includeNumberedList) {
+            $lines = $items
+                ->map(static fn (Team $item, int $index): string => ($index + 1).". *{$item->name}*")
+                ->implode("\n");
+            $body .= "\n\n{$lines}";
+        }
+
+        if ($items->count() <= 3 && $hasUniqueButtonTitles) {
+            $buttons = $items
                 ->map(static fn (Team $item): array => [
-                    'id' => 'wa_switch:'.$item->id,
+                    'id' => $idBuilder($item),
                     'title' => $item->name,
                 ])
                 ->all();
 
             $client->sendReplyButtons(
-                $session->wa_id,
-                "Current workspace: *{$team->name}*\nChoose a workspace to switch to:",
+                $waId,
+                $body,
                 $buttons,
-                header: '🔄 Switch Workspace',
+                header: $header,
                 footer: 'Farmwell Assistant',
             );
 
             return;
         }
 
-        $rows = $teams
+        $rows = $items
             ->map(static fn (Team $item): array => [
-                'id' => 'wa_switch:'.$item->id,
+                'id' => $idBuilder($item),
                 'title' => $item->name,
-                'description' => $item->id === $team->id ? 'Current workspace' : '',
+                'description' => $item->id === $currentTeam->id
+                    ? 'Current workspace'
+                    : Str::limit($item->name, 72, ''),
             ])
             ->all();
 
         $client->sendListMessage(
-            $session->wa_id,
-            "Current workspace: *{$team->name}*\nSelect a workspace below:",
+            $waId,
+            $body,
             'Choose workspace',
             'Your Workspaces',
             $rows,
-            header: '🔄 Switch Workspace',
+            header: $header,
             footer: 'Farmwell Assistant',
         );
+    }
+
+    private function unmatchedWorkspaceMessage(
+        string $reference,
+        Team $currentTeam,
+        User $user,
+        ResolveWorkspacePlan $plans,
+    ): string {
+        $teams = $this->assistantEnabledTeams($user, $plans);
+        $message = "I couldn't find an accessible farm or workspace matching *{$reference}*.\n\nActive workspace: *{$currentTeam->name}*";
+
+        if ($teams->count() > 1) {
+            $names = $teams->pluck('name')->implode(', ');
+            $message .= "\nAvailable workspaces: {$names}";
+        }
+
+        return $message;
+    }
+
+    private function handleClarificationReply(
+        WhatsappAssistantSession $session,
+        Team $currentTeam,
+        User $user,
+        string $interactiveId,
+        WhatsappCloudClient $client,
+        ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+        PresentPendingApprovals $presentApprovals,
+    ): void {
+        $parts = explode(':', $interactiveId, 3);
+        $token = $parts[1] ?? '';
+        $targetTeamId = (int) ($parts[2] ?? 0);
+
+        $targetTeam = $this->assistantEnabledTeams($user, $plans)->firstWhere('id', $targetTeamId);
+        $cached = $this->pullPendingClarification($session);
+
+        if (! $targetTeam instanceof Team) {
+            $client->sendText($session->wa_id, 'That workspace is not available for WhatsApp Assistant.');
+
+            return;
+        }
+
+        $pendingOnCurrent = is_string($session->conversation_id) && $session->conversation_id !== ''
+            ? $store->pendingApprovalsFor($session->conversation_id)
+            : [];
+
+        $switched = $targetTeam->id !== $currentTeam->id;
+        $pendingReminder = null;
+        if ($switched) {
+            $pendingReminder = $this->pendingApprovalReminder($currentTeam, $pendingOnCurrent);
+            $targetMembership = $this->switchSessionTeam($session, $targetTeam, $user, $store)['membership'];
+        } else {
+            $targetMembership = $targetTeam->memberships()->where('user_id', $user->id)->firstOrFail();
+        }
+
+        if (
+            $cached !== null
+            && $cached['token'] === $token
+            && in_array($targetTeam->id, $cached['candidate_team_ids'], true)
+        ) {
+            $this->executeConversationTurn(
+                $session,
+                $targetTeam,
+                $user,
+                $targetMembership,
+                $cached['prompt'],
+                $cached['media'],
+                $cached['wamid'],
+                $client,
+                $store,
+                $presentApprovals,
+                $switched,
+                $pendingReminder,
+            );
+
+            return;
+        }
+
+        $client->sendText($session->wa_id, "Switched to *{$targetTeam->name}*. Please resend your message.");
+    }
+
+    private function clarificationCacheKey(WhatsappAssistantSession $session): string
+    {
+        return 'whatsapp_assistant:clarify:'.$session->id;
+    }
+
+    /**
+     * @param  array{id: string, type: string, name: string|null}|null  $media
+     * @param  list<int>  $candidateTeamIds
+     */
+    private function storePendingClarification(
+        WhatsappAssistantSession $session,
+        string $token,
+        string $prompt,
+        ?array $media,
+        string $wamid,
+        array $candidateTeamIds,
+    ): void {
+        Cache::put($this->clarificationCacheKey($session), [
+            'token' => $token,
+            'prompt' => $prompt,
+            'media' => $media,
+            'wamid' => $wamid,
+            'candidate_team_ids' => $candidateTeamIds,
+        ], now()->addMinutes(15));
+    }
+
+    /**
+     * @return array{token: string, prompt: string, media: array{id: string, type: string, name: string|null}|null, wamid: string, candidate_team_ids: list<int>}|null
+     */
+    private function pullPendingClarification(WhatsappAssistantSession $session): ?array
+    {
+        $cached = Cache::pull($this->clarificationCacheKey($session));
+
+        return is_array($cached) ? $cached : null;
+    }
+
+    private function clearPendingClarification(WhatsappAssistantSession $session): void
+    {
+        Cache::forget($this->clarificationCacheKey($session));
     }
 
     private function handleWorkspaceSwitch(
@@ -426,6 +674,8 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         string $interactiveId,
         WhatsappCloudClient $client,
         ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+        PresentPendingApprovals $presentApprovals,
     ): void {
         $targetTeamId = (int) Str::after($interactiveId, 'wa_switch:');
         $targetTeam = $this->assistantEnabledTeams($user, $plans)->firstWhere('id', $targetTeamId);
@@ -436,12 +686,93 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             return;
         }
 
+        $switchedState = $this->switchSessionTeam($session, $targetTeam, $user, $store);
+        $this->notifyWorkspaceSwitched($session, $targetTeam, $user, $switchedState['resumed'], $client, $store, $presentApprovals);
+    }
+
+    /**
+     * @return array{membership: Membership, resumed: bool}
+     */
+    private function switchSessionTeam(
+        WhatsappAssistantSession $session,
+        Team $targetTeam,
+        User $user,
+        DatabaseConversationStore $store,
+    ): array {
+        $map = $session->workspaceConversationMap();
+        if ($session->team_id !== null && is_string($session->conversation_id) && $session->conversation_id !== '') {
+            $map[(string) $session->team_id] = $session->conversation_id;
+        }
+
+        $targetMembership = $targetTeam->memberships()->where('user_id', $user->id)->firstOrFail();
+        $saved = $map[(string) $targetTeam->id] ?? null;
+        $restored = null;
+
+        if ($saved !== null) {
+            if ($store->conversationBelongsTo($saved, Conversation::participantType($targetMembership), Conversation::participantKey($targetMembership))) {
+                $restored = $saved;
+            } else {
+                unset($map[(string) $targetTeam->id]);
+            }
+        }
+
         $session->update([
             'team_id' => $targetTeam->id,
-            'conversation_id' => null,
+            'conversation_id' => $restored,
+            'workspace_conversations' => $map !== [] ? $map : null,
         ]);
 
+        return [
+            'membership' => $targetMembership,
+            'resumed' => $restored !== null,
+        ];
+    }
+
+    private function notifyWorkspaceSwitched(
+        WhatsappAssistantSession $session,
+        Team $targetTeam,
+        User $user,
+        bool $resumed,
+        WhatsappCloudClient $client,
+        DatabaseConversationStore $store,
+        PresentPendingApprovals $presentApprovals,
+    ): void {
+        if ($resumed && is_string($session->conversation_id) && $session->conversation_id !== '') {
+            $pending = $store->pendingApprovalsFor($session->conversation_id);
+            if ($pending !== []) {
+                $this->sendPendingApprovalButtons(
+                    $session->wa_id,
+                    $session->conversation_id,
+                    $targetTeam,
+                    $user,
+                    $pending,
+                    $client,
+                    $presentApprovals,
+                    "🔄 Switched to *{$targetTeam->name}*\n*Pending approval resumed*",
+                );
+
+                return;
+            }
+
+            $client->sendText($session->wa_id, "Switched to *{$targetTeam->name}* and resumed your previous conversation. Send */new* anytime to start fresh.");
+
+            return;
+        }
+
         $client->sendText($session->wa_id, "Switched to *{$targetTeam->name}* with a fresh conversation.");
+    }
+
+    /**
+     * @param  list<PendingApproval>  $pendingOnCurrent
+     */
+    private function pendingApprovalReminder(Team $previousTeam, array $pendingOnCurrent): ?string
+    {
+        $count = count($pendingOnCurrent);
+        if ($count === 0) {
+            return null;
+        }
+
+        return "*{$previousTeam->name}* still has {$count} pending action".($count === 1 ? '' : 's').' awaiting approval.';
     }
 
     private function handleApprovalReply(
@@ -451,24 +782,112 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         Membership $membership,
         string $interactiveId,
         WhatsappCloudClient $client,
+        ResolveWorkspacePlan $plans,
         DatabaseConversationStore $store,
         PresentPendingApprovals $presentApprovals,
     ): void {
-        $conversationId = $session->conversation_id;
-        $pending = is_string($conversationId) && $conversationId !== ''
-            ? $store->pendingApprovalsFor($conversationId)
-            : [];
+        $parts = explode(':', $interactiveId, 3);
+        $action = $parts[1] ?? '';
+        $target = $parts[2] ?? '';
 
-        if ($pending === [] || ! is_string($conversationId)) {
+        $targetContext = $this->resolveApprovalContext($session, $team, $user, $membership, $action, $target, $plans, $store);
+
+        if ($targetContext === null) {
             $client->sendText($session->wa_id, 'That pending action is no longer awaiting approval.');
 
             return;
         }
 
-        $parts = explode(':', $interactiveId, 3);
-        $action = $parts[1] ?? '';
-        $target = $parts[2] ?? '';
+        $ownerTeam = $targetContext['team'];
+        $ownerMembership = $targetContext['membership'];
+        $ownerConversationId = $targetContext['conversation_id'];
+        $switchedWorkspace = $ownerTeam->id !== $team->id;
 
+        if ($switchedWorkspace) {
+            $this->switchSessionTeam($session, $ownerTeam, $user, $store);
+        }
+
+        $user->activatePermissionsTeam($ownerTeam);
+
+        $response = (new FarmwellAssistant($ownerTeam, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
+            ->continue($ownerConversationId, as: $ownerMembership)
+            ->prompt(Decisions::from($targetContext['decisions']), model: $this->assistantModel(), timeout: 65);
+
+        $this->deliverAgentResponse($session, $ownerTeam, $user, 'Approval decision', $response, $client, $presentApprovals, $switchedWorkspace);
+    }
+
+    /**
+     * @return array{team: Team, membership: Membership, conversation_id: string, decisions: array<string, Decision>}|null
+     */
+    private function resolveApprovalContext(
+        WhatsappAssistantSession $session,
+        Team $activeTeam,
+        User $user,
+        Membership $activeMembership,
+        string $action,
+        string $target,
+        ResolveWorkspacePlan $plans,
+        DatabaseConversationStore $store,
+    ): ?array {
+        $activeDecisions = is_string($session->conversation_id) && $session->conversation_id !== ''
+            ? $this->matchApprovalDecisions($store->pendingApprovalsFor($session->conversation_id), $session->conversation_id, $action, $target)
+            : [];
+
+        if ($activeDecisions !== [] && is_string($session->conversation_id)) {
+            return [
+                'team' => $activeTeam,
+                'membership' => $activeMembership,
+                'conversation_id' => $session->conversation_id,
+                'decisions' => $activeDecisions,
+            ];
+        }
+
+        $savedMap = $session->workspaceConversationMap();
+        if ($savedMap === []) {
+            return null;
+        }
+
+        $enabledTeams = $this->assistantEnabledTeams($user, $plans)->keyBy('id');
+
+        foreach ($savedMap as $teamIdKey => $convId) {
+            $teamId = (int) $teamIdKey;
+            if ($teamId === $activeTeam->id && $convId === $session->conversation_id) {
+                continue;
+            }
+
+            $candidateTeam = $enabledTeams->get($teamId);
+            if (! $candidateTeam instanceof Team) {
+                continue;
+            }
+
+            $candidateMembership = $candidateTeam->memberships()->where('user_id', $user->id)->first();
+            if (
+                ! $candidateMembership instanceof Membership
+                || ! $store->conversationBelongsTo($convId, Conversation::participantType($candidateMembership), Conversation::participantKey($candidateMembership))
+            ) {
+                continue;
+            }
+
+            $decisions = $this->matchApprovalDecisions($store->pendingApprovalsFor($convId), $convId, $action, $target);
+            if ($decisions !== []) {
+                return [
+                    'team' => $candidateTeam,
+                    'membership' => $candidateMembership,
+                    'conversation_id' => $convId,
+                    'decisions' => $decisions,
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  list<PendingApproval>  $pending
+     * @return array<string, Decision>
+     */
+    private function matchApprovalDecisions(array $pending, string $conversationId, string $action, string $target): array
+    {
         $mapped = [];
 
         if (in_array($action, ['approve_all', 'reject_all'], true) && $target === $conversationId) {
@@ -487,17 +906,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             }
         }
 
-        if ($mapped === []) {
-            $client->sendText($session->wa_id, 'That pending action is no longer awaiting approval.');
-
-            return;
-        }
-
-        $response = (new FarmwellAssistant($team, $user, channel: 'whatsapp', whatsappRecipientWaId: $session->wa_id))
-            ->continue($conversationId, as: $membership)
-            ->prompt(Decisions::from($mapped), model: $this->assistantModel(), timeout: 65);
-
-        $this->deliverAgentResponse($session, $team, $user, 'Approval decision', $response, $client, $presentApprovals);
+        return $mapped;
     }
 
     /**
@@ -512,26 +921,174 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         ?array $media,
         string $wamid,
         WhatsappCloudClient $client,
+        ResolveWorkspacePlan $plans,
         DatabaseConversationStore $store,
         PresentPendingApprovals $presentApprovals,
+        ResolveAssistantWorkspace $workspaceResolver,
+        QueryAuthorizedWorkspaces $allWorkspacesQuery,
     ): void {
-        if (is_string($session->conversation_id) && $session->conversation_id !== '') {
-            $pending = $store->pendingApprovalsFor($session->conversation_id);
-            if ($pending !== []) {
-                $this->sendPendingApprovalButtons(
-                    $session->wa_id,
-                    $session->conversation_id,
-                    $team,
+        $pendingOnCurrent = is_string($session->conversation_id) && $session->conversation_id !== ''
+            ? $store->pendingApprovalsFor($session->conversation_id)
+            : [];
+
+        $pendingClarification = $this->pullPendingClarification($session);
+        if ($pendingClarification !== null && $media === null && trim($text) !== '') {
+            $chosenTeam = $workspaceResolver->resolveFromCandidates(
+                $user,
+                $pendingClarification['candidate_team_ids'],
+                $text,
+                $plans,
+            );
+
+            if ($chosenTeam instanceof Team) {
+                $switched = $chosenTeam->id !== $team->id;
+                $pendingReminder = $switched ? $this->pendingApprovalReminder($team, $pendingOnCurrent) : null;
+                $targetMembership = $switched
+                    ? $this->switchSessionTeam($session, $chosenTeam, $user, $store)['membership']
+                    : $membership;
+
+                $this->executeConversationTurn(
+                    $session,
+                    $chosenTeam,
                     $user,
-                    $pending,
+                    $targetMembership,
+                    $pendingClarification['prompt'],
+                    $pendingClarification['media'],
+                    $pendingClarification['wamid'],
                     $client,
+                    $store,
                     $presentApprovals,
-                    'Please approve or decline the pending action before sending a new message:',
+                    $switched,
+                    $pendingReminder,
                 );
 
                 return;
             }
         }
+
+        $resolution = $workspaceResolver->resolveForMessage($user, $team, $text, $plans);
+
+        if ($resolution->status === 'all_workspaces') {
+            $summary = $allWorkspacesQuery->handle($user, $plans, $resolution->scope ?? 'overview', $session, $store);
+            $client->sendText($session->wa_id, $allWorkspacesQuery->formatForWhatsapp($summary));
+
+            return;
+        }
+
+        if ($resolution->status === 'ambiguous') {
+            $token = Str::random(12);
+            $candidateIds = array_map(static fn (Team $candidate): int => $candidate->id, $resolution->candidates);
+            $this->storePendingClarification($session, $token, $text, $media, $wamid, $candidateIds);
+
+            $label = $resolution->reference ?? $text;
+            $this->sendWorkspacePicker(
+                $session->wa_id,
+                $team,
+                collect($resolution->candidates),
+                $client,
+                static fn (Team $item): string => "wa_clarify:{$token}:{$item->id}",
+                "Multiple workspaces match *{$label}*.\nWhich one did you mean? Tap a choice or reply with its number:",
+                header: '🔎 Choose Workspace',
+                includeNumberedList: true,
+            );
+
+            return;
+        }
+
+        if ($resolution->status === 'plan_restricted' && $resolution->team instanceof Team) {
+            $client->sendText(
+                $session->wa_id,
+                "*{$resolution->team->name}* does not currently include WhatsApp Assistant access.\n\nActive workspace: *{$team->name}*.",
+            );
+
+            return;
+        }
+
+        if ($resolution->status === 'unmatched' && is_string($resolution->reference)) {
+            $client->sendText($session->wa_id, $this->unmatchedWorkspaceMessage($resolution->reference, $team, $user, $plans));
+
+            return;
+        }
+
+        $switchedWorkspace = false;
+        $pendingReminder = null;
+        if ($resolution->status === 'resolved' && $resolution->team instanceof Team) {
+            $pendingReminder = $this->pendingApprovalReminder($team, $pendingOnCurrent);
+            $team = $resolution->team;
+            $membership = $this->switchSessionTeam($session, $team, $user, $store)['membership'];
+            $switchedWorkspace = true;
+        } elseif ($pendingOnCurrent !== [] && is_string($session->conversation_id)) {
+            $this->sendPendingApprovalButtons(
+                $session->wa_id,
+                $session->conversation_id,
+                $team,
+                $user,
+                $pendingOnCurrent,
+                $client,
+                $presentApprovals,
+                'Please approve or decline the pending action before sending a new message:',
+            );
+
+            return;
+        }
+
+        $this->executeConversationTurn(
+            $session,
+            $team,
+            $user,
+            $membership,
+            $text,
+            $media,
+            $wamid,
+            $client,
+            $store,
+            $presentApprovals,
+            $switchedWorkspace,
+            $pendingReminder,
+        );
+    }
+
+    /**
+     * @param  array{id: string, type: string, name: string|null}|null  $media
+     */
+    private function executeConversationTurn(
+        WhatsappAssistantSession $session,
+        Team $team,
+        User $user,
+        Membership $membership,
+        string $text,
+        ?array $media,
+        string $wamid,
+        WhatsappCloudClient $client,
+        DatabaseConversationStore $store,
+        PresentPendingApprovals $presentApprovals,
+        bool $switchedWorkspace,
+        ?string $pendingReminder = null,
+    ): void {
+        if ($switchedWorkspace && is_string($session->conversation_id) && $session->conversation_id !== '') {
+            $pendingOnTarget = $store->pendingApprovalsFor($session->conversation_id);
+            if ($pendingOnTarget !== []) {
+                $heading = "🔄 Switched to *{$team->name}*\nPlease approve or decline the pending action before sending a new message:";
+                if ($pendingReminder !== null) {
+                    $heading .= "\n> ⏳ {$pendingReminder}";
+                }
+
+                $this->sendPendingApprovalButtons(
+                    $session->wa_id,
+                    $session->conversation_id,
+                    $team,
+                    $user,
+                    $pendingOnTarget,
+                    $client,
+                    $presentApprovals,
+                    $heading,
+                );
+
+                return;
+            }
+        }
+
+        $user->activatePermissionsTeam($team);
 
         $attachments = [];
         if ($media !== null) {
@@ -581,10 +1138,15 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             ->prompt($text, attachments: $attachments, model: $routing->model ?? $this->assistantModel(), timeout: 65);
 
         if (is_string($response->conversationId) && $response->conversationId !== '') {
-            $session->update(['conversation_id' => $response->conversationId]);
+            $map = $session->workspaceConversationMap();
+            $map[(string) $team->id] = $response->conversationId;
+            $session->update([
+                'conversation_id' => $response->conversationId,
+                'workspace_conversations' => $map,
+            ]);
         }
 
-        $this->deliverAgentResponse($session, $team, $user, $text, $response, $client, $presentApprovals);
+        $this->deliverAgentResponse($session, $team, $user, $text, $response, $client, $presentApprovals, $switchedWorkspace, $pendingReminder);
     }
 
     private function deliverAgentResponse(
@@ -595,8 +1157,17 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
         AgentResponse $response,
         WhatsappCloudClient $client,
         PresentPendingApprovals $presentApprovals,
+        bool $switchedWorkspace = false,
+        ?string $pendingReminder = null,
     ): void {
         if ($response->hasPendingApprovals() && is_string($session->conversation_id)) {
+            $heading = $switchedWorkspace
+                ? "🔄 Switched to *{$team->name}*\n*Approval required*"
+                : '*Approval required*';
+            if ($pendingReminder !== null) {
+                $heading .= "\n> ⏳ {$pendingReminder}";
+            }
+
             $this->sendPendingApprovalButtons(
                 $session->wa_id,
                 $session->conversation_id,
@@ -605,6 +1176,7 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
                 $response->pendingApprovals->values()->all(),
                 $client,
                 $presentApprovals,
+                $heading,
             );
 
             return;
@@ -615,6 +1187,13 @@ class ProcessWhatsappAssistantMessage implements ShouldQueue
             : 'Done.';
 
         $formatted = $client->formatForWhatsapp($reply);
+        if ($switchedWorkspace) {
+            $banner = "> 🔄 Switched to *{$team->name}*\n";
+            if ($pendingReminder !== null) {
+                $banner .= "> ⏳ {$pendingReminder}\n";
+            }
+            $formatted = $banner."\n".$formatted;
+        }
         $buttons = $this->suggestFollowUpButtons($team, $user, $userPrompt, $formatted);
 
         if ($buttons !== []) {
