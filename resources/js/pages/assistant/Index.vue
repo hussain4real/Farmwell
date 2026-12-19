@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { Head } from '@inertiajs/vue3';
 import {
+    ExternalLink,
     MessageSquare,
     MessageSquarePlus,
+    ShieldAlert,
     Sparkles,
+    Sprout,
     Trash2,
 } from 'lucide-vue-next';
-import { nextTick, onMounted, ref } from 'vue';
+import { nextTick, onMounted, ref, watch } from 'vue';
 import AssistantComposer from '@/components/assistant/AssistantComposer.vue';
 import AssistantMessageList from '@/components/assistant/AssistantMessageList.vue';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
     Select,
@@ -57,6 +61,9 @@ async function scrollToBottom(): Promise<void> {
 
 const {
     currentTeam,
+    activeTeam,
+    availableWorkspaces,
+    isCrossWorkspaceContext,
     loadingHistory,
     streaming,
     deleting,
@@ -77,6 +84,8 @@ const {
     startNewConversation,
     selectConversation,
     deleteConversation,
+    switchWorkspaceContext,
+    openActiveWorkspacePage,
     sendPrompt,
     resolveApproval,
     addAttachments,
@@ -89,6 +98,29 @@ const {
 onMounted(() => {
     void loadHistory(props.initialConversationId ?? null);
 });
+
+watch(
+    () => currentTeam.value?.slug,
+    (nextSlug, prevSlug) => {
+        if (nextSlug && nextSlug !== prevSlug) {
+            void loadHistory(null);
+        }
+    },
+);
+
+function handleWorkspaceSelect(value: unknown): void {
+    if (typeof value !== 'string' || !value) {
+        return;
+    }
+
+    const target = availableWorkspaces.value.find(
+        (workspace) => workspace.slug === value,
+    );
+
+    if (target && target.slug !== activeTeam.value?.slug) {
+        void switchWorkspaceContext(target);
+    }
+}
 
 function handleConversationSelect(value: unknown): void {
     if (typeof value === 'string' && value.length > 0) {
@@ -140,7 +172,7 @@ function formatUpdatedAt(iso: string | null): string {
                             Farmwell AI
                         </h1>
                         <p class="truncate text-[11px] text-muted-foreground">
-                            {{ currentTeam?.name }}
+                            {{ activeTeam?.name ?? currentTeam?.name }}
                         </p>
                     </div>
                 </div>
@@ -213,6 +245,113 @@ function formatUpdatedAt(iso: string | null): string {
 
         <!-- Main chat area -->
         <section class="flex min-h-0 min-w-0 flex-1 flex-col">
+            <!-- Desktop context header -->
+            <div
+                class="hidden items-center justify-between gap-3 border-b border-border/80 bg-background/90 px-6 py-2.5 backdrop-blur-xs lg:flex"
+            >
+                <div class="flex min-w-0 items-center gap-2.5">
+                    <Select
+                        v-if="availableWorkspaces.length > 1"
+                        :model-value="activeTeam?.slug ?? undefined"
+                        :disabled="streaming || loadingHistory"
+                        @update:model-value="handleWorkspaceSelect"
+                    >
+                        <SelectTrigger
+                            aria-label="Assistant workspace"
+                            size="sm"
+                            class="h-8 w-auto max-w-xs gap-2 rounded-lg border-border/80 bg-card text-xs font-medium"
+                        >
+                            <Sprout class="size-3.5 shrink-0 text-primary" />
+                            <SelectValue
+                                :placeholder="
+                                    activeTeam?.name ?? 'Select workspace'
+                                "
+                            />
+                        </SelectTrigger>
+                        <SelectContent>
+                            <SelectItem
+                                v-for="workspace in availableWorkspaces"
+                                :key="workspace.id"
+                                :value="workspace.slug"
+                                class="text-xs"
+                            >
+                                {{ workspace.name }}
+                            </SelectItem>
+                        </SelectContent>
+                    </Select>
+                    <div
+                        v-else
+                        class="flex min-w-0 items-center gap-2 text-xs font-medium text-foreground"
+                    >
+                        <Sprout class="size-3.5 shrink-0 text-primary" />
+                        <span class="truncate">{{
+                            activeTeam?.name ?? currentTeam?.name
+                        }}</span>
+                    </div>
+
+                    <Badge
+                        v-if="pendingApprovals.length > 0"
+                        variant="outline"
+                        class="gap-1 border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-200"
+                    >
+                        <ShieldAlert class="size-3" />
+                        <span>
+                            {{ pendingApprovals.length }} pending approval{{
+                                pendingApprovals.length === 1 ? '' : 's'
+                            }}
+                        </span>
+                    </Badge>
+                </div>
+
+                <span class="text-[11px] text-muted-foreground">
+                    Changes always require approval
+                </span>
+            </div>
+
+            <!-- Cross-workspace context banner -->
+            <div
+                v-if="isCrossWorkspaceContext && activeTeam && currentTeam"
+                class="flex flex-wrap items-center justify-between gap-2 border-b border-primary/25 bg-primary/[0.07] px-4 py-2 text-xs lg:px-6"
+                data-testid="assistant-cross-workspace-banner"
+            >
+                <div class="flex min-w-0 items-center gap-2 text-foreground">
+                    <Sprout class="size-3.5 shrink-0 text-primary" />
+                    <span class="truncate">
+                        Answering in
+                        <strong>{{ activeTeam.name }}</strong>
+                    </span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        class="h-7 gap-1 rounded-lg bg-background/90 px-2.5 text-[11px]"
+                        :disabled="streaming"
+                        @click="openActiveWorkspacePage"
+                    >
+                        <ExternalLink class="size-3" />
+                        <span>Open workspace</span>
+                    </Button>
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        class="h-7 rounded-lg px-2.5 text-[11px] text-muted-foreground hover:text-foreground"
+                        :disabled="streaming"
+                        @click="
+                            switchWorkspaceContext({
+                                id: currentTeam.id,
+                                name: currentTeam.name,
+                                slug: currentTeam.slug,
+                            })
+                        "
+                    >
+                        Back to {{ currentTeam.name }}
+                    </Button>
+                </div>
+            </div>
+
             <!-- Mobile / tablet header -->
             <div
                 class="flex flex-col gap-2 border-b border-border/80 bg-linear-to-b from-primary/[0.06] to-transparent px-4 py-3 lg:hidden"
@@ -231,8 +370,8 @@ function formatUpdatedAt(iso: string | null): string {
                             <p
                                 class="truncate text-[11px] text-muted-foreground"
                             >
-                                {{ currentTeam?.name }} · Actions require
-                                approval
+                                {{ activeTeam?.name ?? currentTeam?.name }} ·
+                                Actions require approval
                             </p>
                         </div>
                     </div>
@@ -263,6 +402,36 @@ function formatUpdatedAt(iso: string | null): string {
                         </Button>
                     </div>
                 </div>
+
+                <Select
+                    v-if="availableWorkspaces.length > 1"
+                    :model-value="activeTeam?.slug ?? undefined"
+                    :disabled="streaming || loadingHistory"
+                    @update:model-value="handleWorkspaceSelect"
+                >
+                    <SelectTrigger
+                        aria-label="Assistant workspace"
+                        size="sm"
+                        class="w-full rounded-lg border-input bg-background/85 text-xs font-medium text-foreground"
+                    >
+                        <Sprout class="size-3.5 shrink-0 text-primary" />
+                        <SelectValue
+                            :placeholder="
+                                activeTeam?.name ?? 'Select workspace'
+                            "
+                        />
+                    </SelectTrigger>
+                    <SelectContent class="max-w-[calc(100vw-2rem)]">
+                        <SelectItem
+                            v-for="workspace in availableWorkspaces"
+                            :key="workspace.id"
+                            :value="workspace.slug"
+                            class="text-xs"
+                        >
+                            {{ workspace.name }}
+                        </SelectItem>
+                    </SelectContent>
+                </Select>
 
                 <Select
                     v-if="conversations.length > 0"
@@ -308,11 +477,22 @@ function formatUpdatedAt(iso: string | null): string {
                         :streaming="streaming"
                         :error-message="errorMessage"
                         :copied-message-id="copiedMessageId"
+                        :active-workspace-name="activeTeam?.name ?? null"
+                        :is-cross-workspace="isCrossWorkspaceContext"
+                        :available-workspaces-count="availableWorkspaces.length"
                         variant="page"
                         @select-prompt="sendPrompt($event)"
                         @copy-message="copyMessageContent"
                         @resolve-approval="resolveApproval"
                         @clear-approval="approvalChoices.delete($event)"
+                        @select-clarification-workspace="
+                            (workspace, originalPrompt) =>
+                                switchWorkspaceContext(workspace, {
+                                    rerunPrompt: originalPrompt,
+                                    lockWorkspace: true,
+                                })
+                        "
+                        @switch-workspace="switchWorkspaceContext($event)"
                     />
                 </div>
             </div>

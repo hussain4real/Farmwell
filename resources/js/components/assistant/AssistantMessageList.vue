@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
     AlertCircle,
+    ArrowUpRight,
     Check,
     CheckCircle2,
     Copy,
@@ -8,6 +9,7 @@ import {
     FileText,
     Loader2,
     Sparkles,
+    Sprout,
     XCircle,
 } from 'lucide-vue-next';
 import { computed } from 'vue';
@@ -18,10 +20,14 @@ import type {
 } from '@/components/assistant/AssistantApprovalCard.vue';
 import AssistantInputCard from '@/components/assistant/AssistantInputCard.vue';
 import AssistantMessageContent from '@/components/assistant/AssistantMessageContent.vue';
+import AssistantWorkspaceCard from '@/components/assistant/AssistantWorkspaceCard.vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import type { AssistantMessage } from '@/composables/useFarmwellAssistant';
+import type {
+    AssistantMessage,
+    AssistantWorkspaceOption,
+} from '@/composables/useFarmwellAssistant';
 
 const props = withDefaults(
     defineProps<{
@@ -35,9 +41,15 @@ const props = withDefaults(
         streaming: boolean;
         errorMessage: string | null;
         copiedMessageId: string | null;
+        activeWorkspaceName?: string | null;
+        isCrossWorkspace?: boolean;
+        availableWorkspacesCount?: number;
         variant?: 'drawer' | 'page';
     }>(),
     {
+        activeWorkspaceName: null,
+        isCrossWorkspace: false,
+        availableWorkspacesCount: 1,
         variant: 'drawer',
     },
 );
@@ -47,13 +59,52 @@ const emit = defineEmits<{
     copyMessage: [id: string, text: string];
     resolveApproval: [id: string, decision: AssistantApprovalDecision];
     clearApproval: [id: string];
+    selectClarificationWorkspace: [
+        workspace: AssistantWorkspaceOption,
+        originalPrompt: string,
+    ];
+    switchWorkspace: [workspace: AssistantWorkspaceOption];
 }>();
 
+const TOOL_DISPLAY_LABELS: Record<string, string> = {
+    ListPendingApprovalsTool: 'Pending approvals',
+    GetFinanceSummaryTool: 'Finance summary',
+    GetInvestorSummaryTool: 'Investor summary',
+    GetWorkspaceOverviewTool: 'Workspace overview',
+    QueryWorkspaceTool: 'Workspace search',
+    RecordExpenseTool: 'Record expense',
+    CorrectExpenseTool: 'Correct expense',
+    RecordFarmActivityTool: 'Record farm activity',
+    RecordDailyLogTool: 'Record daily log',
+    CreateFundingPhaseTool: 'Funding request',
+    RecordFundingReleaseTool: 'Funding release',
+    UpdateAgreementFundingTool: 'Agreement funding',
+    UpdateFundingRequestTool: 'Update funding request',
+    DecideApprovalRequestTool: 'Approval decision',
+    ReplyToClarificationTool: 'Clarification reply',
+};
+
 function formatToolName(name: string): string {
+    if (TOOL_DISPLAY_LABELS[name]) {
+        return TOOL_DISPLAY_LABELS[name];
+    }
+
     return name
         .replace(/Tool$/, '')
         .replace(/([a-z])([A-Z])/g, '$1 $2')
         .trim();
+}
+
+function activeToolLabel(message: AssistantMessage): string {
+    const running = [...message.tool_calls]
+        .reverse()
+        .find((call) => !call.answered);
+
+    if (!running) {
+        return 'Thinking…';
+    }
+
+    return `Checking ${formatToolName(running.name).toLowerCase()}…`;
 }
 
 function hasLaterUserMessage(messageIndex: number): boolean {
@@ -99,15 +150,33 @@ const showFollowUpSection = computed(() => {
                 :class="variant === 'page' ? 'p-6 text-sm' : ''"
             >
                 <div
-                    class="mb-1.5 flex items-center gap-1.5 font-medium text-foreground"
+                    class="mb-1.5 flex flex-wrap items-center justify-between gap-2 font-medium text-foreground"
                 >
-                    <Sparkles class="size-3.5 text-primary" />
-                    <span>Workspace Copilot</span>
+                    <span class="flex items-center gap-1.5">
+                        <Sparkles class="size-3.5 text-primary" />
+                        <span>Workspace Copilot</span>
+                    </span>
+                    <Badge
+                        v-if="activeWorkspaceName"
+                        variant="outline"
+                        class="gap-1 border-primary/25 bg-background/80 text-[10.5px] font-medium text-foreground"
+                    >
+                        <Sprout
+                            class="size-3 text-primary"
+                            aria-hidden="true"
+                        />
+                        <span>{{ activeWorkspaceName }}</span>
+                    </Badge>
                 </div>
                 Ask about your farm operations, finance ledger, funding phases,
                 or investor portal—or attach a receipt photo, PDF, or CSV to
-                extract and record details. Whenever a change is ready to save,
-                you&apos;ll get Approve and Decline buttons first.
+                extract and record details.
+                <template v-if="availableWorkspacesCount > 1">
+                    You can also ask about any of your other authorized farms by
+                    name right in this chat.
+                </template>
+                Whenever a change is ready to save, you&apos;ll get Approve and
+                Decline buttons first.
             </div>
 
             <div v-if="starterPrompts.length > 0" class="space-y-2">
@@ -129,11 +198,15 @@ const showFollowUpSection = computed(() => {
                         type="button"
                         variant="outline"
                         size="sm"
-                        class="h-auto justify-start rounded-xl border-border/80 bg-card/70 px-3.5 py-2.5 text-left text-xs font-medium whitespace-normal transition-colors hover:border-primary/40 hover:bg-primary/[0.06]"
+                        class="group h-auto items-start justify-between gap-2 rounded-xl border-border/80 bg-card/70 px-3.5 py-2.5 text-left text-xs font-medium whitespace-normal transition-colors hover:border-primary/40 hover:bg-primary/[0.06]"
                         :disabled="streaming"
                         @click="emit('selectPrompt', prompt)"
                     >
-                        {{ prompt }}
+                        <span>{{ prompt }}</span>
+                        <ArrowUpRight
+                            class="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary"
+                            aria-hidden="true"
+                        />
                     </Button>
                 </div>
             </div>
@@ -223,6 +296,28 @@ const showFollowUpSection = computed(() => {
                         </span>
 
                         <Badge
+                            v-if="
+                                message.switched_from && message.workspace_name
+                            "
+                            variant="outline"
+                            class="gap-1 rounded-full border-primary/35 bg-primary/10 px-2 py-0 text-[10.5px] font-medium text-primary"
+                            data-testid="assistant-workspace-switched-badge"
+                        >
+                            <Sprout class="size-2.5" aria-hidden="true" />
+                            <span
+                                >Switched to {{ message.workspace_name }}</span
+                            >
+                        </Badge>
+                        <Badge
+                            v-else-if="message.workspace_name"
+                            variant="outline"
+                            class="gap-1 rounded-full border-border/75 bg-muted/40 px-2 py-0 text-[10.5px] font-normal text-muted-foreground"
+                        >
+                            <Sprout class="size-2.5" aria-hidden="true" />
+                            <span>{{ message.workspace_name }}</span>
+                        </Badge>
+
+                        <Badge
                             v-for="call in message.tool_calls"
                             :key="call.id || call.name"
                             variant="outline"
@@ -280,17 +375,39 @@ const showFollowUpSection = computed(() => {
                 </div>
 
                 <div
-                    v-else-if="streaming && !message.input_form"
+                    v-else-if="
+                        streaming &&
+                        !message.input_form &&
+                        !message.workspace_action
+                    "
                     class="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs text-muted-foreground"
                 >
                     <Loader2 class="size-3.5 animate-spin text-primary" />
-                    <span>Thinking…</span>
+                    <span>{{ activeToolLabel(message) }}</span>
                 </div>
+
+                <AssistantWorkspaceCard
+                    v-if="message.workspace_action"
+                    :action="message.workspace_action"
+                    :disabled="streaming"
+                    @select-workspace="
+                        (workspace, originalPrompt) =>
+                            emit(
+                                'selectClarificationWorkspace',
+                                workspace,
+                                originalPrompt,
+                            )
+                    "
+                    @switch-workspace="emit('switchWorkspace', $event)"
+                />
 
                 <AssistantInputCard
                     v-if="message.input_form"
                     :form-id="message.id"
                     :form="message.input_form"
+                    :workspace-name="
+                        isCrossWorkspace ? activeWorkspaceName : null
+                    "
                     :submitted="hasLaterUserMessage(messageIndex)"
                     :disabled="streaming || pendingApprovals.length > 0"
                     @submit="emit('selectPrompt', $event)"
@@ -333,19 +450,28 @@ const showFollowUpSection = computed(() => {
         </div>
 
         <div v-if="pendingApprovals.length > 0" class="space-y-3">
-            <p
+            <div
                 v-if="pendingApprovals.length > 1"
                 role="status"
-                class="text-sm text-muted-foreground"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs text-muted-foreground"
             >
-                {{ approvalChoices.size }} of {{ pendingApprovals.length }}
-                decisions selected. Farmwell sends them after you choose on
-                every card.
-            </p>
+                <span>
+                    Review every pending card before Farmwell submits your
+                    decisions.
+                </span>
+                <Badge
+                    variant="outline"
+                    class="border-amber-500/40 bg-background/80 text-[10.5px] font-medium text-amber-900 dark:text-amber-200"
+                >
+                    {{ approvalChoices.size }} of {{ pendingApprovals.length }}
+                    selected
+                </Badge>
+            </div>
             <AssistantApprovalCard
                 v-for="approval in pendingApprovals"
                 :key="approval.id"
                 :approval="approval"
+                :workspace-name="isCrossWorkspace ? activeWorkspaceName : null"
                 :selected="
                     pendingApprovals.length > 1
                         ? approvalChoices.get(approval.id)

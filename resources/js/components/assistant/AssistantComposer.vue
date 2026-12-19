@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { FileText, Loader2, Paperclip, Send, X } from 'lucide-vue-next';
-import { ref, useTemplateRef } from 'vue';
+import { ref, useTemplateRef, watch } from 'vue';
 import { Button } from '@/components/ui/button';
 import { MAX_ASSISTANT_ATTACHMENTS } from '@/composables/useFarmwellAssistant';
 import type { PendingAssistantAttachment } from '@/composables/useFarmwellAssistant';
@@ -21,7 +21,26 @@ const emit = defineEmits<{
 }>();
 
 const fileInput = useTemplateRef<HTMLInputElement>('fileInput');
+const textareaRef = useTemplateRef<HTMLTextAreaElement>('textareaRef');
 const isDragging = ref(false);
+
+function autoResizeTextarea(): void {
+    const el = textareaRef.value;
+
+    if (!el) {
+        return;
+    }
+
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+}
+
+watch(
+    () => props.modelValue,
+    () => {
+        autoResizeTextarea();
+    },
+);
 
 function formatFileSize(bytes: number): string {
     if (bytes < 1024) {
@@ -106,11 +125,15 @@ function handleComposerKeydown(event: KeyboardEvent): void {
         @drop="handleDrop"
     >
         <p
-            v-if="pendingApprovalsCount === 1"
+            v-if="pendingApprovalsCount > 0"
             class="mb-2 text-xs text-amber-700 dark:text-amber-300"
+            data-testid="assistant-pending-approvals-notice"
         >
-            Approve or decline the pending action above before sending another
-            message.
+            {{
+                pendingApprovalsCount === 1
+                    ? 'Approve or decline the pending action above before sending another message.'
+                    : `Review all ${pendingApprovalsCount} pending actions above before sending another message.`
+            }}
         </p>
 
         <div
@@ -186,11 +209,16 @@ function handleComposerKeydown(event: KeyboardEvent): void {
             </Button>
 
             <textarea
+                ref="textareaRef"
                 :value="modelValue"
-                rows="2"
-                placeholder="Ask Farmwell, attach a receipt, or request a change…"
+                rows="1"
+                :placeholder="
+                    isDragging
+                        ? 'Drop files to attach…'
+                        : 'Ask Farmwell, name any farm, or attach a receipt…'
+                "
                 aria-label="Message Farmwell Assistant"
-                class="min-h-10 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                class="max-h-36 min-h-10 flex-1 resize-none bg-transparent px-1.5 py-2 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
                 :disabled="streaming || pendingApprovalsCount > 0"
                 @input="
                     emit(
@@ -213,5 +241,10 @@ function handleComposerKeydown(event: KeyboardEvent): void {
                 <span class="sr-only">Send message</span>
             </Button>
         </div>
+        <p
+            class="mt-1.5 hidden px-1 text-[10.5px] text-muted-foreground/80 sm:block"
+        >
+            Enter to send · Shift+Enter for new line
+        </p>
     </form>
 </template>
