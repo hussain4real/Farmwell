@@ -1050,14 +1050,17 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
         createSSRApp({
             render: () =>
                 h(AssistantApprovalCard, {
+                    workspaceName: "Muhammed Sanni's Fish Farm",
                     approval: {
                         id: 'call_1',
                         tool: 'RecordExpenseTool',
                         reason: 'Record expense of 5000 on 2026-11-27: Layer feed',
+                        amountCurrency: 'NGN',
                         arguments: {
                             farm_id: 12,
                             amount: '5000',
                             description: 'Layer feed',
+                            attach_evidence: true,
                         },
                     },
                 }),
@@ -1065,11 +1068,141 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
     );
 
     assert.match(cardHtml, /Record Expense/);
+    assert.match(cardHtml, /Muhammed Sanni&#39;s Fish Farm/);
     assert.match(cardHtml, /Approval required/);
     assert.match(cardHtml, /Layer feed/);
+    assert.match(cardHtml, /Yes/);
+    assert.match(cardHtml, /₦5,000/);
     assert.match(cardHtml, /Approve/);
     assert.match(cardHtml, /Decline/);
     assert.match(cardHtml, /Edit/);
+
+    const { default: AssistantWorkspaceCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantWorkspaceCard.vue',
+    );
+    const { default: AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.vue',
+    );
+
+    const clarifyHtml = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(AssistantWorkspaceCard, {
+                    action: {
+                        type: 'clarification',
+                        reference: "Sani's farm",
+                        original_prompt: "Check Sani's farm",
+                        candidates: [
+                            {
+                                id: 1,
+                                name: "Sani's Fish Farm",
+                                slug: 'sani-fish-farm',
+                                role: 'investor',
+                                farms: ['Kano Pond A'],
+                            },
+                            {
+                                id: 2,
+                                name: "Sani's Poultry Farm",
+                                slug: 'sani-poultry-farm',
+                                role: 'owner',
+                                farms: ['Zaria Pen 1'],
+                            },
+                        ],
+                    },
+                }),
+        }),
+    );
+
+    assert.match(clarifyHtml, /Choose workspace/);
+    assert.match(clarifyHtml, /2 matches/);
+    assert.match(clarifyHtml, /Sani&#39;s Fish Farm/);
+    assert.match(clarifyHtml, /Kano Pond A/);
+    assert.match(clarifyHtml, /Zaria Pen 1/);
+
+    const unmatchedHtml = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(AssistantWorkspaceCard, {
+                    action: {
+                        type: 'unmatched',
+                        reference: 'Secret Valley Farm',
+                        active_workspace: {
+                            id: 1,
+                            name: 'Farmwell Notification Test',
+                            slug: 'farmwell-notification-test',
+                        },
+                        available_workspaces: [
+                            {
+                                id: 1,
+                                name: 'Farmwell Notification Test',
+                                slug: 'farmwell-notification-test',
+                            },
+                            {
+                                id: 2,
+                                name: "Muhammed Sanni's Fish Farm",
+                                slug: 'sani-fish-farm',
+                            },
+                        ],
+                    },
+                }),
+        }),
+    );
+
+    assert.match(unmatchedHtml, /Not found/);
+    assert.match(unmatchedHtml, /Farmwell Notification Test/);
+    assert.match(unmatchedHtml, /Switch to another workspace/);
+    assert.match(unmatchedHtml, /Muhammed Sanni&#39;s Fish Farm/);
+
+    const allWorkspacesHtml = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(AssistantWorkspaceCard, {
+                    action: {
+                        type: 'all_workspaces',
+                        reference: 'all workspaces',
+                        active_workspace: {
+                            id: 1,
+                            name: 'Farmwell Notification Test',
+                            slug: 'farmwell-notification-test',
+                        },
+                        available_workspaces: [
+                            {
+                                id: 1,
+                                name: 'Farmwell Notification Test',
+                                slug: 'farmwell-notification-test',
+                            },
+                            {
+                                id: 2,
+                                name: "Muhammed Sanni's Fish Farm",
+                                slug: 'sani-fish-farm',
+                            },
+                        ],
+                    },
+                }),
+        }),
+    );
+
+    assert.match(allWorkspacesHtml, /All authorized workspaces/);
+    assert.match(allWorkspacesHtml, /2 workspaces/);
+    assert.match(allWorkspacesHtml, /Muhammed Sanni&#39;s Fish Farm/);
+
+    const composerMultiPendingHtml = await renderToString(
+        createSSRApp({
+            render: () =>
+                h(AssistantComposer, {
+                    modelValue: '',
+                    pendingAttachments: [],
+                    pendingApprovalsCount: 2,
+                    streaming: false,
+                    canSend: false,
+                }),
+        }),
+    );
+
+    assert.match(
+        composerMultiPendingHtml,
+        /Review all 2 pending actions above/,
+    );
 });
 
 test('AssistantMessageContent renders formatted markdown tables safely without XSS', async () => {

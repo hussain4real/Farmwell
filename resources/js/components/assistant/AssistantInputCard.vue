@@ -49,11 +49,13 @@ export type AssistantInputForm = {
 type Props = {
     formId: string;
     form: AssistantInputForm;
+    workspaceName?: string | null;
     submitted?: boolean;
     disabled?: boolean;
 };
 
 const props = withDefaults(defineProps<Props>(), {
+    workspaceName: null,
     submitted: false,
     disabled: false,
 });
@@ -317,12 +319,21 @@ function handleSubmit(): void {
                     </p>
                 </div>
             </div>
-            <Badge
-                variant="outline"
-                class="shrink-0 border-primary/30 bg-primary/10 text-[11px] text-primary"
-            >
-                Input needed
-            </Badge>
+            <div class="flex flex-wrap items-center gap-1.5">
+                <Badge
+                    v-if="workspaceName"
+                    variant="outline"
+                    class="shrink-0 border-border/80 bg-background/80 text-[10.5px] font-medium text-foreground"
+                >
+                    {{ workspaceName }}
+                </Badge>
+                <Badge
+                    variant="outline"
+                    class="shrink-0 border-primary/30 bg-primary/10 text-[11px] text-primary"
+                >
+                    Input needed
+                </Badge>
+            </div>
         </div>
 
         <div class="mt-4 space-y-4">

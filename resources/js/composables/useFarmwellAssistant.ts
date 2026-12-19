@@ -37,6 +37,28 @@ export type PendingAssistantAttachment = {
     previewUrl: string | null;
 };
 
+export type AssistantWorkspaceOption = {
+    id: number;
+    name: string;
+    slug: string;
+    role?: string | null;
+    farms?: string[];
+};
+
+export type AssistantWorkspaceAction =
+    | {
+          type: 'clarification';
+          reference: string;
+          original_prompt: string;
+          candidates: AssistantWorkspaceOption[];
+      }
+    | {
+          type: 'unmatched' | 'plan_restricted' | 'all_workspaces';
+          reference: string;
+          active_workspace: { id: number; name: string; slug: string };
+          available_workspaces: AssistantWorkspaceOption[];
+      };
+
 export type AssistantMessage = {
     id: string;
     role: string;
@@ -45,6 +67,10 @@ export type AssistantMessage = {
     tool_calls: ToolCallSummary[];
     input_form?: AssistantInputForm | null;
     reaction?: string | null;
+    workspace_name?: string | null;
+    workspace_slug?: string | null;
+    switched_from?: string | null;
+    workspace_action?: AssistantWorkspaceAction | null;
 };
 
 export type AssistantConversation = {
@@ -112,6 +138,32 @@ export function useFarmwellAssistant(
     const loadingSuggestions = ref(false);
     const pendingAttachments = ref<PendingAssistantAttachment[]>([]);
     const copiedMessageId = ref<string | null>(null);
+    const availableWorkspaces = ref<AssistantWorkspaceOption[]>([]);
+    const scopedTeam = ref<AssistantWorkspaceOption | null>(null);
+
+    const activeTeam = computed<AssistantWorkspaceOption | null>(() => {
+        if (scopedTeam.value) {
+            return scopedTeam.value;
+        }
+
+        if (!currentTeam.value) {
+            return null;
+        }
+
+        return {
+            id: currentTeam.value.id,
+            name: currentTeam.value.name,
+            slug: currentTeam.value.slug,
+        };
+    });
+
+    const isCrossWorkspaceContext = computed(() =>
+        Boolean(
+            scopedTeam.value &&
+            currentTeam.value &&
+            scopedTeam.value.slug !== currentTeam.value.slug,
+        ),
+    );
 
     let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
     let historyRequestSeq = 0;
@@ -261,6 +313,8 @@ export function useFarmwellAssistant(
         pendingApprovals.value = [];
         starterPrompts.value = [];
         followUpSuggestions.value = [];
+        availableWorkspaces.value = [];
+        scopedTeam.value = null;
         promptInput.value = '';
         errorMessage.value = null;
         clearPendingAttachments();
@@ -271,7 +325,7 @@ export function useFarmwellAssistant(
     async function fetchFollowUpSuggestions(
         conversationId: string,
     ): Promise<void> {
-        const slug = currentTeam.value?.slug;
+        const slug = activeTeam.value?.slug;
 
         if (
             !slug ||
@@ -342,7 +396,7 @@ export function useFarmwellAssistant(
         conversationId: string | null = null,
         allowNotFoundFallback = true,
     ): Promise<void> {
-        const slug = currentTeam.value?.slug;
+        const slug = activeTeam.value?.slug;
 
         if (!slug || !canUseAssistant.value) {
             return;
@@ -397,6 +451,7 @@ export function useFarmwellAssistant(
                 pendingApprovals: PendingApprovalItem[];
                 followUpSuggestions?: string[];
                 starterPrompts: string[];
+                availableWorkspaces?: AssistantWorkspaceOption[];
             };
 
             if (requestSeq !== historyRequestSeq) {
@@ -410,10 +465,23 @@ export function useFarmwellAssistant(
                 ...msg,
                 attachments: msg.attachments ?? [],
                 tool_calls: msg.tool_calls ?? [],
+                ...(isCrossWorkspaceContext.value &&
+                msg.role === 'assistant' &&
+                activeTeam.value
+                    ? {
+                          workspace_name: activeTeam.value.name,
+                          workspace_slug: activeTeam.value.slug,
+                      }
+                    : {}),
             }));
             pendingApprovals.value = payload.pendingApprovals ?? [];
             followUpSuggestions.value = payload.followUpSuggestions ?? [];
             starterPrompts.value = payload.starterPrompts ?? [];
+
+            if (payload.availableWorkspaces) {
+                availableWorkspaces.value = payload.availableWorkspaces;
+            }
+
             await scrollDown();
         } catch {
             if (requestSeq === historyRequestSeq) {
@@ -455,7 +523,7 @@ export function useFarmwellAssistant(
     }
 
     async function deleteConversation(targetId?: string | null): Promise<void> {
-        const slug = currentTeam.value?.slug;
+        const slug = activeTeam.value?.slug;
         const conversationId = targetId ?? activeConversationId.value;
 
         if (!slug || !conversationId || deleting.value) {
@@ -544,8 +612,59 @@ export function useFarmwellAssistant(
         }
     }
 
-    async function sendPrompt(overridePrompt?: string): Promise<void> {
-        const slug = currentTeam.value?.slug;
+    async function switchWorkspaceContext(
+        target: AssistantWorkspaceOption,
+        switchOptions: { rerunPrompt?: string; lockWorkspace?: boolean } = {},
+    ): Promise<void> {
+        if (streaming.value) {
+            return;
+        }
+
+        scopedTeam.value =
+            target.slug === currentTeam.value?.slug ? null : target;
+        historyRequestSeq += 1;
+        suggestionsRequestSeq += 1;
+        loadingHistory.value = false;
+        loadingSuggestions.value = false;
+        conversations.value = [];
+        activeConversationId.value = null;
+        messages.value = [];
+        pendingApprovals.value = [];
+        followUpSuggestions.value = [];
+        errorMessage.value = null;
+
+        if (switchOptions.rerunPrompt) {
+            await sendPrompt(switchOptions.rerunPrompt, {
+                workspaceLocked: switchOptions.lockWorkspace ?? true,
+            });
+
+            return;
+        }
+
+        await loadHistory(null, false);
+    }
+
+    function openActiveWorkspacePage(): void {
+        const slug = activeTeam.value?.slug;
+
+        if (!slug) {
+            return;
+        }
+
+        const url = assistant.index(slug, {
+            query: activeConversationId.value
+                ? { conversation_id: activeConversationId.value }
+                : {},
+        }).url;
+
+        router.visit(url);
+    }
+
+    async function sendPrompt(
+        overridePrompt?: string,
+        sendOptions: { workspaceLocked?: boolean } = {},
+    ): Promise<void> {
+        const slug = activeTeam.value?.slug;
         const text = (overridePrompt ?? promptInput.value).trim();
         const filesToSend = overridePrompt ? [] : [...pendingAttachments.value];
 
@@ -624,6 +743,10 @@ export function useFarmwellAssistant(
                     );
                 }
 
+                if (sendOptions.workspaceLocked) {
+                    formData.append('workspace_locked', '1');
+                }
+
                 for (const item of filesToSend) {
                     formData.append('attachments[]', item.file);
                 }
@@ -649,6 +772,9 @@ export function useFarmwellAssistant(
                     body: JSON.stringify({
                         message: text,
                         conversation_id: activeConversationId.value,
+                        ...(sendOptions.workspaceLocked
+                            ? { workspace_locked: true }
+                            : {}),
                     }),
                 });
             }
@@ -679,7 +805,7 @@ export function useFarmwellAssistant(
         id: string,
         decision: AssistantApprovalDecision,
     ): Promise<void> {
-        const slug = currentTeam.value?.slug;
+        const slug = activeTeam.value?.slug;
         const conversationId = activeConversationId.value;
 
         if (
@@ -804,6 +930,59 @@ export function useFarmwellAssistant(
             return;
         }
 
+        const contentType = response.headers.get('content-type') ?? '';
+
+        if (contentType.includes('application/json')) {
+            const payload = (await response.json()) as Record<string, unknown>;
+
+            if (payload.type === 'workspace_clarification') {
+                assistantDraft.content = String(payload.message ?? '');
+                assistantDraft.workspace_action = {
+                    type: 'clarification',
+                    reference: String(payload.reference ?? ''),
+                    original_prompt: String(payload.original_prompt ?? ''),
+                    candidates:
+                        (payload.candidates as AssistantWorkspaceOption[]) ??
+                        [],
+                };
+                await scrollDown();
+
+                return;
+            }
+
+            if (payload.type === 'workspace_notice') {
+                const noticeStatus =
+                    payload.status === 'plan_restricted'
+                        ? 'plan_restricted'
+                        : payload.status === 'all_workspaces'
+                          ? 'all_workspaces'
+                          : 'unmatched';
+                const available =
+                    (payload.available_workspaces as AssistantWorkspaceOption[]) ??
+                    [];
+
+                assistantDraft.content = String(payload.message ?? '');
+                assistantDraft.workspace_action = {
+                    type: noticeStatus,
+                    reference: String(payload.reference ?? ''),
+                    active_workspace: payload.active_workspace as {
+                        id: number;
+                        name: string;
+                        slug: string;
+                    },
+                    available_workspaces: available,
+                };
+
+                if (available.length > 0) {
+                    availableWorkspaces.value = available;
+                }
+
+                await scrollDown();
+
+                return;
+            }
+        }
+
         let mutatingToolSucceeded = false;
         let workspaceRedirect: string | null = null;
         let receivedApprovalRequest = false;
@@ -850,6 +1029,24 @@ export function useFarmwellAssistant(
                 const type = event.type;
 
                 if (
+                    type === 'workspace_resolved' &&
+                    event.team &&
+                    typeof event.team === 'object'
+                ) {
+                    const resolved = event.team as AssistantWorkspaceOption;
+                    scopedTeam.value =
+                        resolved.slug === currentTeam.value?.slug
+                            ? null
+                            : resolved;
+                    assistantDraft.workspace_name = resolved.name;
+                    assistantDraft.workspace_slug = resolved.slug;
+                    assistantDraft.switched_from =
+                        typeof event.previous_team_name === 'string'
+                            ? event.previous_team_name
+                            : null;
+                    activeConversationId.value = null;
+                    await scrollDown();
+                } else if (
                     type === 'user_reaction' &&
                     typeof event.emoji === 'string' &&
                     userMessage
@@ -990,6 +1187,9 @@ export function useFarmwellAssistant(
 
     return {
         currentTeam,
+        activeTeam,
+        availableWorkspaces,
+        isCrossWorkspaceContext,
         canUseAssistant,
         loadingHistory,
         streaming,
@@ -1011,6 +1211,8 @@ export function useFarmwellAssistant(
         startNewConversation,
         selectConversation,
         deleteConversation,
+        switchWorkspaceContext,
+        openActiveWorkspacePage,
         sendPrompt,
         resolveApproval,
         addAttachments,
