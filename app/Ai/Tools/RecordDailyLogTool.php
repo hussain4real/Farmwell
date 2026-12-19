@@ -3,13 +3,16 @@
 namespace App\Ai\Tools;
 
 use App\Actions\FarmOperations\RecordProductionLog;
+use App\Ai\AttachConversationEvidence;
 use App\Ai\Tools\Concerns\InteractsWithFarmwellContext;
 use App\Enums\ProductionLogDomain;
 use App\Models\Farm;
 use App\Models\InventoryItem;
 use App\Models\ProductionCycle;
+use App\Models\ProductionLog;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\JsonSchema\Types\Type;
+use Illuminate\Support\Str;
 use Laravel\Ai\Approvals\Approval;
 use Laravel\Ai\Concerns\InteractsWithApprovals;
 use Laravel\Ai\Contracts\Approvable;
@@ -30,8 +33,9 @@ class RecordDailyLogTool implements Approvable, Tool
     {
         $farmId = $request->integer('farm_id');
         $logDate = (string) ($request['log_date'] ?? now()->toDateString());
+        $suffix = $request->boolean('attach_evidence') ? ' with chat evidence' : '';
 
-        return Approval::required("Record daily production log for farm #{$farmId} on {$logDate}");
+        return Approval::required("Record daily production log for farm #{$farmId} on {$logDate}{$suffix}");
     }
 
     public function handle(Request $request): string
@@ -86,7 +90,24 @@ class RecordDailyLogTool implements Approvable, Tool
 
             $log = app(RecordProductionLog::class)->handle($this->team, $farm, $this->user, $attributes, $cycle);
 
-            $this->recordAssistantAudit('daily_log_recorded', $log, ['production_log_id' => $log->id]);
+            $evidenceCaption = $request->filled('evidence_caption')
+                ? Str::limit(trim((string) $request['evidence_caption']), 255, '')
+                : null;
+            $evidenceAttachedCount = app(AttachConversationEvidence::class)->handle(
+                team: $this->team,
+                user: $this->user,
+                conversationId: $this->conversationId,
+                model: $log,
+                collection: ProductionLog::EvidenceCollection,
+                attachEvidence: $this->attachEvidencePreference($request),
+                caption: $evidenceCaption,
+                capturedOn: $log->log_date,
+            );
+
+            $this->recordAssistantAudit('daily_log_recorded', $log, [
+                'production_log_id' => $log->id,
+                'evidence_attached_count' => $evidenceAttachedCount,
+            ]);
 
             return $this->encodeResult([
                 'recorded' => true,
@@ -94,6 +115,7 @@ class RecordDailyLogTool implements Approvable, Tool
                 'farm' => $farm->name,
                 'log_date' => $logDate,
                 'domain' => $log->domain->value,
+                'evidence_attached_count' => $evidenceAttachedCount,
             ]);
         });
     }
@@ -120,6 +142,8 @@ class RecordDailyLogTool implements Approvable, Tool
             'ammonia_mg_l' => $schema->number(),
             'rainfall_mm' => $schema->number(),
             'notes' => $schema->string(),
+            'attach_evidence' => $schema->boolean()->description('Attach uploaded chat/WhatsApp images or PDFs from the current turn as permanent evidence.'),
+            'evidence_caption' => $schema->string(),
         ];
     }
 }
