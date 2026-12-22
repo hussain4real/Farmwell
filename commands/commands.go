@@ -12,4 +12,5 @@ var All = []laravel.Command{
 	&BackfillAiUsage{},
 	&OpsFailedJobWatermark{},
 	&OpsNextQueueWake{},
+	&OpsCheckNativeSchema{},
 }

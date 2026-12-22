@@ -20,6 +20,7 @@ import { useQueuedPolling } from '@/hooks/useQueuedPolling';
 import { cn } from '@/lib/utils';
 import { routes } from '@/routes';
 import type { Paginator } from '@/types';
+import { isReportPending } from '@/types/report';
 import type { ReportGeneration } from '@/types/report';
 
 type Option = { id: number; name: string };
@@ -360,7 +361,7 @@ export default function HarvestsExports({
         shared.currentTeamPermissions?.canManageFinance === true;
     const investorMode = shared.currentTeamFeatures?.investorMode === true;
     const selected = REPORT_META[report];
-    const hasQueued = exports.data.some((item) => item.status === 'queued');
+    const hasQueued = exports.data.some((item) => isReportPending(item.status));
 
     useQueuedPolling('exports', hasQueued);
 

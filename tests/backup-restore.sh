@@ -10,10 +10,10 @@ fi
 work=$(mktemp -d)
 export PATH="${PG_BINDIR:-$(pg_config --bindir)}:$PATH"
 export PGHOST="$work" PGPORT=5432 PGDATABASE=farmwell_source PGUSER=drill
-export PGSSLMODE=disable PGPASSWORD= DB_CONNECTION=pgsql DB_HOST="$work" DB_PORT=5432 DB_USERNAME=drill DB_PASSWORD= DB_DATABASE="$PGDATABASE"
+export PGSSLMODE=disable PGPASSWORD= DB_HOST="$work" DB_PORT=5432 DB_USERNAME=drill DB_PASSWORD= DB_DATABASE="$PGDATABASE"
 export DATABASE_URL="postgres://$PGUSER@/$PGDATABASE?host=$work&port=$PGPORT&sslmode=disable"
 export DB_URL="$DATABASE_URL"
-export APP_ENV=testing CACHE_STORE=array FARMWELL_BACKUP_DISK=local
+export APP_ENV=testing CACHE_STORE=memory FARMWELL_BACKUP_DISK=local
 export FARMWELL_BACKUP_DATABASE_PROFILE="${1:-postgres}"
 export FARMWELL_PRIVATE_ROOT="$work/private" FARMWELL_BACKUP_ROOT="$work/vault"
 export BACKUP_ARCHIVE_PASSWORD="$(openssl rand -hex 32)"

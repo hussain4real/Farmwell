@@ -34,7 +34,6 @@ function containerEnvironment(env) {
         APP_TRUSTED_PROXIES: '*',
         APP_KEY: env.APP_KEY,
         APP_URL: env.APP_URL,
-        DB_CONNECTION: 'pgsql',
         DB_URL: databaseUrl(env),
         DATABASE_URL: databaseUrl(env),
         SESSION_DRIVER: 'database',
@@ -54,7 +53,7 @@ function containerEnvironment(env) {
         AWS_DEFAULT_REGION: 'auto',
         AWS_ENDPOINT: env.AWS_ENDPOINT,
         AWS_BUCKET: env.AWS_BUCKET,
-        MAIL_MAILER: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? 'array' : 'cloudflare',
+        MAIL_MAILER: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? 'log' : 'cloudflare',
         CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
         CLOUDFLARE_KEY: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? '' : env.CLOUDFLARE_KEY,
         CLOUDFLARE_API_TOKEN: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? '' : env.CLOUDFLARE_KEY,
@@ -347,7 +346,7 @@ export class FarmwellQueue extends DurableObject {
                 ['timeout', '--kill-after=2', '15', '/var/www/html/farmwell', 'ops:failed-job-watermark', '--no-interaction'],
                 {
                     cwd: '/var/www/html',
-                    env: { APP_ENV: 'production', APP_DEBUG: 'false', DB_CONNECTION: 'pgsql', DB_URL: url, DATABASE_URL: url },
+                    env: { APP_ENV: 'production', APP_DEBUG: 'false', DB_URL: url, DATABASE_URL: url },
                     stderr: 'ignore',
                 },
             );

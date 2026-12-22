@@ -1,3 +1,4 @@
+import { isReportPending } from '@/types/report';
 import type { ReportGeneration } from '@/types/report';
 
 export type ReportDownloadProps = {
@@ -13,9 +14,11 @@ export function ReportDownload({ report, href, format }: ReportDownloadProps) {
                 <a href={href} className="underline">
                     Download {format}
                 </a>
-            ) : report.status === 'queued' ? (
+            ) : isReportPending(report.status) ? (
                 <span className="text-muted-foreground">
-                    Preparing {format}…
+                    {report.status === 'generating'
+                        ? `Generating ${format}…`
+                        : `Preparing ${format}…`}
                 </span>
             ) : (
                 <span className="text-destructive">

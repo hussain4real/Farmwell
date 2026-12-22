@@ -1,10 +1,12 @@
 package bootstrap
 
 import (
+	"strings"
 	"testing"
 
 	backup "github.com/spatie/laravel-backup-go"
 	pdf "github.com/spatie/laravel-pdf-go"
+	laravel "go.laravel.com"
 )
 
 func TestConfigurePDF(t *testing.T) {
@@ -70,6 +72,44 @@ func TestConfigureBackup(t *testing.T) {
 		}
 		if cfg.TemporaryDirectory != "" {
 			t.Fatalf("got TemporaryDirectory %q, want empty", cfg.TemporaryDirectory)
+		}
+	})
+}
+
+func TestDBConnectionNormalization(t *testing.T) {
+	setBaseEnv := func(t *testing.T, dbConnection string) {
+		t.Helper()
+		t.Setenv("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+		t.Setenv("APP_ENV", "testing")
+		t.Setenv("APP_DEBUG", "false")
+		t.Setenv("DB_CONNECTION", dbConnection)
+		t.Setenv("DATABASE_URL", "sqlite::memory:")
+		t.Setenv("SESSION_DRIVER", "memory")
+		t.Setenv("CACHE_STORE", "memory")
+		t.Setenv("MAIL_MAILER", "log")
+		t.Setenv("QUEUE_CONNECTION", "sync")
+		t.Setenv("BROADCAST_CONNECTION", "discard")
+	}
+
+	t.Run("accepts legacy single-connection DB_CONNECTION when DATABASE_URL is set", func(t *testing.T) {
+		setBaseEnv(t, "pgsql")
+		app, err := laravel.New(Options())
+		if err != nil {
+			t.Fatalf("expected laravel.New to succeed with legacy DB_CONNECTION=pgsql, got: %v", err)
+		}
+		if err := app.Close(); err != nil {
+			t.Fatalf("app.Close failed: %v", err)
+		}
+	})
+
+	t.Run("rejects unknown custom DB_CONNECTION", func(t *testing.T) {
+		setBaseEnv(t, "unknown_conn")
+		app, err := laravel.New(Options())
+		if app != nil {
+			_ = app.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "unknown_conn") {
+			t.Fatalf("expected error naming unknown_conn, got: %v", err)
 		}
 	})
 }

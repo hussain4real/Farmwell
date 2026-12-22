@@ -3,12 +3,15 @@ package farmops
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"mime/multipart"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,6 +26,7 @@ import (
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	mediaact "app/actions/media"
 	"app/middleware"
 	"app/models"
 )
@@ -72,6 +76,13 @@ func ValidateEvidenceFiles(files []*multipart.FileHeader, allowedExts []string) 
 		if !slices.Contains(allowedExts, ext) {
 			return newValidationError("evidence", fmt.Sprintf("File %q has an unsupported type.", fh.Filename))
 		}
+		if f, err := fh.Open(); err == nil {
+			err := checkFarmOpsImageDimensions(f)
+			_ = f.Close()
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
@@ -94,8 +105,32 @@ func ValidateWebUploads(files []*web.Upload, allowedExts []string) error {
 		if !slices.Contains(allowedExts, ext) {
 			return newValidationError("evidence", fmt.Sprintf("File %q has an unsupported type.", u.Name))
 		}
+		if f, err := u.Open(); err == nil {
+			err := checkFarmOpsImageDimensions(f)
+			_ = f.Close()
+			if err != nil {
+				return err
+			}
+		}
 	}
 
+	return nil
+}
+
+func checkFarmOpsImageDimensions(r io.Reader) error {
+	header := make([]byte, 512)
+	n, err := io.ReadFull(r, header)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+	sniff := header[:n]
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(sniff), ";")[0]))
+	if !slices.Contains(InvestorPhotoMIMETypes, detected) {
+		return nil
+	}
+	if _, _, err := mediaact.ValidateImageDimensions(io.MultiReader(bytes.NewReader(sniff), r)); errors.Is(err, mediaact.ErrOversizedImage) {
+		return newValidationError("evidence", "The image dimensions exceed the maximum allowed size.")
+	}
 	return nil
 }
 
@@ -328,6 +363,13 @@ func RenderMediaVariant(ctx context.Context, media medialibrary.Media, variant s
 	raw, err := disk.GetWithLimit(ctx, media.OriginalPath, MaxEvidenceBytes+1)
 	if err != nil {
 		return nil, err
+	}
+
+	if _, _, err := mediaact.ValidateImageDimensions(bytes.NewReader(raw)); err != nil {
+		if errors.Is(err, mediaact.ErrOversizedImage) {
+			return nil, err
+		}
+		return nil, nil
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(raw))

@@ -157,6 +157,14 @@ func configure(cfg *config.Config, env *config.Env) {
 	if cfg.Database.URL == "" {
 		cfg.Database.URL = env.String("DB_URL")
 	}
+	if cfg.Database.Default != "" {
+		if _, exists := cfg.Database.Connections[cfg.Database.Default]; !exists && cfg.Database.URL != "" {
+			switch strings.ToLower(cfg.Database.Default) {
+			case "pgsql", "postgres", "postgresql", "sqlite":
+				cfg.Database.Default = ""
+			}
+		}
+	}
 
 	if cfg.Filesystems.Disks == nil {
 		cfg.Filesystems.Disks = make(map[string]config.Disk)

@@ -23,6 +23,7 @@ import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useQueuedPolling } from '@/hooks/useQueuedPolling';
 import { routes } from '@/routes';
+import { isReportPending } from '@/types/report';
 import type { ReportGeneration } from '@/types/report';
 import type { Paginator } from '@/types/ui';
 
@@ -55,7 +56,7 @@ export default function FieldDiaryExports({
     const teamSlug = currentTeam?.slug ?? '';
 
     const hasQueued = useMemo(
-        () => exportPaginator.data.some((item) => item.status === 'queued'),
+        () => exportPaginator.data.some((item) => isReportPending(item.status)),
         [exportPaginator.data],
     );
 

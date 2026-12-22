@@ -147,6 +147,14 @@ func validateUpload(field string, fh *multipart.FileHeader, allowedExts, allowed
 			Message: "The file contents do not match an allowed type: " + allowedLabel + ".",
 		}
 	}
+	if slices.Contains(InvestorPhotoMIMEs, detected) {
+		if _, _, err := ValidateImageDimensions(io.MultiReader(bytes.NewReader(sniff), f)); errors.Is(err, ErrOversizedImage) {
+			return &ValidationError{
+				Field:   field,
+				Message: "The image dimensions exceed the maximum allowed size.",
+			}
+		}
+	}
 
 	return nil
 }
@@ -351,6 +359,14 @@ func validateWebUploadWith(field string, u *web.Upload, allowedExts, allowedMIME
 		return &ValidationError{
 			Field:   field,
 			Message: "The file contents do not match an allowed type: " + allowedLabel + ".",
+		}
+	}
+	if slices.Contains(InvestorPhotoMIMEs, detected) {
+		if _, _, err := ValidateImageDimensions(io.MultiReader(bytes.NewReader(sniff), f)); errors.Is(err, ErrOversizedImage) {
+			return &ValidationError{
+				Field:   field,
+				Message: "The image dimensions exceed the maximum allowed size.",
+			}
 		}
 	}
 	return nil

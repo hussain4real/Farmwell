@@ -343,7 +343,7 @@ test('a warmed preview switches to enabled verification settings only within its
                 env,
             )
         ).json();
-    const disabled = { phone: 'false', mail: 'array', sms: '' };
+    const disabled = { phone: 'false', mail: 'log', sms: '' };
     assert.deepEqual(await read(), disabled);
     time = 2000;
     const enabled = { phone: 'true', mail: 'cloudflare', sms: 'test-sms-key' };
@@ -1165,7 +1165,7 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
         SESSION_COOKIE: 'production-cookie',
         MAIL_FROM_ADDRESS: 'noreply@mail.example.test',
     });
-    assert.equal(result.MAIL_MAILER, 'array');
+    assert.equal(result.MAIL_MAILER, 'log');
     assert.equal(result.OPENAI_API_KEY, '');
     assert.equal(result.GEMINI_API_KEY, '');
     assert.equal(result.AI_CLASSIFICATION_ENABLED, 'false');
@@ -1480,7 +1480,7 @@ test('verification enables mail only during its bounded window and keeps AI disa
     assert.equal(environment(env).OPENAI_API_KEY, '');
     assert.equal(environment(env).GEMINI_API_KEY, '');
     time += 60000;
-    assert.equal(environment(env).MAIL_MAILER, 'array');
+    assert.equal(environment(env).MAIL_MAILER, 'log');
     assert.equal(environment(env).CLOUDFLARE_KEY, '');
     assert.equal(environment(env).CLOUDFLARE_API_TOKEN, '');
 });

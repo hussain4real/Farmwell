@@ -3,6 +3,7 @@ package finance
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -23,6 +24,7 @@ import (
 	"go.laravel.com/web"
 	_ "golang.org/x/image/webp"
 
+	mediaact "app/actions/media"
 	"app/models"
 )
 
@@ -102,6 +104,21 @@ func ValidateEvidenceFiles(field string, files []*web.Upload) *ValidationError {
 		ext := strings.ToLower(filepath.Ext(up.Name))
 		if _, ok := allowedEvidenceExtensions[ext]; !ok {
 			return NewValidationError(field, "Allowed file types are JPG, JPEG, PNG, WEBP, PDF, DOC, and DOCX.")
+		}
+		if f, err := up.Open(); err == nil {
+			header := make([]byte, 512)
+			n, readErr := io.ReadFull(f, header)
+			if readErr == nil || errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				sniff := header[:n]
+				detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(sniff), ";")[0]))
+				if IsInvestorPhotoMIME(detected) {
+					if _, _, dimErr := mediaact.ValidateImageDimensions(io.MultiReader(bytes.NewReader(sniff), f)); errors.Is(dimErr, mediaact.ErrOversizedImage) {
+						_ = f.Close()
+						return NewValidationError(field, "The image dimensions exceed the maximum allowed size.")
+					}
+				}
+			}
+			_ = f.Close()
 		}
 	}
 
@@ -207,9 +224,16 @@ func renderJPEGVariant(ctx context.Context, media medialibrary.Media, maxWidth, 
 		return nil, err
 	}
 
-	raw, err := storage.Use(diskName).Get(ctx, relPath)
+	raw, err := storage.Use(diskName).GetWithLimit(ctx, relPath, MaxEvidenceSizeBytes+1)
 	if err != nil {
 		return nil, err
+	}
+
+	if _, _, err := mediaact.ValidateImageDimensions(bytes.NewReader(raw)); err != nil {
+		if errors.Is(err, mediaact.ErrOversizedImage) {
+			return nil, err
+		}
+		return nil, nil
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(raw))
@@ -254,6 +278,9 @@ func ServeMedia(r *web.Request, media medialibrary.Media, variant string) *web.R
 		}
 
 		jpegBytes, err := RenderMediaVariant(r, media, variant)
+		if errors.Is(err, mediaact.ErrOversizedImage) {
+			return web.Abort(http.StatusUnprocessableEntity)
+		}
 		if err == nil && len(jpegBytes) > 0 {
 			return web.Stream(func(w io.Writer) error {
 				_, writeErr := w.Write(jpegBytes)

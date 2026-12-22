@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"go.laravel.com/cache"
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -25,7 +28,19 @@ const (
 
 	// VariantPreview renders a 1600px-wide JPEG preview at quality 82.
 	VariantPreview = "preview"
+
+	// MaxImageDimension bounds single-axis width or height before decoding pixels.
+	MaxImageDimension = 10000
+
+	// MaxImagePixels bounds total decoded pixel count (25 MP ~= 100 MB worst-case RGBA).
+	MaxImagePixels int64 = 25_000_000
+
+	// MaxImageAspectRatio bounds extreme aspect ratios to prevent skinny strip bombs.
+	MaxImageAspectRatio = 20
 )
+
+// ErrOversizedImage is returned when an image's header dimensions exceed safe decode limits.
+var ErrOversizedImage = errors.New("media: image dimensions exceed safe limits")
 
 type variantConfig struct {
 	maxWidth int
@@ -35,6 +50,29 @@ type variantConfig struct {
 var variantConfigs = map[string]variantConfig{
 	VariantThumb:   {maxWidth: 480, quality: 75},
 	VariantPreview: {maxWidth: 1600, quality: 82},
+}
+
+// ValidateImageDimensions decodes image header metadata only and rejects oversized or degenerate images.
+func ValidateImageDimensions(r io.Reader) (image.Config, string, error) {
+	cfg, format, err := image.DecodeConfig(r)
+	if err != nil {
+		return cfg, format, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return cfg, format, ErrOversizedImage
+	}
+	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension {
+		return cfg, format, ErrOversizedImage
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > MaxImagePixels {
+		return cfg, format, ErrOversizedImage
+	}
+	maxSide := max(cfg.Width, cfg.Height)
+	minSide := min(cfg.Width, cfg.Height)
+	if int64(maxSide) > int64(minSide)*MaxImageAspectRatio {
+		return cfg, format, ErrOversizedImage
+	}
+	return cfg, format, nil
 }
 
 // RenderVariant generates (and caches for 12h) a resized, EXIF-oriented JPEG variant for m.
@@ -55,9 +93,16 @@ func RenderVariant(ctx context.Context, m medialibrary.Media, variant string) ([
 	if disk == "" {
 		disk = PrivateDisk
 	}
-	raw, err := storage.From(ctx).Disk(disk).Get(ctx, m.OriginalPath)
+	raw, err := storage.From(ctx).Disk(disk).GetWithLimit(ctx, m.OriginalPath, MaxUploadSizeBytes+1)
 	if err != nil || len(raw) == 0 {
 		return nil, err
+	}
+
+	if _, _, err := ValidateImageDimensions(bytes.NewReader(raw)); err != nil {
+		if errors.Is(err, ErrOversizedImage) {
+			return nil, err
+		}
+		return nil, nil
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(raw))
@@ -86,13 +131,17 @@ func RenderVariant(ctx context.Context, m medialibrary.Media, variant string) ([
 	return out, nil
 }
 
-// VariantResponse returns a cached JPEG variant response or falls back to streaming the original privately.
+// VariantResponse returns a cached JPEG variant response, rejects oversized images with 422,
+// or falls back to streaming non-decodable originals privately.
 func VariantResponse(ctx context.Context, m medialibrary.Media, variant string) *web.Response {
 	if _, ok := variantConfigs[variant]; !ok {
 		variant = VariantThumb
 	}
 
 	rendered, err := RenderVariant(ctx, m, variant)
+	if errors.Is(err, ErrOversizedImage) {
+		return web.Abort(http.StatusUnprocessableEntity)
+	}
 	if err == nil && len(rendered) > 0 {
 		return web.Stream(func(w io.Writer) error {
 			_, writeErr := w.Write(rendered)

@@ -43,25 +43,31 @@ for (const weight of [400, 500, 600]) {
     }
 }
 
+let serverStderr = '';
 const server = spawn(
     '/var/www/html/farmwell',
     ['serve', '--host', '0.0.0.0', '--port', '80'],
     {
         cwd: '/var/www/html',
-        stdio: 'ignore',
+        stdio: ['ignore', 'ignore', 'pipe'],
         env: {
             ...process.env,
             APP_KEY: `base64:${Buffer.alloc(32).toString('base64')}`,
             APP_ENV: 'testing',
             APP_DEBUG: 'false',
-            DB_CONNECTION: 'sqlite',
             DATABASE_URL: 'sqlite::memory:',
-            SESSION_DRIVER: 'array',
-            CACHE_STORE: 'array',
+            SESSION_DRIVER: 'memory',
+            CACHE_STORE: 'memory',
+            MAIL_MAILER: 'log',
+            QUEUE_CONNECTION: 'sync',
+            BROADCAST_CONNECTION: 'discard',
             PHONE_LOGIN_ENABLED: 'false',
         },
     },
 );
+server.stderr?.on('data', (chunk) => {
+    serverStderr += chunk.toString();
+});
 const stopped = once(server, 'exit');
 
 try {
@@ -77,13 +83,20 @@ try {
             }
         } catch (error) {
             if (attempt >= 49 || server.exitCode !== null) {
-                throw error;
+                const detail = serverStderr.trim();
+
+                throw new Error(
+                    `Farmwell Go server failed readiness check (exitCode=${server.exitCode}): ${error.message}${detail ? `\nstderr:\n${detail}` : ''}`,
+                    { cause: error },
+                );
             }
         }
 
         if (attempt >= 49 || server.exitCode !== null) {
+            const detail = serverStderr.trim();
+
             throw new Error(
-                `Farmwell Go server did not become ready (exitCode=${server.exitCode})`,
+                `Farmwell Go server did not become ready (exitCode=${server.exitCode})${detail ? `\nstderr:\n${detail}` : ''}`,
             );
         }
 

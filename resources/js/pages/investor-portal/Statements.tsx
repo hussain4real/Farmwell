@@ -19,6 +19,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useQueuedPolling } from '@/hooks/useQueuedPolling';
 import { routes } from '@/routes';
+import { isReportPending } from '@/types/report';
 import type { ReportGeneration } from '@/types/report';
 import type { Paginator } from '@/types/ui';
 
@@ -53,7 +54,9 @@ export default function InvestorPortalStatements({
     const page = usePage();
     const slug = page.props.currentTeam?.slug ?? '';
 
-    const hasQueued = statements.data.some((item) => item.status === 'queued');
+    const hasQueued = statements.data.some((item) =>
+        isReportPending(item.status),
+    );
     useQueuedPolling('statements', hasQueued);
 
     useEffect(() => {

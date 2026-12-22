@@ -61,7 +61,7 @@ jobs:
           go vet ./...
           go build -o farmwell .
           ./farmwell route:list
-          ./farmwell schedule:list
+          CACHE_STORE=memory ./farmwell schedule:list
           rm -f farmwell
 
       - name: Run Go Tests

@@ -23,6 +23,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { useQueuedPolling } from '@/hooks/useQueuedPolling';
 import { routes } from '@/routes';
 import type { PaginationLink } from '@/types';
+import { isReportPending } from '@/types/report';
 import type { ReportGeneration } from '@/types/report';
 
 type ExportItem = ReportGeneration & {
@@ -69,7 +70,7 @@ function reportStatusTone(status: ReportGeneration['status']) {
 export default function BudgetExports({ budget, exports }: Props) {
     const { props: shared } = usePage();
     const currentTeamSlug = shared.currentTeam?.slug ?? '';
-    const hasQueued = exports.data.some((item) => item.status === 'queued');
+    const hasQueued = exports.data.some((item) => isReportPending(item.status));
 
     useQueuedPolling('exports', hasQueued);
 

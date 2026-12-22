@@ -61,10 +61,16 @@ type GenerateReport struct {
 
 func (GenerateReport) JobOptions() queue.Options {
 	return queue.Options{
-		Tries:   3,
-		Backoff: []time.Duration{10 * time.Second, 30 * time.Second},
-		Timeout: 90 * time.Second,
+		Tries:     3,
+		Backoff:   []time.Duration{10 * time.Second, 30 * time.Second},
+		Timeout:   90 * time.Second,
+		Unique:    true,
+		UniqueFor: 3 * time.Minute,
 	}
+}
+
+func (j GenerateReport) UniqueID() string {
+	return fmt.Sprintf("generate-report:%d", j.ReportArtifactID)
 }
 
 // EnqueueReport persists a queued report_artifacts row and dispatches GenerateReport atomically.
@@ -136,7 +142,8 @@ func (j GenerateReport) Handle(ctx context.Context) error {
 	if err := db.Transaction(ctx, func(txCtx context.Context) error {
 		report, err := model.Query[models.ReportArtifact]().
 			WhereEq("id", j.ReportArtifactID).
-			WhereEq("status", ReportStatusQueued).
+			WhereIn("status", []string{ReportStatusQueued, ReportStatusGenerating}).
+			WhereNull("generated_at").
 			LockForUpdate().
 			First(txCtx)
 		if err != nil {
@@ -146,12 +153,14 @@ func (j GenerateReport) Handle(ctx context.Context) error {
 			return err
 		}
 
-		if err := model.Update(txCtx, &report, db.Values{
-			"status": ReportStatusGenerating,
-		}); err != nil {
-			return err
+		if report.Status != ReportStatusGenerating {
+			if err := model.Update(txCtx, &report, db.Values{
+				"status": ReportStatusGenerating,
+			}); err != nil {
+				return err
+			}
+			report.Status = ReportStatusGenerating
 		}
-		report.Status = ReportStatusGenerating
 		claimed = &report
 		return nil
 	}); err != nil {
@@ -172,21 +181,17 @@ func (j GenerateReport) Handle(ctx context.Context) error {
 		case errors.As(renderErr, &limitErr):
 			failureMsg = limitErr.Message
 		default:
-			failureMsg = reportGenericFailMessage
+			return renderErr
 		}
 
 		if err := markReportFailed(ctx, *claimed, failureMsg); err != nil {
 			return err
 		}
-		if errors.Is(renderErr, errReportUnavailable) || limitErr != nil {
-			return nil
-		}
-		return queue.Fail(renderErr)
+		return nil
 	}
 
 	storagePath := ReportStoragePath(*claimed)
 	if err := storage.From(ctx).Disk(media.PrivateDisk).Put(ctx, storagePath, docBytes); err != nil {
-		_ = markReportFailed(ctx, *claimed, reportGenericFailMessage)
 		return err
 	}
 
@@ -223,6 +228,25 @@ func (j GenerateReport) Handle(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// Failed marks a report as failed after GenerateReport exhausts retries or times out terminally.
+func (j GenerateReport) Failed(ctx context.Context, _ error) error {
+	return db.Transaction(ctx, func(txCtx context.Context) error {
+		report, err := model.Query[models.ReportArtifact]().
+			WhereEq("id", j.ReportArtifactID).
+			WhereIn("status", []string{ReportStatusQueued, ReportStatusGenerating}).
+			LockForUpdate().
+			First(txCtx)
+		if err != nil {
+			if _, missing := errors.AsType[*db.NotFoundError](err); missing {
+				return nil
+			}
+			return err
+		}
+
+		return markReportFailed(txCtx, report, reportGenericFailMessage)
+	})
 }
 
 func markReportFailed(ctx context.Context, report models.ReportArtifact, message string) error {
