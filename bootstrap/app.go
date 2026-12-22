@@ -74,6 +74,7 @@ func Options() laravel.Options {
 		Routes: laravel.Routes{
 			Web:      routes.Web,
 			API:      routes.API,
+			Bare:     routes.Webhooks,
 			Channels: routes.Channels,
 			Health:   "/up",
 		},
@@ -113,6 +114,7 @@ func Options() laravel.Options {
 				app.Env().String("CLOUDFLARE_ACCOUNT_ID"),
 				app.Env().String("CLOUDFLARE_KEY"),
 			))
+			listeners.WireHooks()
 
 			return nil
 		},

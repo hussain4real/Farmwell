@@ -23,7 +23,7 @@ type AiSummary struct {
 	Prompt              *string                    `json:"prompt"`
 	InputText           *string                    `json:"input_text"`
 	SourceActivityIDs   *db.JSON[[]int64]          `json:"source_activity_ids"`
-	SourceRecords       *db.JSON[[]map[string]any] `json:"source_records"`
+	SourceRecords       *db.JSON[map[string]any]   `json:"source_records"`
 	SourceSnapshot      *db.JSON[[]map[string]any] `json:"source_snapshot"`
 	GenerationContext   *db.JSON[map[string]any]   `json:"generation_context"`
 	GuardrailReport     *db.JSON[map[string]any]   `json:"guardrail_report"`

@@ -22,6 +22,7 @@ func Web(route *routing.Router, cfg *config.Config) {
 	RegisterInventoryHealth(route, cfg)
 	RegisterFinance(route, cfg)
 	RegisterHarvestsInvestors(route, cfg)
+	RegisterAI(route, cfg)
 
 	route.Fallback(func(*web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
