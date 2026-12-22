@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{{.FarmName}} — {{.CycleName}}</title>
+    <style>
+        body { font-family: DejaVu Sans, sans-serif; color: #162b22; margin: 2em; font-size: 11px; line-height: 1.45; }
+        .header { background: #1b4d3e; color: #ffffff; padding: 16px 20px; border-radius: 8px; margin-bottom: 18px; }
+        .eyebrow { font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: #b7e4cf; margin: 0 0 4px; }
+        h1 { font-size: 20px; margin: 0 0 4px; }
+        .meta { font-size: 11px; color: #dcf5e8; margin: 0; }
+        h2 { font-size: 13px; color: #1b4d3e; border-bottom: 1px solid #d5e4db; padding-bottom: 4px; margin-top: 18px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+        th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e4efe8; }
+        th { background: #f3f8f5; font-weight: bold; }
+        .warn { background: #fef3c7; border: 1px solid #f59e0b; padding: 8px 10px; border-radius: 6px; margin-top: 10px; }
+        .footer { margin-top: 22px; font-size: 9px; color: #5b7469; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <p class="eyebrow">{{.TeamName}} &middot; Cycle Operations Summary</p>
+        <h1>{{.CycleName}}</h1>
+        <p class="meta">{{.FarmName}} &middot; {{.FarmTypeLabel}} &middot; {{.StatusLabel}} &middot; Day {{.Telemetry.AgeDays}}</p>
+    </div>
+
+    <table>
+        <tbody>
+            <tr><th>Planned start</th><td>{{.PlannedStartOn}}</td><th>Planned end</th><td>{{if .PlannedEndOn}}{{.PlannedEndOn}}{{else}}Open{{end}}</td></tr>
+            <tr><th>Units</th><td>{{if .Units}}{{.Units}}{{else}}None assigned{{end}}</td><th>Commodities</th><td>{{if .Commodities}}{{.Commodities}}{{else}}None assigned{{end}}</td></tr>
+        </tbody>
+    </table>
+
+    <h2>Operational Telemetry</h2>
+    <table>
+        <tbody>
+            {{if eq .Domain "poultry"}}
+                <tr><th>Current birds</th><td>{{if .Telemetry.Stock.CurrentCount}}{{.Telemetry.Stock.CurrentCount}}{{else}}N/A{{end}}</td><th>Mortality / culls</th><td>{{.Telemetry.Stock.TotalMortality}} / {{.Telemetry.Stock.TotalCulled}} ({{if .Telemetry.Stock.MortalityRatePercent}}{{.Telemetry.Stock.MortalityRatePercent}}{{else}}0{{end}}%)</td></tr>
+                <tr><th>Total feed</th><td>{{.Telemetry.Feeding.TotalFeedKg}} kg</td><th>FCR / Eggs</th><td>{{if .Telemetry.Feeding.FCR}}{{.Telemetry.Feeding.FCR}}{{else}}—{{end}} / {{.Telemetry.Poultry.TotalEggs}} ({{.Telemetry.Poultry.TotalCrates}} crates)</td></tr>
+            {{else if eq .Domain "aquaculture"}}
+                <tr><th>Current fish</th><td>{{if .Telemetry.Stock.CurrentCount}}{{.Telemetry.Stock.CurrentCount}}{{else}}N/A{{end}}</td><th>Estimated biomass</th><td>{{if .Telemetry.Feeding.EstimatedBiomassKg}}{{.Telemetry.Feeding.EstimatedBiomassKg}}{{else}}—{{end}} kg</td></tr>
+                <tr><th>Total feed</th><td>{{.Telemetry.Feeding.TotalFeedKg}} kg (FCR: {{if .Telemetry.Feeding.FCR}}{{.Telemetry.Feeding.FCR}}{{else}}—{{end}})</td><th>Latest water</th><td>pH {{if .Telemetry.Aquaculture.LatestPh}}{{.Telemetry.Aquaculture.LatestPh}}{{else}}—{{end}}, DO {{if .Telemetry.Aquaculture.LatestDissolvedOxygen}}{{.Telemetry.Aquaculture.LatestDissolvedOxygen}}{{else}}—{{end}} mg/L ({{.Telemetry.Aquaculture.WaterStatusUpper}})</td></tr>
+            {{else if eq .Domain "crop"}}
+                <tr><th>Growth stage</th><td>{{if .Telemetry.Crop.CurrentGrowthStageLabel}}{{.Telemetry.Crop.CurrentGrowthStageLabel}}{{else}}In progress{{end}} ({{.Telemetry.Crop.StageProgressPercent}}%)</td><th>Rainfall / Irrigation</th><td>{{.Telemetry.Crop.TotalRainfallMm}} mm / {{.Telemetry.Crop.IrrigationCount}} events</td></tr>
+                <tr><th>Pest pressure</th><td>{{if .Telemetry.Crop.LatestPestPressureLabel}}{{.Telemetry.Crop.LatestPestPressureLabel}}{{else}}None{{end}}</td><th>Total harvested</th><td>{{.Telemetry.Crop.TotalHarvestedQuantity}}</td></tr>
+            {{else}}
+                <tr><th>Daily logs recorded</th><td>{{.Telemetry.LogCount}}</td><th>Cycle age</th><td>{{.Telemetry.AgeDays}} days</td></tr>
+            {{end}}
+        </tbody>
+    </table>
+
+    {{if .ActiveWithdrawals}}
+        <div class="warn">
+            <strong>Active Withdrawal Hold:</strong>
+            {{range $i, $withdrawal := .ActiveWithdrawals}}{{if $i}}, {{end}}{{$withdrawal.Title}} (safe harvest on/after {{if $withdrawal.EndsOn}}{{$withdrawal.EndsOn}}{{else}}TBD{{end}}){{end}}
+        </div>
+    {{end}}
+
+    {{if .Profitability}}
+        <h2>Cycle P&amp;L ({{.Profitability.Currency}})</h2>
+        <table>
+            <tbody>
+                <tr><th>Direct expenses</th><td>{{.Profitability.DirectExpenses}}</td><th>Inventory inputs</th><td>{{.Profitability.InventoryUsage}}</td></tr>
+                <tr><th>Health &amp; vaccines</th><td>{{.Profitability.HealthCosts}}</td><th>Harvest labour</th><td>{{.Profitability.HarvestLabour}}</td></tr>
+                <tr><th>Total cost</th><td><strong>{{.Profitability.TotalCost}}</strong></td><th>Net sales revenue</th><td><strong>{{.Profitability.NetRevenue}}</strong></td></tr>
+                <tr><th>Gross profit</th><td><strong>{{.Profitability.GrossProfit}}</strong></td><th>Margin</th><td>{{if .Profitability.MarginPercent}}{{.Profitability.MarginPercent}}%{{else}}—{{end}}</td></tr>
+            </tbody>
+        </table>
+    {{end}}
+
+    {{if .RecentLogs}}
+        <h2>Recent Daily Logs</h2>
+        <table>
+            <thead>
+                <tr><th>Date</th><th>Unit</th><th>Summary</th><th>By</th></tr>
+            </thead>
+            <tbody>
+                {{range .RecentLogs}}
+                    <tr>
+                        <td>{{.LogDate}}</td>
+                        <td>{{if .ProductionUnitName}}{{.ProductionUnitName}}{{else}}Cycle-wide{{end}}</td>
+                        <td>
+                            {{if gt .MortalityCount 0}} Mortality: {{.MortalityCount}}. {{end}}
+                            {{if .FeedUsedKg}} Feed: {{.FeedUsedKg}} kg. {{end}}
+                            {{if .EggsCollected}} Eggs: {{.EggsCollected}}. {{end}}
+                            {{if .WaterPh}} pH: {{.WaterPh}}. {{end}}
+                            {{if .RainfallMm}} Rain: {{.RainfallMm}} mm. {{end}}
+                            {{.Notes}}
+                        </td>
+                        <td>{{if .RecordedBy}}{{.RecordedBy}}{{else}}Team{{end}}</td>
+                    </tr>
+                {{end}}
+            </tbody>
+        </table>
+    {{end}}
+
+    <p class="footer">Generated by Farmwell on {{.GeneratedAt}}.</p>
+</body>
+</html>

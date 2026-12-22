@@ -91,20 +91,21 @@ run_migrations() {
     docker build -t farmwell-release-migrate .
     (
         export DB_URL="$FARMWELL_MIGRATION_DB_URL"
+        export DATABASE_URL="$FARMWELL_MIGRATION_DB_URL"
         docker run --rm \
             -e APP_ENV=production \
             -e APP_DEBUG=false \
             -e APP_KEY='base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' \
-            -e DB_CONNECTION=pgsql \
             -e DB_URL \
+            -e DATABASE_URL \
             -e DB_SSLMODE=require \
             -e PGSSLROOTCERT=/etc/ssl/certs/farmwell-supabase.crt \
-            -e CACHE_STORE=array \
-            -e SESSION_DRIVER=array \
+            -e CACHE_STORE=memory \
+            -e SESSION_DRIVER=memory \
             -e QUEUE_CONNECTION=sync \
             -e LOG_CHANNEL=stderr \
             farmwell-release-migrate \
-            php artisan migrate --force --no-interaction
+            sh -c '/var/www/html/farmwell ops:check-native-schema --no-interaction && /var/www/html/farmwell migrate --force --no-interaction'
     )
     docker image rm farmwell-release-migrate >/dev/null 2>&1 || true
     printf '\nDatabase migrations applied before deploy.\n' >> "$GITHUB_STEP_SUMMARY"
