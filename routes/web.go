@@ -14,6 +14,11 @@ func Web(route *routing.Router, cfg *config.Config) {
 	route.Get("/", welcome.Show).Name("home")
 	route.Get("/privacy", welcome.Privacy).Name("privacy")
 
+	RegisterAuth(route, cfg)
+	RegisterSettings(route, cfg)
+	RegisterPlatform(route, cfg)
+	RegisterNotifications(route, cfg)
+
 	route.Fallback(func(*web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
 	})

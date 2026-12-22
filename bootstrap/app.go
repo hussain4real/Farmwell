@@ -15,7 +15,6 @@ import (
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/inertia"
-	"go.laravel.com/web"
 
 	"app/commands"
 	"app/database/migrations"
@@ -23,6 +22,7 @@ import (
 	"app/database/seeders"
 	"app/jobs"
 	"app/listeners"
+	appmw "app/middleware"
 	"app/models"
 	"app/resources"
 	"app/routes"
@@ -78,10 +78,21 @@ func Options() laravel.Options {
 			Health:   "/up",
 		},
 		Middleware: func(m *laravel.Middleware, cfg *config.Config) {
-			m.Web.Append(auth.Session[models.User]{})
+			m.Global.Prepend(appmw.RewriteTeamPath{})
+			m.Web.Prepend(appmw.RestoreTeamPath{})
+
+			m.Web.Append(
+				auth.Session[models.User]{},
+				appmw.StartFarmwellSession{},
+				appmw.HandleAppearance{},
+				appmw.EnsurePlatformImpersonationValid{},
+				appmw.EnsurePilotPhoneAccess{},
+				appmw.SetTeamUrlDefaults{},
+				appmw.SignalQueuedWork{},
+			)
 
 			m.Web.Append(inertia.Middleware{
-				Share:     share,
+				Share:     appmw.ShareInertia,
 				ErrorPage: "Error",
 			})
 		},
@@ -161,11 +172,4 @@ func configure(cfg *config.Config, env *config.Env) {
 			Root: env.String("FARMWELL_BACKUP_ROOT", "storage/app/backups"),
 		}
 	}
-}
-
-func share(r *web.Request) (inertia.Props, error) {
-	return inertia.Props{
-		"name":   config.From(r).App.Name,
-		"status": r.Session().Get("status"),
-	}, nil
 }
