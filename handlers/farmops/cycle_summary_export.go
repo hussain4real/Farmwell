@@ -50,9 +50,10 @@ func CycleSummaryPDF(r *web.Request) *web.Response {
 	return &web.Response{
 		Status: http.StatusOK,
 		Header: http.Header{
-			"Content-Type":        {"application/pdf"},
-			"Content-Disposition": {`attachment; filename="` + filename + `"`},
-			"Cache-Control":       {"private, no-store"},
+			"Content-Type":           {"application/pdf"},
+			"Content-Disposition":    {`attachment; filename="` + filename + `"`},
+			"Cache-Control":          {"private, no-store"},
+			"X-Content-Type-Options": {"nosniff"},
 		},
 		Body: pdfBytes,
 	}

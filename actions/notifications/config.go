@@ -1,9 +1,9 @@
 package notifications
 
 import (
-	"os"
 	"strconv"
-	"strings"
+
+	"go.laravel.com/config"
 
 	"app/models"
 	"app/support"
@@ -11,27 +11,17 @@ import (
 
 // FrozenTeamID returns the configured FROZEN_TEAM_ID environment setting.
 func FrozenTeamID() string {
-	return strings.TrimSpace(os.Getenv("FROZEN_TEAM_ID"))
+	return config.ReadEnv(config.Root()).String("FROZEN_TEAM_ID")
 }
 
 // FrozenTeamSlug returns the configured FROZEN_TEAM_SLUG environment setting.
 func FrozenTeamSlug() string {
-	return strings.TrimSpace(os.Getenv("FROZEN_TEAM_SLUG"))
+	return config.ReadEnv(config.Root()).String("FROZEN_TEAM_SLUG")
 }
 
 // DailyScheduleEnabled reports whether FARMWELL_DAILY_SCHEDULE_ENABLED is enabled (default true).
 func DailyScheduleEnabled() bool {
-	raw, ok := os.LookupEnv("FARMWELL_DAILY_SCHEDULE_ENABLED")
-	if !ok || strings.TrimSpace(raw) == "" {
-		return true
-	}
-
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "0", "false", "no", "off":
-		return false
-	default:
-		return true
-	}
+	return config.ReadEnv(config.Root()).Bool("FARMWELL_DAILY_SCHEDULE_ENABLED", true)
 }
 
 // IsTeamFrozen mirrors NotificationAccess::frozen().

@@ -214,22 +214,7 @@ func isMultipartRequest(r *web.Request) bool {
 func parseInputMap(r *web.Request) (map[string]any, []*multipart.FileHeader, error) {
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(64 << 20); err != nil {
-			return nil, nil, err
-		}
-		out := map[string]any{}
-		for k, vals := range r.MultipartForm.Value {
-			if len(vals) == 1 {
-				out[k] = vals[0]
-			} else if len(vals) > 1 {
-				out[k] = vals
-			}
-		}
-		files := r.MultipartForm.File["evidence"]
-		if len(files) == 0 {
-			files = r.MultipartForm.File["evidence[]"]
-		}
-		return out, files, nil
+		return nil, nil, errors.New("multipart requests must be bound directly")
 	}
 
 	if strings.Contains(ct, "application/json") {

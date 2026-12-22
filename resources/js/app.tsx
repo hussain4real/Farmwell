@@ -3,6 +3,9 @@ import { createInertiaApp, router } from '@inertiajs/react';
 import type { ReactNode } from 'react';
 import { Toaster } from '@/components/ui/sonner';
 import { initializeTheme } from '@/hooks/useAppearance';
+import { AppLayout } from '@/layouts/AppLayout';
+import { AuthLayout } from '@/layouts/AuthLayout';
+import { SettingsLayout } from '@/layouts/SettingsLayout';
 import { initializeInstallPrompt } from '@/lib/installApp';
 
 const configuredAppName = import.meta.env.VITE_APP_NAME;
@@ -23,7 +26,7 @@ function scheduleIdleWork(callback: () => void): void {
     }
 }
 
-function DefaultAppLayout({ children }: { children: ReactNode }) {
+function MinimalLayout({ children }: { children: ReactNode }) {
     return (
         <>
             {children}
@@ -58,11 +61,18 @@ void createInertiaApp({
     serverHead: true,
     title: (title) => (title ? `${title} - ${appName}` : appName),
     layout: (name) => {
-        if (name === 'Welcome' || name === 'Error') {
-            return null;
+        switch (true) {
+            case name === 'Welcome':
+            case name === 'Error':
+                return MinimalLayout;
+            case name.startsWith('auth/'):
+                return AuthLayout;
+            case name.startsWith('settings/'):
+            case name.startsWith('teams/'):
+                return [AppLayout, SettingsLayout];
+            default:
+                return AppLayout;
         }
-
-        return DefaultAppLayout;
     },
     progress: {
         color: '#1b4d3e',

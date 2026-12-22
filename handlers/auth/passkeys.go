@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 
@@ -96,14 +95,7 @@ func buildWebAuthn(r *web.Request) (*webauthn.WebAuthn, error) {
 		origin = r.Root()
 	}
 
-	origins := []string{origin}
-	if extra := strings.TrimSpace(os.Getenv("PASSKEYS_ALLOWED_ORIGINS")); extra != "" {
-		for _, raw := range strings.Split(extra, ",") {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				origins = append(origins, trimmed)
-			}
-		}
-	}
+	origins := append([]string{origin}, config.ReadEnv(config.Root()).List("PASSKEYS_ALLOWED_ORIGINS")...)
 
 	displayName := cfg.App.Name
 	if displayName == "" {
@@ -118,10 +110,7 @@ func buildWebAuthn(r *web.Request) (*webauthn.WebAuthn, error) {
 }
 
 func deriveUserHandle(ctx context.Context, userID int64) []byte {
-	secret := os.Getenv("PASSKEYS_USER_HANDLE_SECRET")
-	if secret == "" {
-		secret = config.From(ctx).App.Key
-	}
+	secret := config.ReadEnv(config.Root()).String("PASSKEYS_USER_HANDLE_SECRET", config.From(ctx).App.Key)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte("farmwell-passkey-user:"))
 	mac.Write([]byte(strconv.FormatInt(userID, 10)))

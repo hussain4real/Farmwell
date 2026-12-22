@@ -11,10 +11,11 @@ import {
 } from 'lucide-react';
 import { useEffect } from 'react';
 import { isStandaloneApp } from '@/lib/installApp';
+import { routes } from '@/routes';
 
-interface Props {
+type WelcomeProps = {
     publicAppOrigin?: string;
-}
+};
 
 const enterprises = [
     {
@@ -64,21 +65,21 @@ function joinOrigin(origin: string | undefined, path: string): string {
     }
 }
 
-export default function Welcome({ publicAppOrigin }: Props) {
+export default function Welcome({ publicAppOrigin }: WelcomeProps) {
     const page = usePage();
     const user = page.props.auth?.user ?? null;
     const currentTeam = page.props.currentTeam ?? null;
     const permissions = page.props.currentTeamPermissions ?? null;
 
     const loginUrl = publicAppOrigin
-        ? joinOrigin(publicAppOrigin, '/login/phone')
-        : '/login';
-    const registerUrl = joinOrigin(publicAppOrigin, '/register');
-    const privacyUrl = joinOrigin(publicAppOrigin, '/privacy');
+        ? joinOrigin(publicAppOrigin, routes.phoneLogin.show())
+        : routes.login();
+    const registerUrl = joinOrigin(publicAppOrigin, routes.register());
+    const privacyUrl = joinOrigin(publicAppOrigin, routes.privacy());
 
     const homeUrl = (() => {
         if (!currentTeam) {
-            return '/';
+            return routes.home();
         }
 
         if (
@@ -87,10 +88,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
             !permissions.canViewFinance &&
             !permissions.canViewInvestorAgreements
         ) {
-            return `/${currentTeam.slug}/investor-portal`;
+            return routes.investorPortal.index(currentTeam.slug);
         }
 
-        return `/${currentTeam.slug}/dashboard`;
+        return routes.dashboard(currentTeam.slug);
     })();
 
     useEffect(() => {
@@ -105,7 +106,7 @@ export default function Welcome({ publicAppOrigin }: Props) {
             <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-6 py-6 sm:px-8">
                 <div className="flex items-center gap-3">
                     <span className="flex size-10 items-center justify-center rounded-xl bg-[#1b4d3e] text-white shadow-xs">
-                        <Sprout className="size-5" />
+                        <Sprout className="size-5" aria-hidden="true" />
                     </span>
                     <div>
                         <span className="text-lg font-semibold tracking-tight">
@@ -126,7 +127,7 @@ export default function Welcome({ publicAppOrigin }: Props) {
                             className="inline-flex items-center gap-2 rounded-lg bg-[#1b4d3e] px-4 py-2.5 text-white transition-colors hover:bg-[#256652]"
                         >
                             Open workspace
-                            <ArrowRight className="size-4" />
+                            <ArrowRight className="size-4" aria-hidden="true" />
                         </Link>
                     ) : (
                         <>
@@ -171,7 +172,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
                                 {user
                                     ? 'Open your workspace'
                                     : 'Onboard your farm'}
-                                <ArrowRight className="size-4" />
+                                <ArrowRight
+                                    className="size-4"
+                                    aria-hidden="true"
+                                />
                             </Link>
                             {!user && (
                                 <Link
@@ -190,7 +194,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
                         </h2>
                         <div className="space-y-4 pt-2">
                             <div className="flex gap-3.5">
-                                <Package className="mt-0.5 size-5 shrink-0 text-emerald-300" />
+                                <Package
+                                    className="mt-0.5 size-5 shrink-0 text-emerald-300"
+                                    aria-hidden="true"
+                                />
                                 <div>
                                     <p className="font-medium">
                                         Feed &amp; input stock control
@@ -203,7 +210,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
                                 </div>
                             </div>
                             <div className="flex gap-3.5">
-                                <HeartPulse className="mt-0.5 size-5 shrink-0 text-amber-300" />
+                                <HeartPulse
+                                    className="mt-0.5 size-5 shrink-0 text-amber-300"
+                                    aria-hidden="true"
+                                />
                                 <div>
                                     <p className="font-medium">
                                         Vaccination &amp; biosecurity guardrails
@@ -216,7 +226,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
                                 </div>
                             </div>
                             <div className="flex gap-3.5">
-                                <Landmark className="mt-0.5 size-5 shrink-0 text-cyan-300" />
+                                <Landmark
+                                    className="mt-0.5 size-5 shrink-0 text-cyan-300"
+                                    aria-hidden="true"
+                                />
                                 <div>
                                     <p className="font-medium">
                                         Per-batch P&amp;L &amp; optional
@@ -246,7 +259,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
                                     <span
                                         className={`flex size-10 items-center justify-center rounded-xl ${item.tone}`}
                                     >
-                                        <Icon className="size-5" />
+                                        <Icon
+                                            className="size-5"
+                                            aria-hidden="true"
+                                        />
                                     </span>
                                     <span className="text-xs font-medium text-muted-foreground">
                                         {item.badge}
@@ -261,7 +277,10 @@ export default function Welcome({ publicAppOrigin }: Props) {
                                             key={point}
                                             className="flex items-start gap-2"
                                         >
-                                            <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-primary" />
+                                            <CheckCircle2
+                                                className="mt-0.5 size-4 shrink-0 text-primary"
+                                                aria-hidden="true"
+                                            />
                                             <span>{point}</span>
                                         </li>
                                     ))}

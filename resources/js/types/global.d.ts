@@ -18,6 +18,7 @@ declare module '@inertiajs/core' {
     export interface InertiaConfig {
         sharedPageProps: {
             name: string;
+            status?: string | null;
             auth: Auth;
             sidebarOpen: boolean;
             canManagePlatform: boolean;
@@ -45,6 +46,11 @@ declare module '@inertiajs/core' {
             currentTeamFeatures: TeamFeatures | null;
             teams: Team[];
             [key: string]: unknown;
+        };
+        layoutProps: {
+            breadcrumbs?: Array<{ title: string; href: string }>;
+            title?: string;
+            description?: string;
         };
     }
 }

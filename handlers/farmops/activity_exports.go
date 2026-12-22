@@ -257,9 +257,10 @@ func ActivityExportsDownload(r *web.Request) *web.Response {
 	return &web.Response{
 		Status: http.StatusOK,
 		Header: http.Header{
-			"Content-Type":        {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
-			"Content-Disposition": {`attachment; filename="activity-log-` + itoa64(report.ID) + `.xlsx"`},
-			"Cache-Control":       {"private, no-store"},
+			"Content-Type":           {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+			"Content-Disposition":    {`attachment; filename="activity-log-` + itoa64(report.ID) + `.xlsx"`},
+			"Cache-Control":          {"private, no-store"},
+			"X-Content-Type-Options": {"nosniff"},
 		},
 		Body: docBytes,
 	}
