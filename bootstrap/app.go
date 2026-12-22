@@ -97,6 +97,14 @@ func Options() laravel.Options {
 		Listeners: listeners.All,
 		Jobs:      jobs.All,
 
+		Register: func(app *laravel.Registrar) error {
+			app.Mailer("cloudflare", services.NewCloudflareMailer(
+				app.Env().String("CLOUDFLARE_ACCOUNT_ID"),
+				app.Env().String("CLOUDFLARE_KEY"),
+			))
+
+			return nil
+		},
 		Services: laravel.BuildServices(services.New),
 	}
 }

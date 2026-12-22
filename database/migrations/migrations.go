@@ -1,5 +1,5 @@
 package migrations
 
-import "go.laravel.com/db"
+import "slices"
 
-var All = []db.Migration{}
+var All = slices.Concat(CoreBaseMigrations, DomainMigrations, CoreDependentMigrations)
