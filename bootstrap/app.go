@@ -1,0 +1,163 @@
+package bootstrap
+
+import (
+	"strings"
+	"time"
+
+	backup "github.com/spatie/laravel-backup-go"
+	medialibrary "github.com/spatie/laravel-medialibrary-go"
+	pdf "github.com/spatie/laravel-pdf-go"
+	permission "github.com/spatie/laravel-permission-go"
+	laravel "go.laravel.com"
+	"go.laravel.com/auth"
+	"go.laravel.com/config"
+	"go.laravel.com/db"
+	"go.laravel.com/db/postgres"
+	"go.laravel.com/db/sqlite"
+	"go.laravel.com/inertia"
+	"go.laravel.com/web"
+
+	"app/commands"
+	"app/database/migrations"
+	"app/database/schema"
+	"app/database/seeders"
+	"app/jobs"
+	"app/listeners"
+	"app/models"
+	"app/resources"
+	"app/routes"
+	"app/services"
+)
+
+func Options() laravel.Options {
+	var (
+		cloudflareKey string
+		pdfDriver     string
+	)
+
+	return laravel.Options{
+		Configure: func(cfg *config.Config, env *config.Env) {
+			cloudflareKey = env.String("CLOUDFLARE_KEY")
+			pdfDriver = env.String("LARAVEL_PDF_DRIVER")
+			configure(cfg, env)
+		},
+		Packages: []laravel.Package{
+			permission.New(func(cfg *permission.Config) {
+				cfg.Teams = true
+			}),
+			medialibrary.New(func(cfg *medialibrary.Config) {
+				cfg.Disk = "farmwell_private"
+			}),
+			pdf.New(func(cfg *pdf.Config) {
+				configurePDF(cfg, cloudflareKey, pdfDriver)
+			}),
+			backup.New(func(cfg *backup.Config) {
+				cfg.Name = "Farmwell"
+				cfg.Disks = []string{"farmwell_backups"}
+				cfg.Archive.Encryption = backup.AES256
+				cfg.VerifyBackup = true
+				cfg.Retention = backup.Retention{
+					AllDays:     7,
+					WeeklyWeeks: 4,
+				}
+				cfg.Monitors = []backup.Monitor{
+					{
+						Name:   "Farmwell",
+						Disks:  []string{"farmwell_backups"},
+						Checks: []backup.HealthCheck{backup.MaximumAge(48 * time.Hour)},
+					},
+				}
+				// Operations workflows report backup failures through job status.
+				cfg.Notifications.Channels = map[string][]string{}
+			}),
+		},
+		Routes: laravel.Routes{
+			Web:      routes.Web,
+			API:      routes.API,
+			Channels: routes.Channels,
+			Health:   "/up",
+		},
+		Middleware: func(m *laravel.Middleware, cfg *config.Config) {
+			m.Web.Append(auth.Session[models.User]{})
+
+			m.Web.Append(inertia.Middleware{
+				Share:     share,
+				ErrorPage: "Error",
+			})
+		},
+		Views: resources.Views,
+
+		Drivers:    []db.Driver{postgres.Driver, sqlite.Driver},
+		Migrations: migrations.All,
+		Schema:     schema.Dumps,
+		Seeders:    seeders.All,
+
+		Commands:  commands.All,
+		Schedule:  commands.Schedule,
+		Listeners: listeners.All,
+		Jobs:      jobs.All,
+
+		Services: laravel.BuildServices(services.New),
+	}
+}
+
+func configurePDF(cfg *pdf.Config, cloudflareKey, pdfDriver string) {
+	if cfg.Cloudflare.Token == "" {
+		cfg.Cloudflare.Token = cloudflareKey
+	}
+
+	if pdfDriver == "" {
+		cfg.Driver = "cloudflare"
+	}
+}
+
+func configure(cfg *config.Config, env *config.Env) {
+	if cfg.Database.URL == "" {
+		cfg.Database.URL = env.String("DB_URL")
+	}
+
+	if cfg.Filesystems.Disks == nil {
+		cfg.Filesystems.Disks = make(map[string]config.Disk)
+	}
+
+	if strings.EqualFold(env.String("FARMWELL_PRIVATE_DISK", "local"), "r2") || strings.EqualFold(env.String("FARMWELL_PRIVATE_DISK", "local"), "s3") {
+		cfg.Filesystems.Disks["farmwell_private"] = config.S3Disk{
+			Bucket:    env.String("AWS_BUCKET"),
+			Region:    env.String("AWS_DEFAULT_REGION", "auto"),
+			Endpoint:  env.String("AWS_ENDPOINT"),
+			PathStyle: true,
+			Credentials: config.AWSCredentials{
+				AccessKeyID:     env.String("AWS_ACCESS_KEY_ID"),
+				SecretAccessKey: env.String("AWS_SECRET_ACCESS_KEY"),
+			},
+		}
+	} else {
+		cfg.Filesystems.Disks["farmwell_private"] = config.LocalDisk{
+			Root: "storage/app/private/farmwell",
+		}
+	}
+
+	if strings.EqualFold(env.String("FARMWELL_BACKUP_DISK", "local"), "r2") || strings.EqualFold(env.String("FARMWELL_BACKUP_DISK", "local"), "s3") {
+		cfg.Filesystems.Disks["farmwell_backups"] = config.S3Disk{
+			Bucket:    env.String("BACKUP_R2_BUCKET"),
+			Region:    env.String("BACKUP_R2_REGION", "auto"),
+			Endpoint:  env.String("BACKUP_R2_ENDPOINT"),
+			PathStyle: true,
+			Credentials: config.AWSCredentials{
+				AccessKeyID:     env.String("BACKUP_R2_ACCESS_KEY_ID"),
+				SecretAccessKey: env.String("BACKUP_R2_SECRET_ACCESS_KEY"),
+			},
+		}
+	} else {
+		cfg.Filesystems.Disks["farmwell_backups"] = config.LocalDisk{
+			Root: env.String("FARMWELL_BACKUP_ROOT", "storage/app/backups"),
+		}
+	}
+}
+
+func share(r *web.Request) (inertia.Props, error) {
+	return inertia.Props{
+		"name":   config.From(r).App.Name,
+		"status": r.Session().Get("status"),
+	}, nil
+}
