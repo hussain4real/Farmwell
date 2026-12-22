@@ -36,6 +36,7 @@ func Options() laravel.Options {
 		backupSource   string
 		backupTemp     string
 		backupPassword string
+		queueTable     = "jobs"
 	)
 
 	return laravel.Options{
@@ -46,6 +47,14 @@ func Options() laravel.Options {
 			backupTemp = env.String("FARMWELL_BACKUP_TEMP")
 			backupPassword = env.String("BACKUP_ARCHIVE_PASSWORD")
 			configure(cfg, env)
+			if conn, ok := cfg.Queue.Connections["database"]; ok && strings.TrimSpace(conn.Table) != "" {
+				queueTable = strings.TrimSpace(conn.Table)
+			}
+			if cfg.Queue.Default != "" {
+				if conn, ok := cfg.Queue.Connections[cfg.Queue.Default]; ok && conn.Driver == "database" && strings.TrimSpace(conn.Table) != "" {
+					queueTable = strings.TrimSpace(conn.Table)
+				}
+			}
 		},
 		Packages: []laravel.Package{
 			permission.New(func(cfg *permission.Config) {
@@ -106,10 +115,11 @@ func Options() laravel.Options {
 		},
 		Views: resources.Views,
 
-		Drivers:    []db.Driver{postgres.Driver, sqlite.Driver},
-		Migrations: migrations.All,
-		Schema:     schema.Dumps,
-		Seeders:    seeders.All,
+		Drivers:       []db.Driver{postgres.Driver, sqlite.Driver},
+		QueryListener: appmw.NewQueueInsertListener(func() string { return queueTable }),
+		Migrations:    migrations.All,
+		Schema:        schema.Dumps,
+		Seeders:       seeders.All,
 
 		Commands:  commands.All,
 		Schedule:  commands.Schedule,

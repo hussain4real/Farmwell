@@ -133,7 +133,8 @@ func FundingPhaseStore(r *web.Request) *web.Response {
 		if status != enums.FundingPhaseStatusRequested.String() ||
 			requestedMinor <= 0 ||
 			approvedMinor > 0 ||
-			releasedMinor > 0 {
+			releasedMinor > 0 ||
+			releasedOn != nil {
 			errs["status"] = "Create an investor funding request before recording approval or release."
 		}
 	}

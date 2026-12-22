@@ -18,6 +18,7 @@ import (
 	"app/actions/investors"
 	"app/actions/media"
 	"app/enums"
+	"app/middleware"
 	"app/models"
 	"app/policies"
 	"app/services"
@@ -104,6 +105,7 @@ func EnqueueReport(ctx context.Context, input ReportArtifactInput) (models.Repor
 		if _, err := queue.Dispatch(txCtx, GenerateReport{ReportArtifactID: report.ID}); err != nil {
 			return err
 		}
+		middleware.SignalQueuedWorkAfterCommit(txCtx)
 
 		created = report
 		return nil

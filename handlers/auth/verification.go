@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/urls"
 	"go.laravel.com/web"
 
+	"app/middleware"
 	"app/models"
 )
 
@@ -85,7 +86,11 @@ func sendVerificationEmail(r *web.Request, user *models.User) error {
 			return nil
 		}
 
-		return mail.To(mail.Address{Name: u.Name, Email: *u.Email}).
-			Queue(sendCtx, auth.VerificationEmail{URL: link})
+		if err := mail.To(mail.Address{Name: u.Name, Email: *u.Email}).
+			Queue(sendCtx, auth.VerificationEmail{URL: link}); err != nil {
+			return err
+		}
+		middleware.SignalQueuedWorkAfterCommit(sendCtx)
+		return nil
 	})
 }

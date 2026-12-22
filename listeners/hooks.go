@@ -21,6 +21,7 @@ import (
 	"app/classifiers"
 	"app/enums"
 	"app/jobs"
+	"app/middleware"
 	"app/models"
 )
 
@@ -197,11 +198,17 @@ func WireHooks() {
 
 		tools.OnSummaryRequested = func(ctx context.Context, summaryID int64) error {
 			_, err := queue.Dispatch(ctx, jobs.GenerateAiSummary{SummaryID: summaryID})
+			if err == nil {
+				middleware.SignalQueuedWorkAfterCommit(ctx)
+			}
 			return err
 		}
 
 		tools.OnReportRequested = func(ctx context.Context, artifactID int64) error {
 			_, err := queue.Dispatch(ctx, jobs.GenerateReport{ReportArtifactID: artifactID})
+			if err == nil {
+				middleware.SignalQueuedWorkAfterCommit(ctx)
+			}
 			return err
 		}
 	})
@@ -212,5 +219,8 @@ func dispatchIfClassificationEnabled(ctx context.Context, job any) error {
 		return nil
 	}
 	_, err := queue.Dispatch(ctx, job)
+	if err == nil {
+		middleware.SignalQueuedWorkAfterCommit(ctx)
+	}
 	return err
 }

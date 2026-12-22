@@ -10,6 +10,7 @@ import (
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	"app/middleware"
 	"app/models"
 )
 
@@ -62,8 +63,12 @@ func SendResetLink(r *web.Request) *web.Response {
 				return nil
 			}
 
-			return mail.To(mail.Address{Name: user.Name, Email: *user.Email}).
-				Queue(ctx, auth.ResetPasswordEmail{URL: link})
+			if err := mail.To(mail.Address{Name: user.Name, Email: *user.Email}).
+				Queue(ctx, auth.ResetPasswordEmail{URL: link}); err != nil {
+				return err
+			}
+			middleware.SignalQueuedWorkAfterCommit(ctx)
+			return nil
 		},
 	)
 	if err != nil {

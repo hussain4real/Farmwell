@@ -153,6 +153,7 @@ func StoreInvitation(r *web.Request) *web.Response {
 		); err != nil {
 			return web.Fail(err)
 		}
+		middleware.SignalQueuedWorkAfterCommit(r)
 	}
 
 	if hasPhone {

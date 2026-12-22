@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"sync"
 
 	"app/enums"
 	"app/models"
@@ -19,6 +20,7 @@ type (
 )
 
 type queuedWorkSignal struct {
+	mu       sync.Mutex
 	queued   bool
 	deadline int64
 }

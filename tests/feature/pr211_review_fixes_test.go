@@ -20,8 +20,10 @@ import (
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/model"
 	"go.laravel.com/numeric"
+	"go.laravel.com/queuetest"
 	"go.laravel.com/schema"
 	"go.laravel.com/storage"
+	"go.laravel.com/web"
 	"go.laravel.com/webtest"
 
 	"app/actions/farmops"
@@ -628,5 +630,275 @@ func TestPR211EnforcesPerTypeInventoryMovementPermissions(t *testing.T) {
 	client.Refresh(&item)
 	if item.CurrentQuantity.Cmp(numeric.FromInt(105)) != 0 {
 		t.Fatalf("expected stock 105 after owner purchase, got %s", item.CurrentQuantity.String())
+	}
+}
+
+func TestPR211QueuedWorkWakesProductionWorker(t *testing.T) {
+	t.Run("report export emits wake header with faked queue", func(t *testing.T) {
+		client := tests.New(t, laraveltest.FakeDisk(media.PrivateDisk))
+		q := queuetest.New(client)
+
+		owner := client.Create(factories.User)
+		team := client.Find[models.Team](*owner.CurrentTeamID)
+		farm := client.Create(factories.Farm, func(f *models.Farm) {
+			f.TeamID = team.ID
+		})
+
+		res := client.ActingAs(&owner).WithoutRedirects().Post(
+			middleware.TeamPath(team.Slug, "field-diary/exports"),
+			url.Values{
+				"farm_id":      {itoa64Test(farm.ID)},
+				"period_start": {"2026-12-01"},
+				"period_end":   {"2026-12-31"},
+			},
+		)
+		res.AssertRedirect(middleware.TeamPath(team.Slug, "field-diary/exports"))
+		res.AssertHeader(middleware.WakeQueueHeader, "1")
+		if len(q.Pushed[jobs.GenerateReport]()) != 1 {
+			t.Fatalf("expected 1 GenerateReport job dispatched, got %d", len(q.Pushed[jobs.GenerateReport]()))
+		}
+	})
+
+	t.Run("database queue listener wakes on jobs insert and ignores non-queue tables and rollbacks", func(t *testing.T) {
+		client := tests.New(t, laraveltest.FakeDisk(media.PrivateDisk), laraveltest.Env(map[string]string{
+			"QUEUE_CONNECTION": "database",
+		}))
+		ctx := client.Context()
+
+		// Direct listener test: non-queue insert does not set header; queue insert does.
+		listener := middleware.NewQueueInsertListener(func() string { return "jobs" })
+		mw := middleware.SignalQueuedWork{}
+		makeReq := func() *web.Request {
+			req, err := http.NewRequest(http.MethodPost, "/test", nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			return web.NewRequest(req).WithContext(ctx)
+		}
+
+		noWakeRes := mw.Handle(makeReq(), func(r *web.Request) *web.Response {
+			listener(r.Context(), db.ExecutedQuery{SQL: `insert into "farms" ("name") values (?)`})
+			return web.JSON(map[string]string{"ok": "1"})
+		})
+		if got := noWakeRes.Header.Get(middleware.WakeQueueHeader); got != "" {
+			t.Fatalf("expected no wake header for non-queue insert, got %q", got)
+		}
+
+		for _, sqlText := range []string{
+			`insert into "jobs" ("queue", "payload") values (?, ?)`,
+			`INSERT INTO "public"."jobs" (queue, payload) VALUES ($1, $2)`,
+			`insert or ignore into ` + "`jobs`" + ` (queue) values (?)`,
+		} {
+			wakeRes := mw.Handle(makeReq(), func(r *web.Request) *web.Response {
+				listener(r.Context(), db.ExecutedQuery{SQL: sqlText})
+				return web.JSON(map[string]string{"ok": "1"})
+			})
+			if got := wakeRes.Header.Get(middleware.WakeQueueHeader); got != "1" {
+				t.Fatalf("expected wake header 1 for SQL %q, got %q", sqlText, got)
+			}
+		}
+
+		// Rolled-back transaction must NOT emit the wake header.
+		rollbackRes := mw.Handle(makeReq(), func(r *web.Request) *web.Response {
+			_ = db.Transaction(r.Context(), func(txCtx context.Context) error {
+				middleware.SignalQueuedWorkAfterCommit(txCtx)
+				return errors.New("force rollback")
+			})
+			return web.JSON(map[string]string{"ok": "1"})
+		})
+		if got := rollbackRes.Header.Get(middleware.WakeQueueHeader); got != "" {
+			t.Fatalf("expected no wake header after rollback, got %q", got)
+		}
+
+		// End-to-end DB queue requests emit X-Farmwell-Wake-Queue: 1 and enqueue rows in jobs.
+		owner := client.Create(factories.User)
+		team := client.Find[models.Team](*owner.CurrentTeamID)
+		farm := client.Create(factories.Farm, func(f *models.Farm) {
+			f.TeamID = team.ID
+		})
+
+		exportRes := client.ActingAs(&owner).WithoutRedirects().Post(
+			middleware.TeamPath(team.Slug, "field-diary/exports"),
+			url.Values{
+				"farm_id":      {itoa64Test(farm.ID)},
+				"period_start": {"2026-12-01"},
+				"period_end":   {"2026-12-31"},
+			},
+		)
+		exportRes.AssertRedirect(middleware.TeamPath(team.Slug, "field-diary/exports"))
+		exportRes.AssertHeader(middleware.WakeQueueHeader, "1")
+
+		jobsAfterExport, err := db.Table("jobs").Count(ctx)
+		if err != nil || jobsAfterExport < 1 {
+			t.Fatalf("expected queued job row after export, count=%d err=%v", jobsAfterExport, err)
+		}
+
+		resetRes := client.WithoutRedirects().Post(
+			"/forgot-password",
+			url.Values{"email": {*owner.Email}},
+		)
+		resetRes.AssertHeader(middleware.WakeQueueHeader, "1")
+
+		jobsAfterReset, err := db.Table("jobs").Count(ctx)
+		if err != nil || jobsAfterReset <= jobsAfterExport {
+			t.Fatalf("expected additional queued job row after forgot-password, before=%d after=%d err=%v", jobsAfterExport, jobsAfterReset, err)
+		}
+	})
+}
+
+func TestPR211EnforcesInvestorApprovalWhenSavingFundingPhases(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	fake := aitest.New(client).PreventStrayPrompts()
+
+	owner := client.Create(factories.User)
+	team := client.Find[models.Team](*owner.CurrentTeamID)
+	aiToolsSetPlan(t, client, team, enums.WorkspacePlanInvestor)
+
+	admin := client.Create(factories.User)
+	aiToolsAttachMember(t, client, team, admin, enums.TeamRoleAdmin)
+	if err := teamactions.SyncMembership(ctx, &admin, &team, enums.TeamRoleAdmin); err != nil {
+		t.Fatalf("sync admin role: %v", err)
+	}
+
+	investor := client.Create(factories.User)
+	aiToolsAttachMember(t, client, team, investor, enums.TeamRoleInvestor)
+	if err := teamactions.SyncMembership(ctx, &investor, &team, enums.TeamRoleInvestor); err != nil {
+		t.Fatalf("sync investor role: %v", err)
+	}
+
+	farm := client.Create(factories.Farm, func(f *models.Farm) {
+		f.TeamID = team.ID
+	})
+	ag := client.Create(factories.InvestorAgreement.For(team).For(farm).For(investor, "investor").For(owner, "created_by"), func(a *models.InvestorAgreement) {
+		a.Status = enums.InvestorAgreementStatusActive.String()
+	})
+
+	// Foreign team agreement for cross-team scoping check.
+	otherOwner := client.Create(factories.User)
+	otherTeam := client.Find[models.Team](*otherOwner.CurrentTeamID)
+	otherFarm := client.Create(factories.Farm, func(f *models.Farm) {
+		f.TeamID = otherTeam.ID
+	})
+	otherAg := client.Create(factories.InvestorAgreement.For(otherTeam).For(otherFarm).For(investor, "investor").For(otherOwner, "created_by"), func(a *models.InvestorAgreement) {
+		a.Status = enums.InvestorAgreementStatusActive.String()
+	})
+
+	today := date.Today(ctx)
+	adminCatalog, err := tools.NewWorkspaceToolCatalog().For(ctx, team, admin, []string{"finance", "investors"}, false)
+	if err != nil {
+		t.Fatalf("admin catalog: %v", err)
+	}
+	saveTool := pr211FindTool(t, adminCatalog, "SaveFundingPhaseTool")
+
+	illegalToolCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "approved status on linked phase",
+			args: map[string]any{
+				"farm_id": farm.ID, "investor_agreement_id": ag.ID,
+				"name": "Illegal Approved", "status": "approved", "approved_amount": "5000.00",
+			},
+		},
+		{
+			name: "released_externally status on linked phase",
+			args: map[string]any{
+				"farm_id": farm.ID, "investor_agreement_id": ag.ID,
+				"name": "Illegal Released", "status": "released_externally",
+				"externally_released_amount": "5000.00", "released_on": today.String(),
+			},
+		},
+		{
+			name: "draft status on linked phase",
+			args: map[string]any{
+				"farm_id": farm.ID, "investor_agreement_id": ag.ID,
+				"name": "Illegal Draft", "status": "draft", "requested_amount": "5000.00",
+			},
+		},
+		{
+			name: "requested status with non-zero approved amount",
+			args: map[string]any{
+				"farm_id": farm.ID, "investor_agreement_id": ag.ID,
+				"name": "Illegal PreApproved", "status": "requested",
+				"requested_amount": "5000.00", "approved_amount": "1000.00",
+			},
+		},
+		{
+			name: "foreign team investor agreement",
+			args: map[string]any{
+				"farm_id": farm.ID, "investor_agreement_id": otherAg.ID,
+				"name": "Foreign Ag", "status": "requested", "requested_amount": "5000.00",
+			},
+		},
+	}
+
+	for _, tc := range illegalToolCases {
+		_, out := aiToolsRunApprovedWrite(t, client, fake, saveTool, tc.args)
+		if out["error"] == nil {
+			t.Fatalf("expected SaveFundingPhaseTool to reject %s, got %#v", tc.name, out)
+		}
+	}
+
+	// Direct action calls must also reject illegal linked phases and foreign agreements.
+	if _, err := finance.CreateFundingPhase(ctx, team, admin, finance.CreateFundingPhaseInput{
+		FarmID:               farm.ID,
+		InvestorAgreementID:  &ag.ID,
+		Name:                 "Direct Approved",
+		Status:               enums.FundingPhaseStatusApproved.String(),
+		RequestedAmountMinor: 500_000,
+		ApprovedAmountMinor:  500_000,
+	}); err == nil {
+		t.Fatal("expected direct CreateFundingPhase to reject linked approved phase")
+	}
+	if _, err := finance.CreateFundingPhase(ctx, team, admin, finance.CreateFundingPhaseInput{
+		FarmID:               farm.ID,
+		InvestorAgreementID:  &otherAg.ID,
+		Name:                 "Direct Foreign Ag",
+		Status:               enums.FundingPhaseStatusRequested.String(),
+		RequestedAmountMinor: 500_000,
+	}); err == nil {
+		t.Fatal("expected direct CreateFundingPhase to reject foreign agreement")
+	}
+
+	if count, err := model.Query[models.FundingPhase]().WhereEq("team_id", team.ID).Count(ctx); err != nil || count != 0 {
+		t.Fatalf("expected 0 funding phases after rejected calls, got count=%d err=%v", count, err)
+	}
+	if count, err := model.Query[models.ApprovalRequest]().WhereEq("team_id", team.ID).Count(ctx); err != nil || count != 0 {
+		t.Fatalf("expected 0 approval requests after rejected calls, got count=%d err=%v", count, err)
+	}
+
+	// Valid agreement-linked requested phase succeeds and auto-creates a pending approval request.
+	_, reqOut := aiToolsRunApprovedWrite(t, client, fake, saveTool, map[string]any{
+		"farm_id": farm.ID, "investor_agreement_id": ag.ID,
+		"name": "Valid Request", "status": "requested", "requested_amount": "5000.00",
+	})
+	if reqOut["error"] != nil {
+		t.Fatalf("expected valid linked requested phase to succeed, got %#v", reqOut)
+	}
+	reqPhase, err := model.Query[models.FundingPhase]().WhereEq("team_id", team.ID).WhereEq("name", "Valid Request").First(ctx)
+	if err != nil {
+		t.Fatalf("find valid requested phase: %v", err)
+	}
+	if reqPhase.Status != enums.FundingPhaseStatusRequested.String() || reqPhase.ApprovedAmountMinor != 0 || reqPhase.ExternallyReleasedAmountMinor != 0 {
+		t.Fatalf("unexpected valid requested phase state: %+v", reqPhase)
+	}
+	approvalCount, err := model.Query[models.ApprovalRequest]().
+		WhereEq("team_id", team.ID).
+		WhereEq("subject_type", model.MorphName[models.FundingPhase]()).
+		WhereEq("subject_id", reqPhase.ID).
+		WhereEq("status", enums.ApprovalRequestStatusPending.String()).
+		Count(ctx)
+	if err != nil || approvalCount != 1 {
+		t.Fatalf("expected 1 pending approval request for valid linked phase, got count=%d err=%v", approvalCount, err)
+	}
+
+	// Non-linked draft phase still succeeds via SaveFundingPhaseTool.
+	_, draftOut := aiToolsRunApprovedWrite(t, client, fake, saveTool, map[string]any{
+		"farm_id": farm.ID, "name": "Unlinked Draft", "status": "draft", "planned_amount": "2000.00",
+	})
+	if draftOut["error"] != nil {
+		t.Fatalf("expected unlinked draft phase to succeed, got %#v", draftOut)
 	}
 }

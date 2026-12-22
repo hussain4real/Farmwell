@@ -67,20 +67,107 @@ func IsFundingRequestEditable(phase models.FundingPhase, approval *models.Approv
 
 // CreateFundingPhase mirrors App\Actions\Finance\CreateFundingPhase inside a transaction.
 func CreateFundingPhase(ctx context.Context, team models.Team, actor models.User, input CreateFundingPhaseInput) (models.FundingPhase, error) {
+	allowed, err := policies.HasTeamPermission(ctx, &actor, &team, enums.TeamPermissionManageFinance)
+	if err != nil {
+		return models.FundingPhase{}, err
+	}
+	if !allowed {
+		return models.FundingPhase{}, ErrForbidden
+	}
+
+	status := enums.FundingPhaseStatus(input.Status)
+	if !status.Valid() {
+		status = enums.FundingPhaseStatusDraft
+	}
+
+	visibility := enums.InvestorVisibilityStatus(input.InvestorVisibilityStatus)
+	if !visibility.Valid() {
+		visibility = enums.InvestorVisibilityStatusPrivate
+	}
+
+	if input.PlannedAmountMinor < 0 {
+		return models.FundingPhase{}, NewValidationError("planned_amount", "The planned amount must be non-negative.")
+	}
+	if input.RequestedAmountMinor < 0 {
+		return models.FundingPhase{}, NewValidationError("requested_amount", "The requested amount must be non-negative.")
+	}
+	if input.ApprovedAmountMinor < 0 {
+		return models.FundingPhase{}, NewValidationError("approved_amount", "The approved amount must be non-negative.")
+	}
+	if input.ExternallyReleasedAmountMinor < 0 {
+		return models.FundingPhase{}, NewValidationError("externally_released_amount", "The externally released amount must be non-negative.")
+	}
+
+	if input.InvestorAgreementID != nil {
+		if status != enums.FundingPhaseStatusRequested ||
+			input.RequestedAmountMinor <= 0 ||
+			input.ApprovedAmountMinor > 0 ||
+			input.ExternallyReleasedAmountMinor > 0 ||
+			input.ReleasedOn != nil {
+			return models.FundingPhase{}, NewValidationError(
+				"status",
+				"Create an investor funding request before recording approval or release.",
+			)
+		}
+	}
+
 	return db.TransactionValue(ctx, func(tx context.Context) (models.FundingPhase, error) {
-		currency, err := ResolveTeamFinanceCurrency(tx, team)
+		farmExists, err := model.Query[models.Farm]().
+			WhereEq("team_id", team.ID).
+			WhereEq("id", input.FarmID).
+			Exists(tx)
 		if err != nil {
 			return models.FundingPhase{}, err
 		}
-
-		status := enums.FundingPhaseStatus(input.Status)
-		if !status.Valid() {
-			status = enums.FundingPhaseStatusDraft
+		if !farmExists {
+			return models.FundingPhase{}, NewValidationError("farm_id", "The selected farm is invalid.")
 		}
 
-		visibility := enums.InvestorVisibilityStatus(input.InvestorVisibilityStatus)
-		if !visibility.Valid() {
-			visibility = enums.InvestorVisibilityStatusPrivate
+		if input.ProductionCycleID != nil {
+			exists, err := model.Query[models.ProductionCycle]().
+				WhereEq("team_id", team.ID).
+				WhereEq("farm_id", input.FarmID).
+				WhereEq("id", *input.ProductionCycleID).
+				Exists(tx)
+			if err != nil {
+				return models.FundingPhase{}, err
+			}
+			if !exists {
+				return models.FundingPhase{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+		}
+
+		if input.BudgetID != nil {
+			exists, err := model.Query[models.Budget]().
+				WhereEq("team_id", team.ID).
+				WhereEq("farm_id", input.FarmID).
+				WhereEq("id", *input.BudgetID).
+				Exists(tx)
+			if err != nil {
+				return models.FundingPhase{}, err
+			}
+			if !exists {
+				return models.FundingPhase{}, NewValidationError("budget_id", "The selected budget is invalid.")
+			}
+		}
+
+		if input.InvestorAgreementID != nil {
+			exists, err := model.Query[models.InvestorAgreement]().
+				WhereEq("team_id", team.ID).
+				WhereEq("farm_id", input.FarmID).
+				WhereEq("id", *input.InvestorAgreementID).
+				Exists(tx)
+			if err != nil {
+				return models.FundingPhase{}, err
+			}
+			if !exists {
+				return models.FundingPhase{}, NewValidationError("investor_agreement_id", "The selected investor agreement is invalid.")
+			}
+		}
+
+		currency, err := ResolveTeamFinanceCurrency(tx, team)
+		if err != nil {
+			return models.FundingPhase{}, err
 		}
 
 		phase := models.FundingPhase{

@@ -1513,7 +1513,7 @@ func defaultActionDefinitions() []ActionDef {
 			},
 		},
 		{
-			Name: "SaveFundingPhaseTool", Label: "Create a funding phase with the same fields and status options as the Finance page", Route: "finance.funding-phases.store",
+			Name: "SaveFundingPhaseTool", Label: "Create a funding phase. Agreement-linked phases must use status=requested with positive requested_amount and zero approved_amount or externally_released_amount", Route: "finance.funding-phases.store",
 			Abilities: []string{"manageFinance"}, Domains: []string{"finance", "investors"},
 			Fields: map[string]ActionField{
 				"farm_id":                    intField(true),
@@ -1560,6 +1560,9 @@ func defaultActionDefinitions() []ActionDef {
 					Notes:                         argStringPtr(args, "notes"),
 				})
 				if err != nil {
+					if errors.Is(err, finance.ErrForbidden) {
+						return safeMapError("You do not have permission to create funding phases."), nil
+					}
 					return safeMapError(err.Error()), nil
 				}
 				return savedResult(phase.ID, middleware.TeamPath(tc.Team.Slug, "/finance/funding-phases")), nil
