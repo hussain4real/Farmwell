@@ -1,9 +1,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { createInertiaApp } from '@inertiajs/vue3';
+import { createInertiaApp } from '@inertiajs/react';
 import { compile, optimize } from '@tailwindcss/node';
-import vue from '@vitejs/plugin-vue';
-import { renderToString } from '@vue/server-renderer';
+import react from '@vitejs/plugin-react';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 import { createServer } from 'vite';
 
 const project = new URL('../../', import.meta.url);
@@ -17,7 +18,7 @@ const title = 'Farmwell — Farm Management &amp; Investor Reporting';
 const server = await createServer({
     configFile: false,
     root: fileURLToPath(project),
-    plugins: [vue()],
+    plugins: [react()],
     resolve: {
         alias: { '@': fileURLToPath(new URL('resources/js', project)) },
     },
@@ -29,11 +30,8 @@ const server = await createServer({
 let body;
 
 try {
-    const renderPage = await createInertiaApp({
-        resolve: () => server.ssrLoadModule('/resources/js/pages/Welcome.vue'),
-    });
-    const page = await renderPage(
-        {
+    const result = await createInertiaApp({
+        page: {
             component: 'Welcome',
             url: '/',
             version: null,
@@ -45,16 +43,22 @@ try {
             clearHistory: false,
             encryptHistory: false,
         },
-        renderToString,
-    );
+        resolve: async () => {
+            const mod = await server.ssrLoadModule(
+                '/resources/js/pages/Welcome.tsx',
+            );
 
-    const renderedView = page.body.indexOf('<div data-server-rendered=');
+            return mod.default;
+        },
+        setup: ({ App, props }) => createElement(App, props),
+        render: renderToString,
+    });
 
-    if (renderedView === -1) {
+    if (!result?.body) {
         throw new Error('Inertia did not render the Farmwell welcome page.');
     }
 
-    body = page.body.slice(renderedView);
+    body = result.body;
 } finally {
     await server.close();
 }

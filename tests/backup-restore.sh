@@ -2,15 +2,23 @@
 # Uses a disposable PostgreSQL cluster listening only on its own Unix socket.
 set -euo pipefail
 umask 077
+FARMWELL_BIN="${FARMWELL_BIN:-./farmwell}"
+if [[ ! -x "$FARMWELL_BIN" ]]; then
+    echo "Expected executable Farmwell binary at $FARMWELL_BIN" >&2
+    exit 1
+fi
 work=$(mktemp -d)
 export PATH="${PG_BINDIR:-$(pg_config --bindir)}:$PATH"
 export PGHOST="$work" PGPORT=5432 PGDATABASE=farmwell_source PGUSER=drill
-export PGSSLMODE=disable PGPASSWORD= DB_URL= DB_CONNECTION=pgsql DB_HOST="$work" DB_PORT=5432 DB_USERNAME=drill DB_PASSWORD= DB_DATABASE="$PGDATABASE"
-export APP_ENV=testing CACHE_STORE=array FARMWELL_BACKUP_DISK=local
+export PGSSLMODE=disable PGPASSWORD= DB_HOST="$work" DB_PORT=5432 DB_USERNAME=drill DB_PASSWORD= DB_DATABASE="$PGDATABASE"
+export DATABASE_URL="postgres://$PGUSER@/$PGDATABASE?host=$work&port=$PGPORT&sslmode=disable"
+export DB_URL="$DATABASE_URL"
+export APP_ENV=testing CACHE_STORE=memory FARMWELL_BACKUP_DISK=local
 export FARMWELL_BACKUP_DATABASE_PROFILE="${1:-postgres}"
 export FARMWELL_PRIVATE_ROOT="$work/private" FARMWELL_BACKUP_ROOT="$work/vault"
 export BACKUP_ARCHIVE_PASSWORD="$(openssl rand -hex 32)"
 export FARMWELL_BACKUP_RESTORE_DRILL=true FARMWELL_RESTORE_TEAM=drill
+export FARMWELL_BIN
 cleanup() {
     pg_ctl -D "$work/cluster" -m immediate stop >/dev/null 2>&1 || true
     rm -rf -- "$work"
@@ -23,7 +31,7 @@ createdb farmwell_restored
 if [[ "$FARMWELL_BACKUP_DATABASE_PROFILE" == supabase ]]; then
     psql -Xq -v ON_ERROR_STOP=1 -c 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE farmwell_production_app LOGIN; CREATE ROLE farmwell_production_backup LOGIN;'
 fi
-php artisan migrate --no-interaction >/dev/null
+"$FARMWELL_BIN" migrate --force --no-interaction >/dev/null
 mkdir -p "$FARMWELL_PRIVATE_ROOT/1" "$work/recovered"
 printf 'private drill receipt\n' > "$FARMWELL_PRIVATE_ROOT/1/receipt.txt"
 psql -Xq -v ON_ERROR_STOP=1 <<'SQL'
@@ -58,22 +66,19 @@ SQL
     grep -q 'Cannot verify full backup visibility' "$work/partial-visibility.log"
     psql -Xq -c 'DROP POLICY hidden_rows ON workspace_notifications'
 fi
-if php artisan backup:monitor --no-interaction > /dev/null 2>&1; then
+if "$FARMWELL_BIN" backup:monitor --no-interaction > /dev/null 2>&1; then
     echo 'An empty backup destination passed monitoring.' >&2; exit 1
 fi
 PGUSER="$backup_user" bash .github/scripts/farmwell-backup.sh
 archives=("$FARMWELL_BACKUP_ROOT"/Farmwell/*.zip)
 [[ ${#archives[@]} == 1 && -s "${archives[0]}" ]]
-php -r '
-    $zip = new ZipArchive();
-    if ($zip->open($argv[1]) !== true) { exit(1); }
-    foreach (["database.dump", "media/1/receipt.txt"] as $name) {
-        if (($zip->statName($name)["encryption_method"] ?? null) !== ZipArchive::EM_AES_256) { exit(2); }
-    }
-    $zip->setPassword("incorrect");
-    if ($zip->getFromName("database.dump") !== false) { exit(3); }
-    $zip->setPassword(getenv("BACKUP_ARCHIVE_PASSWORD"));
-    if (!$zip->extractTo($argv[2], ["database.dump", "media/1/receipt.txt"])) { exit(4); }
+node --input-type=module -e '
+    import { extractBackup } from "./.github/scripts/extract-backup.mjs";
+    await extractBackup({
+        archivePath: process.argv[1],
+        destination: process.argv[2],
+        password: process.env.BACKUP_ARCHIVE_PASSWORD ?? "",
+    });
 ' "${archives[0]}" "$work/recovered"
 restore_scope=()
 if [[ "$FARMWELL_BACKUP_DATABASE_PROFILE" == supabase ]]; then
@@ -88,20 +93,20 @@ query="SELECT f.name, m.id || '/' || m.file_name, m.size FROM farms f JOIN media
 [[ "$(psql -XAt -c 'SELECT count(*) FROM migrations')" == "$(psql -XAt -d farmwell_restored -c 'SELECT count(*) FROM migrations')" ]]
 [[ "$(psql -XAt -d farmwell_restored -c "SELECT convert_from(decode(document, 'base64'), 'UTF8') FROM report_artifacts WHERE status = 'ready' AND farm_id = 1")" == drill ]]
 cmp "$FARMWELL_PRIVATE_ROOT/1/receipt.txt" "$work/recovered/media/1/receipt.txt"
-if BACKUP_ARCHIVE_PASSWORD=incorrect php .github/scripts/extract-backup.php "${archives[0]}" "$work/rejected" "$work/recovered" > "$work/rejected.log" 2>&1; then
+if BACKUP_ARCHIVE_PASSWORD=incorrect node .github/scripts/extract-backup.mjs "${archives[0]}" "$work/rejected" "$work/recovered" > "$work/rejected.log" 2>&1; then
     echo 'Restore verification accepted an incorrect archive password.' >&2; exit 1
 fi
 printf 'changed receipt bytes\n' > "$work/recovered/media/1/receipt.txt"
-if php .github/scripts/extract-backup.php "${archives[0]}" "$work/rejected" "$work/recovered" > "$work/rejected.log" 2>&1; then
+if node .github/scripts/extract-backup.mjs "${archives[0]}" "$work/rejected" "$work/recovered" > "$work/rejected.log" 2>&1; then
     echo 'Restore verification accepted changed source bytes.' >&2; exit 1
 fi
 stale="$FARMWELL_BACKUP_ROOT/Farmwell/2000-01-01-00-00-00.zip"
 mv "${archives[0]}" "$stale"
-if php artisan backup:monitor --no-interaction > /dev/null 2>&1; then
+if "$FARMWELL_BIN" backup:monitor --no-interaction > /dev/null 2>&1; then
     echo 'A stale backup passed monitoring.' >&2; exit 1
 fi
 cp "$stale" "${archives[0]}"
-php artisan backup:clean --no-interaction >/dev/null
+"$FARMWELL_BIN" backup:clean --no-interaction >/dev/null
 [[ -s "${archives[0]}" && ! -e "$stale" ]]
 printf 'truncated' > "$FARMWELL_PRIVATE_ROOT/1/receipt.txt"
 if bash .github/scripts/farmwell-backup.sh > "$work/incomplete.log" 2>&1; then

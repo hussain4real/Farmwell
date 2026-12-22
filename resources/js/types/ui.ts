@@ -77,3 +77,25 @@ export type WhatsappNotificationChannelStatus = {
     maskedPhone: string | null;
     templateConfigured: boolean;
 };
+
+export type PaginationLink = {
+    url: string | null;
+    label: string;
+    active: boolean;
+};
+
+export type Paginator<T> = {
+    data: T[];
+    total: number;
+    per_page: number;
+    current_page: number;
+    last_page: number;
+    from?: number | null;
+    to?: number | null;
+    path?: string;
+    first_page_url?: string | null;
+    last_page_url?: string | null;
+    next_page_url?: string | null;
+    prev_page_url?: string | null;
+    links: PaginationLink[];
+};

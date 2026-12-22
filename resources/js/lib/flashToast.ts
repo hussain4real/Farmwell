@@ -1,6 +1,6 @@
-import { router } from '@inertiajs/vue3';
-import { toast } from 'vue-sonner';
-import type { ExternalToast } from 'vue-sonner';
+import { router } from '@inertiajs/react';
+import { toast } from 'sonner';
+import type { ExternalToast } from 'sonner';
 import { invokeToastAction } from '@/lib/toastPayload';
 import type { FlashToast } from '@/types/ui';
 

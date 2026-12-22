@@ -18,6 +18,7 @@ declare module '@inertiajs/core' {
     export interface InertiaConfig {
         sharedPageProps: {
             name: string;
+            status?: string | null;
             auth: Auth;
             sidebarOpen: boolean;
             canManagePlatform: boolean;
@@ -46,13 +47,10 @@ declare module '@inertiajs/core' {
             teams: Team[];
             [key: string]: unknown;
         };
-    }
-}
-
-declare module 'vue' {
-    interface ComponentCustomProperties {
-        $inertia: typeof Router;
-        $page: Page;
-        $headManager: ReturnType<typeof createHeadManager>;
+        layoutProps: {
+            breadcrumbs?: Array<{ title: string; href: string }>;
+            title?: string;
+            description?: string;
+        };
     }
 }
