@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createInertiaApp } from '@inertiajs/vue3';
-import vue from '@vitejs/plugin-vue';
-import { renderToString } from '@vue/server-renderer';
+import { createInertiaApp } from '@inertiajs/react';
+import react from '@vitejs/plugin-react';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 import { createServer } from 'vite';
-import { createSSRApp, defineComponent, h } from 'vue';
 
 const server = await createServer({
     configFile: false,
-    plugins: [vue()],
+    plugins: [react()],
     resolve: {
         alias: {
             '@': fileURLToPath(new URL('../resources/js', import.meta.url)),
@@ -24,15 +24,13 @@ after(() => server.close());
 for (const layout of ['AppSidebar', 'AppHeader']) {
     test(`${layout} renders farm navigation without developer links`, async () => {
         const { default: Navigation } = await server.ssrLoadModule(
-            `/resources/js/components/${layout}.vue`,
+            `/resources/js/components/shell/${layout}.tsx`,
         );
-        const { default: SidebarProvider } = await server.ssrLoadModule(
-            '/resources/js/components/ui/sidebar/SidebarProvider.vue',
+        const { SidebarProvider } = await server.ssrLoadModule(
+            '/resources/js/components/ui/sidebar/index.tsx',
         );
-        const Page = defineComponent({
-            render: () =>
-                h(SidebarProvider, null, { default: () => h(Navigation) }),
-        });
+        const Page = () =>
+            createElement(SidebarProvider, null, createElement(Navigation));
         const result = await createInertiaApp({
             page: {
                 component: 'NavigationTest',
@@ -63,8 +61,7 @@ for (const layout of ['AppSidebar', 'AppHeader']) {
                 encryptHistory: false,
             },
             resolve: () => Page,
-            setup: ({ App, props, plugin }) =>
-                createSSRApp({ render: () => h(App, props) }).use(plugin),
+            setup: ({ App, props }) => createElement(App, props),
             render: renderToString,
         });
 

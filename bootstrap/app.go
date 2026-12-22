@@ -31,14 +31,20 @@ import (
 
 func Options() laravel.Options {
 	var (
-		cloudflareKey string
-		pdfDriver     string
+		cloudflareKey  string
+		pdfDriver      string
+		backupSource   string
+		backupTemp     string
+		backupPassword string
 	)
 
 	return laravel.Options{
 		Configure: func(cfg *config.Config, env *config.Env) {
 			cloudflareKey = env.String("CLOUDFLARE_KEY")
 			pdfDriver = env.String("LARAVEL_PDF_DRIVER")
+			backupSource = env.String("FARMWELL_BACKUP_SOURCE")
+			backupTemp = env.String("FARMWELL_BACKUP_TEMP")
+			backupPassword = env.String("BACKUP_ARCHIVE_PASSWORD")
 			configure(cfg, env)
 		},
 		Packages: []laravel.Package{
@@ -69,6 +75,7 @@ func Options() laravel.Options {
 				}
 				// Operations workflows report backup failures through job status.
 				cfg.Notifications.Channels = map[string][]string{}
+				configureBackup(cfg, backupSource, backupTemp, backupPassword)
 			}),
 		},
 		Routes: laravel.Routes{
@@ -129,6 +136,20 @@ func configurePDF(cfg *pdf.Config, cloudflareKey, pdfDriver string) {
 
 	if pdfDriver == "" {
 		cfg.Driver = "cloudflare"
+	}
+}
+
+func configureBackup(cfg *backup.Config, source, temp, password string) {
+	if source != "" && password != "" {
+		cfg.Files.Include = []string{source}
+		cfg.Files.Exclude = []string{}
+		cfg.Files.RelativePath = source
+		cfg.Databases = []string{}
+		cfg.Archive.Password = password
+	}
+
+	if temp != "" {
+		cfg.TemporaryDirectory = temp
 	}
 }
 

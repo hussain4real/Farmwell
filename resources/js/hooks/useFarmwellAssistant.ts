@@ -146,8 +146,8 @@ export function useFarmwellAssistant(
     const currentTeam = page.props.currentTeam ?? null;
     const canUseAssistant = Boolean(
         currentTeam &&
-            !page.props.platformAccess &&
-            page.props.currentTeamFeatures?.plan?.allowsAssistant === true,
+        !page.props.platformAccess &&
+        page.props.currentTeamFeatures?.plan?.allowsAssistant === true,
     );
 
     const [loadingHistory, setLoadingHistory] = useState(false);
@@ -189,25 +189,18 @@ export function useFarmwellAssistant(
     const suggestionsRequestSeqRef = useRef(0);
     const optimisticPreviewUrlsRef = useRef<string[]>([]);
     const optionsRef = useRef(options);
-    optionsRef.current = options;
-
     const pendingAttachmentsRef = useRef(pendingAttachments);
-    pendingAttachmentsRef.current = pendingAttachments;
-
     const activeConversationIdRef = useRef(activeConversationId);
-    activeConversationIdRef.current = activeConversationId;
-
     const messagesRef = useRef(messages);
-    messagesRef.current = messages;
-
     const pendingApprovalsRef = useRef(pendingApprovals);
-    pendingApprovalsRef.current = pendingApprovals;
-
     const streamingRef = useRef(streaming);
-    streamingRef.current = streaming;
-
     const errorMessageRef = useRef(errorMessage);
-    errorMessageRef.current = errorMessage;
+    const loadHistoryRef = useRef<
+        (
+            conversationId?: string | null,
+            allowNotFoundFallback?: boolean,
+        ) => Promise<void>
+    >(async () => {});
 
     const activeTeam = useMemo<AssistantWorkspaceOption | null>(() => {
         if (scopedTeam) {
@@ -226,7 +219,6 @@ export function useFarmwellAssistant(
     }, [currentTeam, scopedTeam]);
 
     const activeTeamRef = useRef(activeTeam);
-    activeTeamRef.current = activeTeam;
 
     const isCrossWorkspaceContext = Boolean(
         scopedTeam && currentTeam && scopedTeam.slug !== currentTeam.slug,
@@ -239,7 +231,28 @@ export function useFarmwellAssistant(
         page.props.platformAccess?.id ?? '',
     ].join(':');
     const scopeKeyRef = useRef(assistantScopeKey);
-    scopeKeyRef.current = assistantScopeKey;
+
+    useEffect(() => {
+        optionsRef.current = options;
+        pendingAttachmentsRef.current = pendingAttachments;
+        activeConversationIdRef.current = activeConversationId;
+        messagesRef.current = messages;
+        pendingApprovalsRef.current = pendingApprovals;
+        streamingRef.current = streaming;
+        errorMessageRef.current = errorMessage;
+        activeTeamRef.current = activeTeam;
+        scopeKeyRef.current = assistantScopeKey;
+    }, [
+        options,
+        pendingAttachments,
+        activeConversationId,
+        messages,
+        pendingApprovals,
+        streaming,
+        errorMessage,
+        activeTeam,
+        assistantScopeKey,
+    ]);
 
     const canSend =
         !streaming &&
@@ -527,7 +540,7 @@ export function useFarmwellAssistant(
                     setMessages([]);
                     setPendingApprovals([]);
                     setFollowUpSuggestions([]);
-                    await loadHistory(null, false);
+                    await loadHistoryRef.current(null, false);
 
                     return;
                 }
@@ -596,6 +609,10 @@ export function useFarmwellAssistant(
             scrollDown,
         ],
     );
+
+    useEffect(() => {
+        loadHistoryRef.current = loadHistory;
+    }, [loadHistory]);
 
     const startNewConversation = useCallback((): void => {
         historyRequestSeqRef.current += 1;
@@ -986,15 +1003,16 @@ export function useFarmwellAssistant(
                                 if (exists) {
                                     return {
                                         ...msg,
-                                        tool_calls: msg.tool_calls.map((call) =>
-                                            call.id === toolId
-                                                ? {
-                                                      ...call,
-                                                      successful,
-                                                      denied,
-                                                      answered: true,
-                                                  }
-                                                : call,
+                                        tool_calls: msg.tool_calls.map(
+                                            (call) =>
+                                                call.id === toolId
+                                                    ? {
+                                                          ...call,
+                                                          successful,
+                                                          denied,
+                                                          answered: true,
+                                                      }
+                                                    : call,
                                         ),
                                     };
                                 }
@@ -1258,13 +1276,15 @@ export function useFarmwellAssistant(
             const nextScoped =
                 target.slug === currentTeam?.slug ? null : target;
             setScopedTeam(nextScoped);
-            activeTeamRef.current = nextScoped ?? (currentTeam
-                ? {
-                      id: currentTeam.id,
-                      name: currentTeam.name,
-                      slug: currentTeam.slug,
-                  }
-                : null);
+            activeTeamRef.current =
+                nextScoped ??
+                (currentTeam
+                    ? {
+                          id: currentTeam.id,
+                          name: currentTeam.name,
+                          slug: currentTeam.slug,
+                      }
+                    : null);
             historyRequestSeqRef.current += 1;
             suggestionsRequestSeqRef.current += 1;
             setLoadingHistory(false);

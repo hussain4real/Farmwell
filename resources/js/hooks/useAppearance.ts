@@ -107,7 +107,9 @@ export function useAppearance(): UseAppearanceReturn {
         return currentAppearance;
     });
     const [resolvedAppearance, setResolvedAppearance] =
-        useState<ResolvedAppearance>(() => resolveAppearance(currentAppearance));
+        useState<ResolvedAppearance>(() =>
+            resolveAppearance(currentAppearance),
+        );
 
     useEffect(() => {
         const saved = getStoredAppearance();

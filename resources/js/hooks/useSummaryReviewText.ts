@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
 type ReviewableSummary = {
     id: number;
@@ -8,32 +8,23 @@ type ReviewableSummary = {
 };
 
 export function useSummaryReviewText(summaries: ReviewableSummary[]) {
-    const [texts, setTexts] = useState<Record<number, string>>({});
+    const [edits, setEdits] = useState<Record<number, string>>({});
 
-    useEffect(() => {
-        setTexts((current) => {
-            let changed = false;
-            let next = current;
+    const texts = useMemo<Record<number, string>>(() => {
+        const merged: Record<number, string> = { ...edits };
 
-            for (const item of summaries) {
-                if (item.status === 'draft' && !(item.id in current)) {
-                    if (!changed) {
-                        next = { ...current };
-                        changed = true;
-                    }
-
-                    next[item.id] =
-                        item.final_text ?? item.generated_text ?? '';
-                }
+        for (const item of summaries) {
+            if (item.status === 'draft' && !(item.id in merged)) {
+                merged[item.id] = item.final_text ?? item.generated_text ?? '';
             }
+        }
 
-            return next;
-        });
-    }, [summaries]);
+        return merged;
+    }, [edits, summaries]);
 
     const setText = useCallback((id: number, value: string) => {
-        setTexts((current) => ({ ...current, [id]: value }));
+        setEdits((current) => ({ ...current, [id]: value }));
     }, []);
 
-    return { texts, setText, setTexts };
+    return { texts, setText, setTexts: setEdits };
 }

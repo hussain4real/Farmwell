@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import type {
     AssistantApprovalDecision,
     PendingApprovalItem,
 } from '@/types/assistant';
 
-export function useAssistantApprovalDecisions(pending: PendingApprovalItem[]) {
-    const [choices, setChoices] = useState<
-        Map<string, AssistantApprovalDecision>
-    >(() => new Map());
+const EMPTY_CHOICES = new Map<string, AssistantApprovalDecision>();
 
-    useEffect(() => {
-        setChoices(new Map());
-    }, [pending]);
+export function useAssistantApprovalDecisions(pending: PendingApprovalItem[]) {
+    const [state, setState] = useState<{
+        pending: PendingApprovalItem[];
+        choices: Map<string, AssistantApprovalDecision>;
+    }>(() => ({ pending, choices: new Map() }));
+
+    const choices = useMemo(
+        () => (state.pending === pending ? state.choices : EMPTY_CHOICES),
+        [state, pending],
+    );
 
     const select = useCallback(
         (
@@ -22,15 +26,19 @@ export function useAssistantApprovalDecisions(pending: PendingApprovalItem[]) {
                 return null;
             }
 
-            const next = new Map(choices);
+            const base =
+                state.pending === pending
+                    ? state.choices
+                    : new Map<string, AssistantApprovalDecision>();
+            const next = new Map(base);
             next.set(id, decision);
-            setChoices(next);
+            setState({ pending, choices: next });
 
             return next.size === pending.length
                 ? Object.fromEntries(next)
                 : null;
         },
-        [choices, pending],
+        [state, pending],
     );
 
     return { choices, select };
