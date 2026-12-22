@@ -35,6 +35,23 @@ func intPtr(i int) *int           { return &i }
 func int64Ptr(i int64) *int64     { return &i }
 func floatPtr(f float64) *float64 { return &f }
 
+func newServiceTestClient(t *testing.T, opts laravel.Options, with ...laraveltest.Option) *laraveltest.Client {
+	t.Helper()
+	base := []laraveltest.Option{
+		laraveltest.Env(map[string]string{
+			"DATABASE_URL":         "",
+			"DB_URL":               "",
+			"DB_CONNECTION":        "",
+			"SESSION_DRIVER":       "memory",
+			"CACHE_STORE":          "memory",
+			"QUEUE_CONNECTION":     "sync",
+			"BROADCAST_CONNECTION": "discard",
+			"MAIL_MAILER":          "log",
+		}),
+	}
+	return laraveltest.New(t, opts, append(base, with...)...)
+}
+
 func TestServicesNewDefaultsAndOverrides(t *testing.T) {
 	env := config.NewEnv(map[string]string{
 		"APP_URL":               "https://farmwell.test",
@@ -65,7 +82,7 @@ func TestServicesNewDefaultsAndOverrides(t *testing.T) {
 
 func TestCloudflareMailer(t *testing.T) {
 	t.Run("missing credentials fails before HTTP request", func(t *testing.T) {
-		client := laraveltest.New(t, laravel.Options{})
+		client := newServiceTestClient(t, laravel.Options{})
 		m := services.NewCloudflareMailer("", "")
 		err := m.Send(client.Context(), &mail.Email{
 			From:    mail.Addr("noreply@farmwell.test"),
@@ -80,7 +97,7 @@ func TestCloudflareMailer(t *testing.T) {
 
 	t.Run("sends expected Cloudflare Email Sending payload including attachments and inline images", func(t *testing.T) {
 		var captured map[string]any
-		client := laraveltest.New(t, laravel.Options{
+		client := newServiceTestClient(t, laravel.Options{
 			Register: func(app *laravel.Registrar) error {
 				app.Mailer("cloudflare", services.NewCloudflareMailer("test-account", "test-token"))
 				return nil
@@ -174,7 +191,7 @@ func TestCloudflareMailer(t *testing.T) {
 	})
 
 	t.Run("returns RejectedError on non-2xx and on success=false", func(t *testing.T) {
-		client := laraveltest.New(t, laravel.Options{})
+		client := newServiceTestClient(t, laravel.Options{})
 		httpclienttest.New(client).Respond(
 			"api.cloudflare.com/*",
 			httpclienttest.NewSequence(
@@ -237,7 +254,7 @@ func TestInfobipClient(t *testing.T) {
 		t.Fatal("expected Infobip client with invalid phone and no pilot host to be disabled")
 	}
 
-	client := laraveltest.New(t, laravel.Options{})
+	client := newServiceTestClient(t, laravel.Options{})
 	fakeHTTP := httpclienttest.New(client).Respond(
 		"pilot1.api.infobip.com/2fa/2/pin?ncNeeded=false",
 		httpclienttest.JSON(map[string]any{"smsStatus": "MESSAGE_SENT", "pinId": "pin-42"}),
@@ -273,7 +290,7 @@ func TestInfobipClient(t *testing.T) {
 }
 
 func TestKudiSMSClient(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{})
+	client := newServiceTestClient(t, laravel.Options{})
 	var seenFields map[string]string
 
 	httpclienttest.New(client).Respond(
@@ -380,7 +397,7 @@ func TestWhatsappCloudClient(t *testing.T) {
 	})
 
 	t.Run("messaging, media upload/document send, media download, and API errors", func(t *testing.T) {
-		client := laraveltest.New(t, laravel.Options{
+		client := newServiceTestClient(t, laravel.Options{
 			Configure: func(cfg *config.Config, env *config.Env) {
 				if cfg.Filesystems.Disks == nil {
 					cfg.Filesystems.Disks = make(map[string]config.Disk)
@@ -786,7 +803,7 @@ func TestPDFReportsAndTemplates(t *testing.T) {
 	}
 
 	fake := &pdf.FakeDriver{}
-	client := laraveltest.New(t, laravel.Options{
+	client := newServiceTestClient(t, laravel.Options{
 		Views: resources.Views,
 		Packages: []laravel.Package{
 			pdf.New(func(c *pdf.Config) {
@@ -875,7 +892,7 @@ func TestPDFReportsAndTemplates(t *testing.T) {
 }
 
 func TestAIPricingAndCostCalculation(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{})
+	client := newServiceTestClient(t, laravel.Options{})
 	httpclienttest.New(client).Respond(
 		"models.dev/api.json",
 		httpclienttest.JSON(map[string]any{

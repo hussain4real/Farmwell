@@ -13,17 +13,24 @@ import (
 	"testing"
 
 	medialibrary "github.com/spatie/laravel-medialibrary-go"
+	"go.laravel.com/ai"
+	"go.laravel.com/aitest"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/model"
+	"go.laravel.com/numeric"
 	"go.laravel.com/schema"
 	"go.laravel.com/storage"
 	"go.laravel.com/webtest"
 
 	"app/actions/farmops"
 	"app/actions/finance"
+	"app/actions/inventory"
+	"app/actions/investors"
 	"app/actions/media"
+	teamactions "app/actions/teams"
+	"app/agents/tools"
 	"app/commands"
 	"app/database/factories"
 	"app/enums"
@@ -306,5 +313,320 @@ func TestPR211CheckNativeSchemaGuard(t *testing.T) {
 	}
 	if err := commands.CheckNativeSchema(ctx); err != nil {
 		t.Fatalf("expected CheckNativeSchema to pass on fresh DB, got: %v", err)
+	}
+}
+
+func TestPR211RegistrationInitializesStarterPlan(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+
+	res := client.Post("/register", url.Values{
+		"name":                  {"Starter Plan User"},
+		"email":                 {"starter-plan@example.test"},
+		"password":              {"strong-password-123"},
+		"password_confirmation": {"strong-password-123"},
+	})
+
+	user, err := model.Query[models.User]().WhereEq("email", "starter-plan@example.test").First(ctx)
+	if err != nil {
+		t.Fatalf("expected registered user: %v", err)
+	}
+	if user.CurrentTeamID == nil {
+		t.Fatal("expected current_team_id to be set on registered user")
+	}
+
+	team, err := model.Find[models.Team](ctx, *user.CurrentTeamID)
+	if err != nil {
+		t.Fatalf("expected personal team: %v", err)
+	}
+	res.AssertRedirect("/" + team.Slug + "/dashboard")
+
+	plan, err := teamactions.ResolveWorkspacePlan(ctx, &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspacePlan: %v", err)
+	}
+	if plan != enums.WorkspacePlanStarter {
+		t.Fatalf("expected Starter plan on registration, got %q", plan)
+	}
+
+	client.AssertDatabaseHas("team_settings", db.Values{
+		"team_id":       team.ID,
+		"setting_group": teamactions.WorkspacePlanSettingGroup,
+		"setting_key":   teamactions.WorkspacePlanSettingKey,
+	})
+
+	investorMode, err := teamactions.ResolveInvestorMode(ctx, &team)
+	if err != nil {
+		t.Fatalf("ResolveInvestorMode: %v", err)
+	}
+	if investorMode {
+		t.Fatal("expected investor mode to be false for newly registered Starter workspace")
+	}
+}
+
+func TestPR211ReservedTeamSlugsRejectedAndSafe(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	owner := client.Create(factories.User)
+
+	for _, name := range []string{"Settings!", "Confirm Password", "Two Factor!", "_t", "API!!"} {
+		client.ActingAs(&owner).WithoutRedirects().
+			Post("/settings/teams", url.Values{"name": {name}}).
+			AssertInvalid("name")
+	}
+
+	// Non-reserved slugs starting with a reserved word still rewrite and route cleanly.
+	createRes := client.ActingAs(&owner).WithoutRedirects().
+		Post("/settings/teams", url.Values{"name": {"Settings Farm"}})
+	createRes.AssertRedirect("/settings/teams/settings-farm")
+
+	client.ActingAs(&owner).
+		Get("/settings-farm/dashboard").
+		AssertOK()
+
+	// Renaming to a reserved slug is rejected and keeps the existing slug.
+	for _, name := range []string{"Settings!", "Verify Email"} {
+		client.ActingAs(&owner).WithoutRedirects().
+			Patch("/settings/teams/settings-farm", url.Values{"name": {name}}).
+			AssertInvalid("name")
+	}
+	settingsFarm, err := model.Query[models.Team]().WhereEq("slug", "settings-farm").First(ctx)
+	if err != nil {
+		t.Fatalf("expected settings-farm slug to remain unchanged: %v", err)
+	}
+	if settingsFarm.Name != "Settings Farm" {
+		t.Fatalf("expected team name to remain Settings Farm, got %q", settingsFarm.Name)
+	}
+
+	// Programmatic creation bypasses form rules but still avoids reserved route segments.
+	direct := models.Team{Name: "Settings!"}
+	if err := model.Create(ctx, &direct); err != nil {
+		t.Fatalf("direct create team: %v", err)
+	}
+	if direct.Slug != "settings-team" || models.IsReservedTeamRouteSegment(direct.Slug) {
+		t.Fatalf("expected non-reserved slug settings-team, got %q", direct.Slug)
+	}
+}
+
+func pr211FindTool(t *testing.T, list []ai.Tool, name string) ai.Tool {
+	t.Helper()
+	for _, tool := range list {
+		if tool.Spec().Name == name {
+			return tool
+		}
+	}
+	t.Fatalf("tool %s not found in catalog", name)
+	return nil
+}
+
+func TestPR211EnforcesInvestorOnlyFundingReleaseDecisions(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	fake := aitest.New(client).PreventStrayPrompts()
+
+	owner := client.Create(factories.User)
+	team := client.Find[models.Team](*owner.CurrentTeamID)
+	aiToolsSetPlan(t, client, team, enums.WorkspacePlanInvestor)
+
+	admin := client.Create(factories.User)
+	aiToolsAttachMember(t, client, team, admin, enums.TeamRoleAdmin)
+	if err := teamactions.SyncMembership(ctx, &admin, &team, enums.TeamRoleAdmin); err != nil {
+		t.Fatalf("sync admin role: %v", err)
+	}
+
+	investor := client.Create(factories.User)
+	aiToolsAttachMember(t, client, team, investor, enums.TeamRoleInvestor)
+	if err := teamactions.SyncMembership(ctx, &investor, &team, enums.TeamRoleInvestor); err != nil {
+		t.Fatalf("sync investor role: %v", err)
+	}
+
+	farm := client.Create(factories.Farm, func(f *models.Farm) {
+		f.TeamID = team.ID
+	})
+	ag := client.Create(factories.InvestorAgreement.For(team).For(farm).For(investor, "investor").For(owner, "created_by"), func(a *models.InvestorAgreement) {
+		a.Status = enums.InvestorAgreementStatusActive.String()
+	})
+	phase := client.Create(factories.FundingPhase.For(team).For(farm).For(ag).For(owner, "created_by"), func(p *models.FundingPhase) {
+		p.Status = enums.FundingPhaseStatusRequested.String()
+		p.RequestedAmountMinor = 500_000
+		p.Currency = "NGN"
+	})
+	fundingReq := client.Create(factories.ApprovalRequest.For(team).For(ag), func(r *models.ApprovalRequest) {
+		r.RequestType = enums.ApprovalRequestTypeFundingRelease.String()
+		r.Status = enums.ApprovalRequestStatusPending.String()
+		r.SubjectType = new(model.MorphName[models.FundingPhase]())
+		r.SubjectID = new(phase.ID)
+		r.RequestedAmountMinor = 500_000
+		r.Currency = "NGN"
+	})
+	fundingToken := investors.ComputeReviewToken(fundingReq, &phase, nil)
+	if fundingToken == nil {
+		t.Fatal("expected funding release review token")
+	}
+
+	// Admin direct action call must be rejected with ErrForbidden.
+	if _, err := investors.DecideApprovalRequest(
+		ctx, team, fundingReq.ID, admin,
+		enums.ApprovalRequestStatusApproved, nil, nil, fundingToken,
+	); !errors.Is(err, investors.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when admin decides funding release directly, got %v", err)
+	}
+
+	// Admin AI tool call via DecideWorkspaceApprovalTool must also be rejected.
+	adminCatalog, err := tools.NewWorkspaceToolCatalog().For(ctx, team, admin, []string{"approvals"}, false)
+	if err != nil {
+		t.Fatalf("admin catalog: %v", err)
+	}
+	adminDecideTool := pr211FindTool(t, adminCatalog, "DecideWorkspaceApprovalTool")
+	_, adminOut := aiToolsRunApprovedWrite(t, client, fake, adminDecideTool, map[string]any{
+		"approval_request_id": fundingReq.ID,
+		"status":              enums.ApprovalRequestStatusApproved.String(),
+		"review_token":        *fundingToken,
+	})
+	if adminOut["error"] == nil {
+		t.Fatalf("expected admin DecideWorkspaceApprovalTool to reject funding release, got %#v", adminOut)
+	}
+
+	client.Refresh(&fundingReq)
+	client.Refresh(&phase)
+	if fundingReq.Status != enums.ApprovalRequestStatusPending.String() || phase.Status != enums.FundingPhaseStatusRequested.String() {
+		t.Fatalf("expected funding request and phase to stay pending, got req=%q phase=%q", fundingReq.Status, phase.Status)
+	}
+
+	// Admin CAN still decide a non-funding-release (expense) approval request.
+	cat := client.Create(factories.ExpenseCategory, func(c *models.ExpenseCategory) {
+		c.TeamID = team.ID
+	})
+	expense := client.Create(factories.Expense.For(team).For(farm).For(cat).For(ag).For(owner, "recorded_by"), func(e *models.Expense) {
+		e.AmountMinor = 100_000
+		e.Currency = "NGN"
+	})
+	expenseReq := client.Create(factories.ApprovalRequest.For(team).For(ag), func(r *models.ApprovalRequest) {
+		r.RequestType = enums.ApprovalRequestTypeExpense.String()
+		r.Status = enums.ApprovalRequestStatusPending.String()
+		r.SubjectType = new(model.MorphName[models.Expense]())
+		r.SubjectID = new(expense.ID)
+		r.RequestedAmountMinor = 100_000
+		r.Currency = "NGN"
+	})
+	expenseToken := investors.ComputeReviewToken(expenseReq, nil, &expense)
+	if expenseToken == nil {
+		t.Fatal("expected expense review token")
+	}
+	if decided, err := investors.DecideApprovalRequest(
+		ctx, team, expenseReq.ID, admin,
+		enums.ApprovalRequestStatusApproved, nil, nil, expenseToken,
+	); err != nil || decided.Status != enums.ApprovalRequestStatusApproved.String() {
+		t.Fatalf("expected admin to approve expense request, got decided=%+v err=%v", decided, err)
+	}
+
+	// Assigned investor CAN approve the funding release request.
+	decidedFunding, err := investors.DecideApprovalRequest(
+		ctx, team, fundingReq.ID, investor,
+		enums.ApprovalRequestStatusApproved, nil, nil, fundingToken,
+	)
+	if err != nil || decidedFunding.Status != enums.ApprovalRequestStatusApproved.String() {
+		t.Fatalf("expected assigned investor to approve funding release, got decided=%+v err=%v", decidedFunding, err)
+	}
+	client.Refresh(&phase)
+	if phase.Status != enums.FundingPhaseStatusApproved.String() {
+		t.Fatalf("expected funding phase approved after investor decision, got %q", phase.Status)
+	}
+}
+
+func TestPR211EnforcesPerTypeInventoryMovementPermissions(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	fake := aitest.New(client).PreventStrayPrompts()
+
+	owner := client.Create(factories.User)
+	team := client.Find[models.Team](*owner.CurrentTeamID)
+	aiToolsSetPlan(t, client, team, enums.WorkspacePlanInvestor)
+
+	operator := client.Create(factories.User)
+	aiToolsAttachMember(t, client, team, operator, enums.TeamRoleOperator)
+	if err := teamactions.SyncMembership(ctx, &operator, &team, enums.TeamRoleOperator); err != nil {
+		t.Fatalf("sync operator role: %v", err)
+	}
+
+	farm := client.Create(factories.Farm, func(f *models.Farm) {
+		f.TeamID = team.ID
+	})
+	item := client.Create(factories.InventoryItem, func(i *models.InventoryItem) {
+		i.TeamID = team.ID
+		i.FarmID = &farm.ID
+		i.CurrentQuantity = numeric.FromInt(100)
+		i.Currency = "NGN"
+	})
+
+	today := date.Today(ctx)
+	opCatalog, err := tools.NewWorkspaceToolCatalog().For(ctx, team, operator, []string{"inventory", "field_work"}, false)
+	if err != nil {
+		t.Fatalf("operator catalog: %v", err)
+	}
+	moveTool := pr211FindTool(t, opCatalog, "RecordInventoryMovementTool")
+
+	forbiddenTypes := []enums.InventoryMovementType{
+		enums.InventoryMovementTypePurchase,
+		enums.InventoryMovementTypeAdjustment,
+		enums.InventoryMovementTypeSpoilage,
+		enums.InventoryMovementTypeTransfer,
+	}
+	for _, mt := range forbiddenTypes {
+		if _, err := inventory.RecordMovement(ctx, &team, &item, &operator, inventory.RecordMovementInput{
+			FarmID:       &farm.ID,
+			MovementType: mt,
+			Quantity:     numeric.FromInt(5),
+			MovementDate: &today,
+		}); !errors.Is(err, inventory.ErrForbidden) {
+			t.Fatalf("expected ErrForbidden for operator direct %s movement, got %v", mt, err)
+		}
+
+		_, out := aiToolsRunApprovedWrite(t, client, fake, moveTool, map[string]any{
+			"inventory_item_id": item.ID,
+			"movement_type":     mt.String(),
+			"quantity":          5,
+			"movement_date":     today.String(),
+			"farm_id":           farm.ID,
+		})
+		if out["error"] == nil {
+			t.Fatalf("expected operator AI tool to reject %s movement, got %#v", mt, out)
+		}
+	}
+
+	client.Refresh(&item)
+	if item.CurrentQuantity.Cmp(numeric.FromInt(100)) != 0 {
+		t.Fatalf("expected stock unchanged at 100, got %s", item.CurrentQuantity.String())
+	}
+	if count, err := model.Query[models.InventoryMovement]().WhereEq("inventory_item_id", item.ID).Count(ctx); err != nil || count != 0 {
+		t.Fatalf("expected 0 inventory movements after denied calls, got count=%d err=%v", count, err)
+	}
+
+	// Operator CAN record a usage movement.
+	if _, err := inventory.RecordMovement(ctx, &team, &item, &operator, inventory.RecordMovementInput{
+		FarmID:       &farm.ID,
+		MovementType: enums.InventoryMovementTypeUsage,
+		Quantity:     numeric.FromInt(5),
+		MovementDate: &today,
+	}); err != nil {
+		t.Fatalf("expected operator usage movement to succeed, got %v", err)
+	}
+	client.Refresh(&item)
+	if item.CurrentQuantity.Cmp(numeric.FromInt(95)) != 0 {
+		t.Fatalf("expected stock 95 after operator usage, got %s", item.CurrentQuantity.String())
+	}
+
+	// Owner CAN record a purchase movement.
+	if _, err := inventory.RecordMovement(ctx, &team, &item, &owner, inventory.RecordMovementInput{
+		FarmID:       &farm.ID,
+		MovementType: enums.InventoryMovementTypePurchase,
+		Quantity:     numeric.FromInt(10),
+		MovementDate: &today,
+	}); err != nil {
+		t.Fatalf("expected owner purchase movement to succeed, got %v", err)
+	}
+	client.Refresh(&item)
+	if item.CurrentQuantity.Cmp(numeric.FromInt(105)) != 0 {
+		t.Fatalf("expected stock 105 after owner purchase, got %s", item.CurrentQuantity.String())
 	}
 }

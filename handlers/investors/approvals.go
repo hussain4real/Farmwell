@@ -124,18 +124,9 @@ func StoreApprovalDecision(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	authorized := req.RequestType != enums.ApprovalRequestTypeFundingRelease.String() && canManage
-	if !authorized && req.InvestorAgreement != nil {
-		st := enums.InvestorAgreementStatus(req.InvestorAgreement.Status)
-		canPortal, pErr := policies.HasTeamPermission(r, user, team, enums.TeamPermissionViewInvestorPortal)
-		if pErr != nil {
-			return web.Fail(pErr)
-		}
-		if req.InvestorAgreement.InvestorID == user.ID &&
-			(st == enums.InvestorAgreementStatusActive || st == enums.InvestorAgreementStatusCompleted) &&
-			canPortal {
-			authorized = true
-		}
+	authorized, err := invact.CanDecideApprovalRequest(r, user, team, req)
+	if err != nil {
+		return web.Fail(err)
 	}
 	if !authorized {
 		return web.Abort(http.StatusForbidden)

@@ -15,6 +15,7 @@ import (
 	notifact "app/actions/notifications"
 	"app/enums"
 	"app/models"
+	"app/policies"
 )
 
 // OnApprovalRequestCreated is an optional callback hook wired by Wave 4 to trigger AI approval risk assessment.
@@ -284,6 +285,46 @@ func CreateApprovalRequest(ctx context.Context, input CreateApprovalRequestInput
 	return result, nil
 }
 
+// CanDecideApprovalRequest reports whether actor may decide req for team.
+// Non-funding-release requests permit manageApprovalRequests; funding releases are
+// restricted to the active or completed agreement's assigned investor with viewInvestorPortal.
+func CanDecideApprovalRequest(ctx context.Context, actor *models.User, team *models.Team, req models.ApprovalRequest) (bool, error) {
+	if actor == nil || team == nil {
+		return false, nil
+	}
+	if req.RequestType != enums.ApprovalRequestTypeFundingRelease.String() {
+		canManage, err := policies.HasTeamPermission(ctx, actor, team, enums.TeamPermissionManageApprovalRequests)
+		if err != nil || canManage {
+			return canManage, err
+		}
+	}
+	if req.InvestorAgreementID <= 0 {
+		return false, nil
+	}
+	agreement := req.InvestorAgreement
+	if agreement == nil {
+		loaded, err := model.Query[models.InvestorAgreement]().
+			WhereEq("team_id", team.ID).
+			WhereEq("id", req.InvestorAgreementID).
+			First(ctx)
+		if err != nil {
+			if isNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		agreement = &loaded
+	}
+	if agreement.InvestorID != actor.ID {
+		return false, nil
+	}
+	st := enums.InvestorAgreementStatus(agreement.Status)
+	if st != enums.InvestorAgreementStatusActive && st != enums.InvestorAgreementStatusCompleted {
+		return false, nil
+	}
+	return policies.HasTeamPermission(ctx, actor, team, enums.TeamPermissionViewInvestorPortal)
+}
+
 // DecideApprovalRequest mirrors App\Actions\Investors\DecideApprovalRequest.
 func DecideApprovalRequest(
 	ctx context.Context,
@@ -350,6 +391,14 @@ func DecideApprovalRequest(
 				return ErrNotFound
 			}
 			return err
+		}
+
+		authorized, authErr := CanDecideApprovalRequest(txCtx, &actor, &team, req)
+		if authErr != nil {
+			return authErr
+		}
+		if !authorized {
+			return ErrForbidden
 		}
 
 		currentStatus := enums.ApprovalRequestStatus(req.Status)

@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"go.laravel.com/web"
+
+	"app/models"
 )
 
 // TeamRoutePrefix is the internal ServeMux prefix used for team-scoped routes so
@@ -20,37 +22,6 @@ type originalTeamPathKey struct{}
 type originalTeamPath struct {
 	path    string
 	rawPath string
-}
-
-var reservedFirstSegments = map[string]bool{
-	"_t":                   true,
-	"api":                  true,
-	"app-version":          true,
-	"auth":                 true,
-	"broadcasting":         true,
-	"build":                true,
-	"confirm-password":     true,
-	"email":                true,
-	"forgot-password":      true,
-	"invitations":          true,
-	"login":                true,
-	"logout":               true,
-	"my-investments":       true,
-	"passkeys":             true,
-	"password":             true,
-	"platform":             true,
-	"privacy":              true,
-	"push-check":           true,
-	"register":             true,
-	"reset-password":       true,
-	"settings":             true,
-	"storage":              true,
-	"two-factor":           true,
-	"two-factor-challenge": true,
-	"up":                   true,
-	"user":                 true,
-	"verify-email":         true,
-	"webhooks":             true,
 }
 
 var teamSecondSegments = map[string]bool{
@@ -151,5 +122,5 @@ func shouldRewriteTeamPath(path string) bool {
 		return false
 	}
 
-	return !reservedFirstSegments[seg1] && teamSecondSegments[seg2]
+	return !models.IsReservedTeamRouteSegment(seg1) && teamSecondSegments[seg2]
 }

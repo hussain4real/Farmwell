@@ -18,10 +18,10 @@ import (
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	teamactions "app/actions/teams"
 	"app/enums"
 	"app/middleware"
 	"app/models"
-	"app/policies"
 	"app/services"
 )
 
@@ -181,32 +181,9 @@ func Register(r *web.Request) *web.Response {
 			return err
 		}
 
-		team := models.Team{
-			Name:       user.Name + "'s Team",
-			IsPersonal: true,
-		}
-		if err := model.Create(tx, &team); err != nil {
+		if _, err := teamactions.CreateTeam(tx, &user, user.Name+"'s Team", true, enums.WorkspacePlanStarter); err != nil {
 			return err
 		}
-
-		membership := models.Membership{
-			TeamID: team.ID,
-			UserID: user.ID,
-			Role:   enums.TeamRoleOwner.String(),
-		}
-		if err := model.Create(tx, &membership); err != nil {
-			return err
-		}
-
-		if err := policies.SyncMembershipRole(tx, &user, team.ID, enums.TeamRoleOwner.String()); err != nil {
-			return err
-		}
-
-		if err := model.Update(tx, &user, db.Values{"current_team_id": team.ID}); err != nil {
-			return err
-		}
-		teamID := team.ID
-		user.CurrentTeamID = &teamID
 
 		return nil
 	})

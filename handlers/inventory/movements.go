@@ -113,6 +113,9 @@ func StoreMovement(r *web.Request) *web.Response {
 		Notes:               form.Notes,
 		RecordAsExpense:     form.RecordAsExpense,
 	}); err != nil {
+		if errors.Is(err, invactions.ErrForbidden) {
+			return web.Abort(http.StatusForbidden)
+		}
 		if vErr, ok := errors.AsType[*invactions.ValidationError](err); ok {
 			return web.Invalid(vErr.Field, vErr.Message)
 		}

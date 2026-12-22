@@ -105,8 +105,47 @@ func (t *Team) Updating(ctx context.Context, values db.Values) error {
 	return nil
 }
 
+var reservedTeamRouteSegments = map[string]bool{
+	"_t":                   true,
+	"api":                  true,
+	"app-version":          true,
+	"auth":                 true,
+	"broadcasting":         true,
+	"build":                true,
+	"confirm-password":     true,
+	"email":                true,
+	"forgot-password":      true,
+	"invitations":          true,
+	"login":                true,
+	"logout":               true,
+	"my-investments":       true,
+	"passkeys":             true,
+	"password":             true,
+	"platform":             true,
+	"privacy":              true,
+	"push-check":           true,
+	"register":             true,
+	"reset-password":       true,
+	"settings":             true,
+	"storage":              true,
+	"two-factor":           true,
+	"two-factor-challenge": true,
+	"up":                   true,
+	"user":                 true,
+	"verify-email":         true,
+	"webhooks":             true,
+}
+
+// IsReservedTeamRouteSegment reports whether segment collides with a top-level non-team route prefix.
+func IsReservedTeamRouteSegment(segment string) bool {
+	return reservedTeamRouteSegments[strings.ToLower(strings.TrimSpace(segment))]
+}
+
 func generateUniqueTeamSlug(ctx context.Context, name string, excludeID int64) (string, error) {
-	base := slugifyTeamName(name)
+	base := SlugifyTeamName(name)
+	if IsReservedTeamRouteSegment(base) {
+		base += "-team"
+	}
 
 	query := db.Table("teams").WhereGroup(func(q *db.Query) *db.Query {
 		return q.Where("slug", "=", base).OrWhere("slug", "like", base+"-%")
@@ -146,7 +185,8 @@ func generateUniqueTeamSlug(ctx context.Context, name string, excludeID int64) (
 	return fmt.Sprintf("%s-%d", base, maxSuffix+1), nil
 }
 
-func slugifyTeamName(name string) string {
+// SlugifyTeamName converts a team name into an ASCII URL slug, defaulting to "team" when empty.
+func SlugifyTeamName(name string) string {
 	var b strings.Builder
 	prevDash := false
 

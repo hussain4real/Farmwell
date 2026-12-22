@@ -54,6 +54,7 @@ jobs:
           npm run test:client
           node --experimental-strip-types --test tests/summary-polling.test.mjs
           node --experimental-strip-types --test tests/summary-review-text.test.mjs
+          node --experimental-strip-types --test tests/report-download.test.mjs
           node --test tests/font-build.test.mjs
 
       - name: Vet and Build Go Application

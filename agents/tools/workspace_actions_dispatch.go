@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -1131,7 +1132,7 @@ func defaultActionDefinitions() []ActionDef {
 			},
 		},
 		{
-			Name: "RecordInventoryMovementTool", Label: "Record stock receipt, consumption, or adjustment and optionally record the related expense", Route: "inventory.movements.store",
+			Name: "RecordInventoryMovementTool", Label: "Record stock receipt, consumption, or adjustment and optionally record the related expense. Operators may only record usage movements; purchase, adjustment, spoilage, and transfer require manageFarmOperations", Route: "inventory.movements.store",
 			Abilities: []string{"manageFieldWork", "manageFarmOperations"}, Domains: []string{"inventory", "field_work"},
 			Fields: map[string]ActionField{
 				"inventory_item_id":    intField(true),
@@ -1147,6 +1148,14 @@ func defaultActionDefinitions() []ActionDef {
 				"record_as_expense":    boolField(false),
 			},
 			Execute: func(ctx context.Context, tc Context, args map[string]any) (map[string]any, error) {
+				movementType := enums.InventoryMovementType(argString(args, "movement_type"))
+				allowed, err := inventory.CanRecordMovementType(ctx, &tc.User, &tc.Team, movementType)
+				if err != nil {
+					return safeMapError("Unable to complete that action right now. Please try again."), nil
+				}
+				if !allowed {
+					return safeMapError("You do not have permission to record that inventory movement type. Operators may only record usage movements."), nil
+				}
 				item, ok, _ := teamModelByID[models.InventoryItem](ctx, tc.Team.ID, argInt64(args, "inventory_item_id"))
 				if !ok {
 					return safeMapError("The record is unavailable or you do not have permission."), nil
@@ -1168,7 +1177,7 @@ func defaultActionDefinitions() []ActionDef {
 				mv, err := inventory.RecordMovement(ctx, &tc.Team, &item, &tc.User, inventory.RecordMovementInput{
 					FarmID:              argInt64Ptr(args, "farm_id"),
 					ProductionCycleID:   argInt64Ptr(args, "production_cycle_id"),
-					MovementType:        enums.InventoryMovementType(argString(args, "movement_type")),
+					MovementType:        movementType,
 					AdjustmentDirection: argString(args, "adjustment_direction"),
 					Quantity:            *qty,
 					UnitCostMinor:       unitCost,
@@ -1178,6 +1187,9 @@ func defaultActionDefinitions() []ActionDef {
 					RecordAsExpense:     argBool(args, "record_as_expense"),
 				})
 				if err != nil {
+					if errors.Is(err, inventory.ErrForbidden) {
+						return safeMapError("You do not have permission to record that inventory movement type. Operators may only record usage movements."), nil
+					}
 					return safeMapError(err.Error()), nil
 				}
 				return savedResult(mv.ID, middleware.TeamPath(tc.Team.Slug, "/inventory")), nil
@@ -2013,6 +2025,9 @@ func defaultActionDefinitions() []ActionDef {
 					approvedMinor, argStringPtr(args, "decision_comment"), argStringPtr(args, "review_token"),
 				)
 				if err != nil {
+					if errors.Is(err, investors.ErrForbidden) {
+						return safeMapError("Funding release decisions can only be made by the assigned investor, or you do not have permission to decide this approval request."), nil
+					}
 					return safeMapError(err.Error()), nil
 				}
 				return savedResult(dec.ID, middleware.TeamPath(tc.Team.Slug, "/investors/approvals")), nil
@@ -2141,8 +2156,12 @@ func defaultActionDefinitions() []ActionDef {
 			Abilities: []string{"update"}, Domains: []string{"general"},
 			Fields: map[string]ActionField{"name": strField(true)},
 			Execute: func(ctx context.Context, tc Context, args map[string]any) (map[string]any, error) {
+				name := argString(args, "name")
+				if teams.IsReservedTeamName(name) {
+					return safeMapError("This team name is reserved and cannot be used."), nil
+				}
 				oldSlug := tc.Team.Slug
-				updated, err := teams.UpdateTeam(ctx, &tc.Team, argString(args, "name"))
+				updated, err := teams.UpdateTeam(ctx, &tc.Team, name)
 				if err != nil {
 					return safeMapError(err.Error()), nil
 				}

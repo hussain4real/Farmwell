@@ -31,6 +31,21 @@ type RecordMovementInput struct {
 	RecordAsExpense     bool
 }
 
+// CanRecordMovementType reports whether actor is allowed to record movementType for team.
+// Usage movements permit manageFieldWork; all other types require manageFarmOperations.
+func CanRecordMovementType(ctx context.Context, actor *models.User, team *models.Team, movementType enums.InventoryMovementType) (bool, error) {
+	if actor == nil || team == nil {
+		return false, nil
+	}
+	if movementType == enums.InventoryMovementTypeUsage {
+		canField, err := policies.HasTeamPermission(ctx, actor, team, enums.TeamPermissionManageFieldWork)
+		if err != nil || canField {
+			return canField, err
+		}
+	}
+	return policies.HasTeamPermission(ctx, actor, team, enums.TeamPermissionManageFarmOperations)
+}
+
 // RecordMovement mirrors App\Actions\Inventory\RecordInventoryMovement inside a transaction
 // with LockForUpdate balance validation, optional purchase expense creation, and audit logging.
 func RecordMovement(ctx context.Context, team *models.Team, item *models.InventoryItem, actor *models.User, input RecordMovementInput) (models.InventoryMovement, error) {
@@ -43,9 +58,16 @@ func RecordMovement(ctx context.Context, team *models.Team, item *models.Invento
 			Message: "The selected movement type is invalid.",
 		}
 	}
+	allowed, err := CanRecordMovementType(ctx, actor, team, input.MovementType)
+	if err != nil {
+		return models.InventoryMovement{}, err
+	}
+	if !allowed {
+		return models.InventoryMovement{}, ErrForbidden
+	}
 
 	var movement models.InventoryMovement
-	err := db.Transaction(ctx, func(tx context.Context) error {
+	err = db.Transaction(ctx, func(tx context.Context) error {
 		lockedItem, err := model.Query[models.InventoryItem]().
 			WhereEq("team_id", team.ID).
 			WhereEq("id", item.ID).

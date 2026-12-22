@@ -16,6 +16,9 @@ import (
 	"app/support"
 )
 
+// ErrForbidden indicates the actor lacks permission for the requested inventory movement type.
+var ErrForbidden = errors.New("forbidden")
+
 // ValidationError reports a field-level domain validation failure (e.g. insufficient stock).
 type ValidationError struct {
 	Field   string

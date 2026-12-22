@@ -88,15 +88,27 @@ func RegisterReservedRoutePrefixes(prefixes ...string) {
 	}
 }
 
-// IsReservedTeamName reports whether name matches a reserved word or route prefix.
+// IsReservedTeamName reports whether name or its generated slug matches a reserved word or route prefix.
 func IsReservedTeamName(name string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(name))
-	if _, ok := staticReservedTeamNames[normalized]; ok {
+	if isReservedTeamToken(normalized) {
+		return true
+	}
+
+	slug := models.SlugifyTeamName(name)
+	return slug != normalized && isReservedTeamToken(slug)
+}
+
+func isReservedTeamToken(token string) bool {
+	if models.IsReservedTeamRouteSegment(token) {
+		return true
+	}
+	if _, ok := staticReservedTeamNames[token]; ok {
 		return true
 	}
 
 	reservedPrefixesMu.RLock()
-	_, ok := reservedPrefixes[normalized]
+	_, ok := reservedPrefixes[token]
 	reservedPrefixesMu.RUnlock()
 	return ok
 }
