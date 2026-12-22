@@ -1,9 +1,9 @@
 package teams
 
 import (
+	"errors"
 	"net/http"
 	"regexp"
-	"strings"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/validation"
@@ -60,40 +60,14 @@ func UpdateSetting(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	if settingGroup == teamactions.InvestorModeSettingGroup &&
-		settingKey == teamactions.InvestorModeSettingKey &&
-		isTruthy(form.Value["enabled"]) {
-		plan, err := teamactions.ResolveWorkspacePlan(r, team)
-		if err != nil {
-			return web.Fail(err)
-		}
-		if !plan.AllowsInvestorMode() {
-			return web.Invalid("value", "Investor Transparency Mode requires the Investor / Pilot plan.")
-		}
-	}
-
 	if _, err := teamactions.UpdateTeamSetting(r, team, user, settingGroup, settingKey, form.Value, form.Reason); err != nil {
+		var vErr *teamactions.ValidationError
+		if errors.As(err, &vErr) {
+			return web.Invalid(vErr.Field, vErr.Message)
+		}
 		return web.Fail(err)
 	}
 
 	support.SuccessToast("Team setting updated.").Flash(r)
 	return web.RedirectRoute("teams.edit", team)
-}
-
-func isTruthy(v any) bool {
-	switch val := v.(type) {
-	case bool:
-		return val
-	case string:
-		s := strings.ToLower(strings.TrimSpace(val))
-		return s != "" && s != "0" && s != "false" && s != "off" && s != "no"
-	case int:
-		return val != 0
-	case int64:
-		return val != 0
-	case float64:
-		return val != 0
-	default:
-		return false
-	}
 }

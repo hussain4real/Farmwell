@@ -1826,6 +1826,13 @@ func defaultActionDefinitions() []ActionDef {
 				"signed_at":                        dateField(false),
 			},
 			Execute: func(ctx context.Context, tc Context, args map[string]any) (map[string]any, error) {
+				plan, err := teams.ResolveWorkspacePlan(ctx, &models.Team{ID: tc.Team.ID})
+				if err != nil {
+					return safeMapError("Unable to verify workspace plan right now. Please try again."), nil
+				}
+				if !plan.AllowsInvestorMode() {
+					return safeMapError("Investor agreements require the Investor / Pilot plan."), nil
+				}
 				if _, ok, _ := teamModelByID[models.Farm](ctx, tc.Team.ID, argInt64(args, "farm_id")); !ok {
 					return safeMapError("The record is unavailable or you do not have permission."), nil
 				}
@@ -1864,6 +1871,9 @@ func defaultActionDefinitions() []ActionDef {
 					SignedAt:                      signed,
 				}, nil, nil)
 				if err != nil {
+					if errors.Is(err, investors.ErrForbidden) {
+						return safeMapError("Investor agreements require the Investor / Pilot plan."), nil
+					}
 					return safeMapError(err.Error()), nil
 				}
 				return savedResult(ag.ID, middleware.TeamPath(tc.Team.Slug, "/investors")), nil
@@ -2184,21 +2194,27 @@ func defaultActionDefinitions() []ActionDef {
 				if !teams.EnsureTeamRoleAssignable(role) {
 					return safeMapError("Please choose a valid assignable team role."), nil
 				}
+				if role == enums.TeamRoleInvestor {
+					plan, err := teams.ResolveWorkspacePlan(ctx, &models.Team{ID: tc.Team.ID})
+					if err != nil {
+						return safeMapError("Unable to verify workspace plan right now. Please try again."), nil
+					}
+					if !plan.AllowsInvestorMode() {
+						return safeMapError("Inviting investors requires the Investor / Pilot plan."), nil
+					}
+				}
 				email := argStringPtr(args, "email")
 				phone := argStringPtr(args, "phone")
-				if email == nil && phone == nil {
-					return safeMapError("Either email or phone is required."), nil
-				}
-				expiresAt := time.Now().UTC().Add(7 * 24 * time.Hour)
-				inv := models.TeamInvitation{
-					TeamID:    tc.Team.ID,
-					InvitedBy: tc.User.ID,
-					Email:     email,
-					Phone:     phone,
-					Role:      role.String(),
-					ExpiresAt: &expiresAt,
-				}
-				if err := model.Create(ctx, &inv); err != nil {
+				inv, err := teams.CreateTeamInvitation(ctx, &tc.Team, &tc.User, teams.CreateInvitationInput{
+					Email: email,
+					Phone: phone,
+					Role:  role,
+				})
+				if err != nil {
+					var vErr *teams.ValidationError
+					if errors.As(err, &vErr) {
+						return safeMapError(vErr.Message), nil
+					}
 					return safeMapError(err.Error()), nil
 				}
 				return savedResult(inv.Code, "/settings/teams/"+tc.Team.Slug), nil
@@ -2237,6 +2253,15 @@ func defaultActionDefinitions() []ActionDef {
 				}
 				if member.Role == enums.TeamRoleOwner.String() {
 					return safeMapError("The workspace owner's role cannot be changed here."), nil
+				}
+				if role == enums.TeamRoleInvestor && member.Role != enums.TeamRoleInvestor.String() {
+					plan, err := teams.ResolveWorkspacePlan(ctx, &models.Team{ID: tc.Team.ID})
+					if err != nil {
+						return safeMapError("Unable to verify workspace plan right now. Please try again."), nil
+					}
+					if !plan.AllowsInvestorMode() {
+						return safeMapError("Assigning the investor role requires the Investor / Pilot plan."), nil
+					}
 				}
 				if err := model.Update(ctx, &member, map[string]any{"role": role.String()}); err != nil {
 					return safeMapError(err.Error()), nil
@@ -2294,7 +2319,21 @@ func defaultActionDefinitions() []ActionDef {
 			},
 			Execute: func(ctx context.Context, tc Context, args map[string]any) (map[string]any, error) {
 				val, _ := args["value"].(map[string]any)
-				if _, err := teams.UpdateTeamSetting(ctx, &tc.Team, &tc.User, teams.InvestorModeSettingGroup, teams.InvestorModeSettingKey, map[string]any{"enabled": argBool(val, "enabled")}, argStringPtr(args, "reason")); err != nil {
+				enabled := argBool(val, "enabled")
+				if enabled {
+					plan, err := teams.ResolveWorkspacePlan(ctx, &models.Team{ID: tc.Team.ID})
+					if err != nil {
+						return safeMapError("Unable to verify workspace plan right now. Please try again."), nil
+					}
+					if !plan.AllowsInvestorMode() {
+						return safeMapError("Investor Transparency Mode requires the Investor / Pilot plan."), nil
+					}
+				}
+				if _, err := teams.UpdateTeamSetting(ctx, &tc.Team, &tc.User, teams.InvestorModeSettingGroup, teams.InvestorModeSettingKey, map[string]any{"enabled": enabled}, argStringPtr(args, "reason")); err != nil {
+					var vErr *teams.ValidationError
+					if errors.As(err, &vErr) {
+						return safeMapError(vErr.Message), nil
+					}
 					return safeMapError(err.Error()), nil
 				}
 				return savedResult("investor_mode", "/settings/teams/"+tc.Team.Slug), nil

@@ -64,6 +64,15 @@ func UpdateMember(r *web.Request) *web.Response {
 
 	oldRole := membership.Role
 	newRole := enums.TeamRole(form.Role)
+	if newRole == enums.TeamRoleInvestor && oldRole != enums.TeamRoleInvestor.String() {
+		plan, err := teamactions.ResolveWorkspacePlan(r, &models.Team{ID: team.ID})
+		if err != nil {
+			return web.Fail(err)
+		}
+		if !plan.AllowsInvestorMode() {
+			return web.Invalid("role", "Assigning the investor role requires the Investor / Pilot plan.")
+		}
+	}
 
 	if err := model.Update(r, &membership, db.Values{"role": newRole.String()}); err != nil {
 		return web.Fail(err)

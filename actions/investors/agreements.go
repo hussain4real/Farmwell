@@ -70,6 +70,14 @@ func CreateInvestorAgreement(
 	document *multipart.FileHeader,
 	caption *string,
 ) (models.InvestorAgreement, error) {
+	plan, err := teams.ResolveWorkspacePlan(ctx, &models.Team{ID: team.ID})
+	if err != nil {
+		return models.InvestorAgreement{}, err
+	}
+	if !plan.AllowsInvestorMode() {
+		return models.InvestorAgreement{}, ErrForbidden
+	}
+
 	if document != nil {
 		if err := media.ValidateAgreementDocument("agreement_document", document); err != nil {
 			var vErr *media.ValidationError
@@ -100,7 +108,27 @@ func CreateInvestorAgreement(
 	}
 
 	var result models.InvestorAgreement
-	err := db.Transaction(ctx, func(txCtx context.Context) error {
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
+		txPlan, err := teams.ResolveWorkspacePlan(txCtx, &models.Team{ID: team.ID})
+		if err != nil {
+			return err
+		}
+		if !txPlan.AllowsInvestorMode() {
+			return ErrForbidden
+		}
+
+		investorExists, err := db.Table("team_members").
+			WhereEq("team_id", team.ID).
+			WhereEq("user_id", input.InvestorID).
+			WhereEq("role", enums.TeamRoleInvestor.String()).
+			Exists(txCtx)
+		if err != nil {
+			return err
+		}
+		if !investorExists {
+			return NewValidationError("investor_id", "The selected investor must be an investor member of this workspace.")
+		}
+
 		actorID := actor.ID
 		agreement := models.InvestorAgreement{
 			TeamID:                        team.ID,

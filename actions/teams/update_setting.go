@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 
 	"go.laravel.com/db"
 	"go.laravel.com/model"
@@ -26,6 +27,18 @@ func UpdateTeamSetting(
 	var result models.TeamSetting
 
 	err := db.Transaction(ctx, func(tx context.Context) error {
+		if settingGroup == InvestorModeSettingGroup &&
+			settingKey == InvestorModeSettingKey &&
+			isTruthySettingValue(value["enabled"]) {
+			plan, err := ResolveWorkspacePlan(tx, &models.Team{ID: team.ID})
+			if err != nil {
+				return err
+			}
+			if !plan.AllowsInvestorMode() {
+				return NewValidationError("value", "Investor Transparency Mode requires the Investor / Pilot plan.")
+			}
+		}
+
 		existing, err := model.Query[models.TeamSetting]().
 			WhereEq("team_id", team.ID).
 			WhereEq("setting_group", settingGroup).
@@ -118,4 +131,22 @@ func jsonMapsEqual(a, b map[string]any) bool {
 		return reflect.DeepEqual(a, b)
 	}
 	return string(ab) == string(bb)
+}
+
+func isTruthySettingValue(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		s := strings.ToLower(strings.TrimSpace(val))
+		return s != "" && s != "0" && s != "false" && s != "off" && s != "no"
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	case float64:
+		return val != 0
+	default:
+		return false
+	}
 }

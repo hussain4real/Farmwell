@@ -9,8 +9,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	medialibrary "github.com/spatie/laravel-medialibrary-go"
 	"go.laravel.com/ai"
@@ -900,5 +902,210 @@ func TestPR211EnforcesInvestorApprovalWhenSavingFundingPhases(t *testing.T) {
 	})
 	if draftOut["error"] != nil {
 		t.Fatalf("expected unlinked draft phase to succeed, got %#v", draftOut)
+	}
+}
+
+func TestPR211EnforcesInvestorPlanGatesInAssistantAndActions(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	fake := aitest.New(client).PreventStrayPrompts()
+
+	owner := client.Create(factories.User)
+	proTeam := client.Find[models.Team](*owner.CurrentTeamID)
+	aiToolsSetPlan(t, client, proTeam, enums.WorkspacePlanPro)
+
+	member := client.Create(factories.User)
+	aiToolsAttachMember(t, client, proTeam, member, enums.TeamRoleMember)
+	if err := teamactions.SyncMembership(ctx, &member, &proTeam, enums.TeamRoleMember); err != nil {
+		t.Fatalf("sync member role: %v", err)
+	}
+
+	inviteeEmail := "pro-investor-blocked@example.com"
+	invitee := client.Create(factories.User, func(u *models.User) {
+		u.Email = &inviteeEmail
+	})
+
+	farm := client.Create(factories.Farm, func(f *models.Farm) {
+		f.TeamID = proTeam.ID
+	})
+
+	proCatalog, err := tools.NewWorkspaceToolCatalog().For(ctx, proTeam, owner, []string{"general", "investors"}, false)
+	if err != nil {
+		t.Fatalf("pro catalog: %v", err)
+	}
+	createAgreementTool := pr211FindTool(t, proCatalog, "CreateInvestorAgreementTool")
+	inviteTool := pr211FindTool(t, proCatalog, "InviteWorkspaceMemberTool")
+	updateRoleTool := pr211FindTool(t, proCatalog, "UpdateWorkspaceMemberRoleTool")
+	transparencyTool := pr211FindTool(t, proCatalog, "UpdateInvestorTransparencyTool")
+
+	// Pro plan rejects CreateInvestorAgreementTool and direct CreateInvestorAgreement.
+	_, agOut := aiToolsRunApprovedWrite(t, client, fake, createAgreementTool, map[string]any{
+		"investor_id":                      invitee.ID,
+		"farm_id":                          farm.ID,
+		"title":                            "Blocked Pro Agreement",
+		"amount_committed":                 "10000.00",
+		"investor_profit_share_percentage": 40,
+		"farm_profit_share_percentage":     60,
+	})
+	if agOut["error"] == nil {
+		t.Fatalf("expected CreateInvestorAgreementTool rejected on Pro plan, got %#v", agOut)
+	}
+	if _, err := investors.CreateInvestorAgreement(ctx, proTeam, owner, investors.CreateAgreementInput{
+		InvestorID:                    invitee.ID,
+		FarmID:                        farm.ID,
+		Title:                         "Blocked Direct Agreement",
+		AmountCommittedMinor:          1_000_000,
+		InvestorProfitSharePercentage: 40,
+		FarmProfitSharePercentage:     60,
+		Currency:                      "NGN",
+	}, nil, nil); !errors.Is(err, investors.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden from CreateInvestorAgreement on Pro plan, got %v", err)
+	}
+
+	// Pro plan rejects InviteWorkspaceMemberTool and direct CreateTeamInvitation for investor role.
+	_, invOut := aiToolsRunApprovedWrite(t, client, fake, inviteTool, map[string]any{
+		"email": inviteeEmail,
+		"role":  enums.TeamRoleInvestor.String(),
+	})
+	if invOut["error"] == nil {
+		t.Fatalf("expected InviteWorkspaceMemberTool rejected for investor on Pro plan, got %#v", invOut)
+	}
+	if _, err := teamactions.CreateTeamInvitation(ctx, &proTeam, &owner, teamactions.CreateInvitationInput{
+		Email: &inviteeEmail,
+		Role:  enums.TeamRoleInvestor,
+	}); err == nil {
+		t.Fatal("expected direct CreateTeamInvitation rejected for investor on Pro plan")
+	}
+
+	// Pro plan still allows inviting a regular member through the assistant tool.
+	_, memberInvOut := aiToolsRunApprovedWrite(t, client, fake, inviteTool, map[string]any{
+		"email": "pro-member-ok@example.com",
+		"role":  enums.TeamRoleMember.String(),
+	})
+	if memberInvOut["error"] != nil {
+		t.Fatalf("expected InviteWorkspaceMemberTool allowed for member on Pro plan, got %#v", memberInvOut)
+	}
+
+	// Pre-existing investor invitation cannot be accepted after downgrade / on Pro plan.
+	preInv := client.Create(
+		factories.TeamInvitation.For(proTeam).For(owner, "inviter").State(factories.ExpiresIn(24*time.Hour)),
+		func(i *models.TeamInvitation) {
+			i.Email = &inviteeEmail
+			i.Role = enums.TeamRoleInvestor.String()
+		},
+	)
+	if err := teamactions.AcceptTeamInvitation(ctx, &preInv, &invitee); err == nil {
+		t.Fatal("expected AcceptTeamInvitation rejected for investor invitation on Pro plan")
+	}
+	client.ActingAs(&invitee).WithoutRedirects().
+		Get("/invitations/" + preInv.Code + "/accept").
+		AssertInvalid("invitation")
+
+	// Pro plan rejects promoting an existing member to investor via tool or HTTP.
+	_, roleOut := aiToolsRunApprovedWrite(t, client, fake, updateRoleTool, map[string]any{
+		"member_id": member.ID,
+		"role":      enums.TeamRoleInvestor.String(),
+	})
+	if roleOut["error"] == nil {
+		t.Fatalf("expected UpdateWorkspaceMemberRoleTool rejected for investor on Pro plan, got %#v", roleOut)
+	}
+	client.ActingAs(&owner).WithoutRedirects().
+		Patch("/settings/teams/"+proTeam.Slug+"/members/"+strconv.FormatInt(member.ID, 10), url.Values{
+			"role": {enums.TeamRoleInvestor.String()},
+		}).
+		AssertInvalid("role")
+
+	// Pro plan rejects enabling investor_mode via tool or direct action.
+	_, transOut := aiToolsRunApprovedWrite(t, client, fake, transparencyTool, map[string]any{
+		"value": map[string]any{"enabled": true},
+	})
+	if transOut["error"] == nil {
+		t.Fatalf("expected UpdateInvestorTransparencyTool rejected on Pro plan, got %#v", transOut)
+	}
+	if _, err := teamactions.UpdateTeamSetting(ctx, &proTeam, &owner, teamactions.InvestorModeSettingGroup, teamactions.InvestorModeSettingKey, map[string]any{"enabled": true}, nil); err == nil {
+		t.Fatal("expected UpdateTeamSetting rejected when enabling investor_mode on Pro plan")
+	}
+
+	if count, err := model.Query[models.InvestorAgreement]().WhereEq("team_id", proTeam.ID).Count(ctx); err != nil || count != 0 {
+		t.Fatalf("expected 0 agreements on Pro plan, got count=%d err=%v", count, err)
+	}
+	if count, err := model.Query[models.Membership]().WhereEq("team_id", proTeam.ID).WhereEq("role", enums.TeamRoleInvestor.String()).Count(ctx); err != nil || count != 0 {
+		t.Fatalf("expected 0 investor memberships on Pro plan, got count=%d err=%v", count, err)
+	}
+	if mode, err := teamactions.ResolveInvestorMode(ctx, &proTeam); err != nil || mode {
+		t.Fatalf("expected investor_mode false on Pro plan, got mode=%v err=%v", mode, err)
+	}
+
+	// Downgrade after building catalog must also be blocked (fresh DB plan check, ignoring stale Settings).
+	invOwner := client.Create(factories.User)
+	invTeam := client.Find[models.Team](*invOwner.CurrentTeamID)
+	aiToolsSetPlan(t, client, invTeam, enums.WorkspacePlanInvestor)
+	invUser := client.Create(factories.User)
+	aiToolsAttachMember(t, client, invTeam, invUser, enums.TeamRoleInvestor)
+	if err := teamactions.SyncMembership(ctx, &invUser, &invTeam, enums.TeamRoleInvestor); err != nil {
+		t.Fatalf("sync investor role: %v", err)
+	}
+	invFarm := client.Create(factories.Farm, func(f *models.Farm) {
+		f.TeamID = invTeam.ID
+	})
+	// Preload Settings on invTeam while on Investor plan to simulate stale cached Settings.
+	staleTeam, err := model.Query[models.Team]().With("settings").WhereEq("id", invTeam.ID).First(ctx)
+	if err != nil {
+		t.Fatalf("load stale team: %v", err)
+	}
+	staleCatalog, err := tools.NewWorkspaceToolCatalog().For(ctx, staleTeam, invOwner, []string{"general", "investors"}, false)
+	if err != nil {
+		t.Fatalf("stale catalog: %v", err)
+	}
+	staleCreateAgreement := pr211FindTool(t, staleCatalog, "CreateInvestorAgreementTool")
+	staleInvite := pr211FindTool(t, staleCatalog, "InviteWorkspaceMemberTool")
+
+	// Downgrade DB plan to Pro without refreshing staleTeam.
+	aiToolsSetPlan(t, client, invTeam, enums.WorkspacePlanPro)
+	_, downgradeAgOut := aiToolsRunApprovedWrite(t, client, fake, staleCreateAgreement, map[string]any{
+		"investor_id":                      invUser.ID,
+		"farm_id":                          invFarm.ID,
+		"title":                            "Post-Downgrade Blocked",
+		"amount_committed":                 "10000.00",
+		"investor_profit_share_percentage": 40,
+		"farm_profit_share_percentage":     60,
+	})
+	if downgradeAgOut["error"] == nil {
+		t.Fatalf("expected post-downgrade CreateInvestorAgreementTool rejected, got %#v", downgradeAgOut)
+	}
+	_, downgradeInvOut := aiToolsRunApprovedWrite(t, client, fake, staleInvite, map[string]any{
+		"email": "post-downgrade-investor@example.com",
+		"role":  enums.TeamRoleInvestor.String(),
+	})
+	if downgradeInvOut["error"] == nil {
+		t.Fatalf("expected post-downgrade InviteWorkspaceMemberTool rejected, got %#v", downgradeInvOut)
+	}
+
+	// Investor plan allows creating agreements, inviting investors, and enabling transparency mode.
+	aiToolsSetPlan(t, client, invTeam, enums.WorkspacePlanInvestor)
+	_, okAgOut := aiToolsRunApprovedWrite(t, client, fake, staleCreateAgreement, map[string]any{
+		"investor_id":                      invUser.ID,
+		"farm_id":                          invFarm.ID,
+		"title":                            "Pilot Agreement",
+		"amount_committed":                 "10000.00",
+		"investor_profit_share_percentage": 40,
+		"farm_profit_share_percentage":     60,
+	})
+	if okAgOut["error"] != nil {
+		t.Fatalf("expected CreateInvestorAgreementTool allowed on Investor plan, got %#v", okAgOut)
+	}
+	_, okInvOut := aiToolsRunApprovedWrite(t, client, fake, staleInvite, map[string]any{
+		"email": "investor-allowed@example.com",
+		"role":  enums.TeamRoleInvestor.String(),
+	})
+	if okInvOut["error"] != nil {
+		t.Fatalf("expected InviteWorkspaceMemberTool allowed for investor on Investor plan, got %#v", okInvOut)
+	}
+	invTransTool := pr211FindTool(t, staleCatalog, "UpdateInvestorTransparencyTool")
+	_, okTransOut := aiToolsRunApprovedWrite(t, client, fake, invTransTool, map[string]any{
+		"value": map[string]any{"enabled": true},
+	})
+	if okTransOut["error"] != nil {
+		t.Fatalf("expected UpdateInvestorTransparencyTool allowed on Investor plan, got %#v", okTransOut)
 	}
 }

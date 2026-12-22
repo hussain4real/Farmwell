@@ -27,6 +27,16 @@ func AcceptTeamInvitation(ctx context.Context, invitation *models.TeamInvitation
 			invitation.Team = team
 		}
 
+		if enums.TeamRole(invitation.Role) == enums.TeamRoleInvestor {
+			plan, err := ResolveWorkspacePlan(tx, &models.Team{ID: team.ID})
+			if err != nil {
+				return err
+			}
+			if !plan.AllowsInvestorMode() {
+				return NewValidationError("invitation", "Accepting an investor invitation requires the Investor / Pilot plan.")
+			}
+		}
+
 		membership, _, err := model.FirstOrCreate[models.Membership](
 			tx,
 			db.Values{

@@ -1,9 +1,9 @@
 package teams
 
 import (
+	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/date"
@@ -54,7 +54,6 @@ func StoreInvitation(r *web.Request) *web.Response {
 	}
 
 	hasPhone := form.Phone != nil && strings.TrimSpace(*form.Phone) != ""
-	hasEmail := form.Email != nil && strings.TrimSpace(*form.Email) != ""
 	svc := services.From(r)
 	phoneEnabled := svc.Infobip.Enabled()
 
@@ -93,51 +92,16 @@ func StoreInvitation(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	plan, err := teamactions.ResolveWorkspacePlan(r, team)
+	invitation, err := teamactions.CreateTeamInvitation(r, team, user, teamactions.CreateInvitationInput{
+		Email: form.Email,
+		Phone: form.Phone,
+		Role:  enums.TeamRole(form.Role),
+	})
 	if err != nil {
-		return web.Fail(err)
-	}
-
-	if hasPhone && !plan.AllowsPhoneInvitations() {
-		return web.Invalid("phone", "SMS phone invitations require the Pro Farm or Investor plan.")
-	}
-
-	if form.Role == enums.TeamRoleInvestor.String() && !plan.AllowsInvestorMode() {
-		return web.Invalid("role", "Inviting investors requires the Investor / Pilot plan.")
-	}
-
-	canAdd, err := teamactions.CanAddMember(r, team)
-	if err != nil {
-		return web.Fail(err)
-	}
-	if !canAdd {
-		field := "email"
-		if hasPhone {
-			field = "phone"
+		var vErr *teamactions.ValidationError
+		if errors.As(err, &vErr) {
+			return web.Invalid(vErr.Field, vErr.Message)
 		}
-		return web.Invalid(field, "Your Starter plan includes up to 2 team members. Upgrade to Pro Farm to invite more workers.")
-	}
-
-	var emailPtr, phonePtr *string
-	if hasEmail {
-		e := strings.ToLower(strings.TrimSpace(*form.Email))
-		emailPtr = &e
-	}
-	if hasPhone {
-		p := strings.TrimSpace(*form.Phone)
-		phonePtr = &p
-	}
-
-	expiresAt := date.Now(r).UTC().Add(72 * time.Hour)
-	invitation := models.TeamInvitation{
-		TeamID:    team.ID,
-		Email:     emailPtr,
-		Phone:     phonePtr,
-		Role:      form.Role,
-		InvitedBy: user.ID,
-		ExpiresAt: &expiresAt,
-	}
-	if err := model.Create(r, &invitation); err != nil {
 		return web.Fail(err)
 	}
 
@@ -202,6 +166,10 @@ func AcceptInvitation(r *web.Request) *web.Response {
 	}
 
 	if err := teamactions.AcceptTeamInvitation(r, &invitation, user); err != nil {
+		var vErr *teamactions.ValidationError
+		if errors.As(err, &vErr) {
+			return web.Invalid(vErr.Field, vErr.Message)
+		}
 		return web.Fail(err)
 	}
 

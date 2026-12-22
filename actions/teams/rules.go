@@ -222,3 +222,25 @@ func ValidateTeamInvitation(invitation *models.TeamInvitation, user *models.User
 func EnsureTeamRoleAssignable(role enums.TeamRole) bool {
 	return role.Valid() && role != enums.TeamRoleOwner
 }
+
+// ValidationError carries a field-scoped validation message for team actions.
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+// NewValidationError builds a field-scoped team action validation error.
+func NewValidationError(field, message string) *ValidationError {
+	return &ValidationError{Field: field, Message: message}
+}
+
+func (e *ValidationError) Error() string {
+	return e.Message
+}
+
+// ToValidationErrors converts the error to validation.Errors for HTTP responses.
+func (e *ValidationError) ToValidationErrors() validation.Errors {
+	var errs validation.Errors
+	errs.Add(e.Field, e.Message)
+	return errs
+}
