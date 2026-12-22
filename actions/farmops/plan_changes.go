@@ -49,6 +49,10 @@ func RecordProductionPlanChange(ctx context.Context, team models.Team, cycle mod
 			return err
 		}
 
+		if err := requireOptionalAgreementInFarm(txCtx, team.ID, locked.FarmID, &locked.ID, int64PtrVal(input.InvestorAgreementID), "investor_agreement_id"); err != nil {
+			return err
+		}
+
 		nextVersion := locked.PlanVersion + 1
 		oldValues := cloneMap(input.OldValues)
 		oldValues["plan_version"] = locked.PlanVersion

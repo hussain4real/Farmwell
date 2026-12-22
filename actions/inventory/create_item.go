@@ -42,6 +42,19 @@ func CreateItem(ctx context.Context, team *models.Team, actor *models.User, inpu
 
 	var item models.InventoryItem
 	err := db.Transaction(ctx, func(tx context.Context) error {
+		if input.FarmID != nil {
+			if *input.FarmID <= 0 {
+				return &ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+			}
+			exists, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", *input.FarmID).Exists(tx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return &ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+			}
+		}
+
 		currency := input.Currency
 		if currency == "" {
 			var err error

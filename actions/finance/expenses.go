@@ -86,6 +86,87 @@ func checkExpenseCorrectable(ctx context.Context, expense models.Expense) (bool,
 // RecordExpense mirrors App\Actions\Finance\RecordExpense inside a transaction.
 func RecordExpense(ctx context.Context, team models.Team, actor models.User, input RecordExpenseInput) (models.Expense, error) {
 	return db.TransactionValue(ctx, func(tx context.Context) (models.Expense, error) {
+		if input.FarmID <= 0 {
+			return models.Expense{}, NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if ok, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", input.FarmID).Exists(tx); err != nil {
+			return models.Expense{}, err
+		} else if !ok {
+			return models.Expense{}, NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if input.ExpenseCategoryID <= 0 {
+			return models.Expense{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+		}
+		if ok, err := db.Table("expense_categories").WhereEq("team_id", team.ID).WhereEq("id", input.ExpenseCategoryID).Exists(tx); err != nil {
+			return models.Expense{}, err
+		} else if !ok {
+			return models.Expense{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return models.Expense{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(tx); err != nil {
+				return models.Expense{}, err
+			} else if !ok {
+				return models.Expense{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+		}
+		if input.BudgetID != nil {
+			if *input.BudgetID <= 0 {
+				return models.Expense{}, NewValidationError("budget_id", "The selected budget is invalid.")
+			}
+			if ok, err := db.Table("budgets").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.BudgetID).Exists(tx); err != nil {
+				return models.Expense{}, err
+			} else if !ok {
+				return models.Expense{}, NewValidationError("budget_id", "The selected budget is invalid.")
+			}
+		}
+		if input.BudgetLineID != nil {
+			if *input.BudgetLineID <= 0 {
+				return models.Expense{}, NewValidationError("budget_line_id", "The selected budget line is invalid.")
+			}
+			q := db.Table("budget_lines").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.BudgetLineID)
+			if input.BudgetID != nil {
+				q = q.WhereEq("budget_id", *input.BudgetID)
+			}
+			if ok, err := q.Exists(tx); err != nil {
+				return models.Expense{}, err
+			} else if !ok {
+				return models.Expense{}, NewValidationError("budget_line_id", "The selected budget line is invalid.")
+			}
+		}
+		if input.FundingPhaseID != nil {
+			if *input.FundingPhaseID <= 0 {
+				return models.Expense{}, NewValidationError("funding_phase_id", "The selected funding phase is invalid.")
+			}
+			if ok, err := db.Table("funding_phases").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.FundingPhaseID).Exists(tx); err != nil {
+				return models.Expense{}, err
+			} else if !ok {
+				return models.Expense{}, NewValidationError("funding_phase_id", "The selected funding phase is invalid.")
+			}
+		}
+		if input.InvestorAgreementID != nil {
+			if *input.InvestorAgreementID <= 0 {
+				return models.Expense{}, NewValidationError("investor_agreement_id", "The selected investor agreement is invalid.")
+			}
+			if ok, err := db.Table("investor_agreements").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.InvestorAgreementID).Exists(tx); err != nil {
+				return models.Expense{}, err
+			} else if !ok {
+				return models.Expense{}, NewValidationError("investor_agreement_id", "The selected investor agreement is invalid.")
+			}
+		}
+		if input.FarmActivityID != nil {
+			if *input.FarmActivityID <= 0 {
+				return models.Expense{}, NewValidationError("farm_activity_id", "The selected farm activity is invalid.")
+			}
+			if ok, err := db.Table("farm_activities").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.FarmActivityID).Exists(tx); err != nil {
+				return models.Expense{}, err
+			} else if !ok {
+				return models.Expense{}, NewValidationError("farm_activity_id", "The selected farm activity is invalid.")
+			}
+		}
+
 		currency, err := ResolveTeamFinanceCurrency(tx, team)
 		if err != nil {
 			return models.Expense{}, err

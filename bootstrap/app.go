@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/inertia"
+	laravelmw "go.laravel.com/middleware"
+	"go.laravel.com/web"
 
 	"app/commands"
 	"app/database/migrations"
@@ -31,12 +34,13 @@ import (
 
 func Options() laravel.Options {
 	var (
-		cloudflareKey  string
-		pdfDriver      string
-		backupSource   string
-		backupTemp     string
-		backupPassword string
-		queueTable     = "jobs"
+		cloudflareKey                string
+		pdfDriver                    string
+		backupSource                 string
+		backupTemp                   string
+		backupPassword               string
+		queueTable                   = "jobs"
+		authenticatedSessionLifetime = appmw.DefaultAuthenticatedSessionLifetime
 	)
 
 	return laravel.Options{
@@ -46,6 +50,9 @@ func Options() laravel.Options {
 			backupSource = env.String("FARMWELL_BACKUP_SOURCE")
 			backupTemp = env.String("FARMWELL_BACKUP_TEMP")
 			backupPassword = env.String("BACKUP_ARCHIVE_PASSWORD")
+			if mins := env.Int("SESSION_AUTHENTICATED_LIFETIME", 0); mins > 0 {
+				authenticatedSessionLifetime = time.Duration(mins) * time.Minute
+			}
 			configure(cfg, env)
 			if conn, ok := cfg.Queue.Connections["database"]; ok && strings.TrimSpace(conn.Table) != "" {
 				queueTable = strings.TrimSpace(conn.Table)
@@ -98,9 +105,26 @@ func Options() laravel.Options {
 			m.Global.Prepend(appmw.RewriteTeamPath{})
 			m.Web.Prepend(appmw.RestoreTeamPath{})
 
+			sessionMW := appmw.StartFarmwellSession{
+				AuthenticatedLifetime: authenticatedSessionLifetime,
+			}
+			inserted := false
+			for i, mw := range m.Web {
+				switch mw.(type) {
+				case laravelmw.StartSession, *laravelmw.StartSession:
+					m.Web = slices.Insert(m.Web, i, web.Middleware(sessionMW))
+					inserted = true
+				}
+				if inserted {
+					break
+				}
+			}
+			if !inserted {
+				m.Web.Prepend(sessionMW)
+			}
+
 			m.Web.Append(
 				auth.Session[models.User]{},
-				appmw.StartFarmwellSession{},
 				appmw.HandleAppearance{},
 				appmw.EnsurePlatformImpersonationValid{},
 				appmw.EnsurePilotPhoneAccess{},
@@ -127,6 +151,13 @@ func Options() laravel.Options {
 		Jobs:      jobs.All,
 
 		Register: func(app *laravel.Registrar) error {
+			sessionCfg := app.Config().Session
+			app.SessionStore("database", appmw.NewAuthenticatedDatabaseSessionStore(
+				sessionCfg.Table,
+				sessionCfg.Connection,
+				sessionCfg.Lifetime,
+				authenticatedSessionLifetime,
+			))
 			app.Mailer("cloudflare", services.NewCloudflareMailer(
 				app.Env().String("CLOUDFLARE_ACCOUNT_ID"),
 				app.Env().String("CLOUDFLARE_KEY"),

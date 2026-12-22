@@ -17,19 +17,26 @@ import (
 	medialibrary "github.com/spatie/laravel-medialibrary-go"
 	"go.laravel.com/ai"
 	"go.laravel.com/aitest"
+	"go.laravel.com/auth"
+	"go.laravel.com/config"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/mailtest"
 	"go.laravel.com/model"
 	"go.laravel.com/numeric"
 	"go.laravel.com/queuetest"
 	"go.laravel.com/schema"
+	"go.laravel.com/session"
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
 	"go.laravel.com/webtest"
 
 	"app/actions/farmops"
 	"app/actions/finance"
+	"app/actions/harvests"
+	"app/actions/health"
 	"app/actions/inventory"
 	"app/actions/investors"
 	"app/actions/media"
@@ -1107,5 +1114,523 @@ func TestPR211EnforcesInvestorPlanGatesInAssistantAndActions(t *testing.T) {
 	})
 	if okTransOut["error"] != nil {
 		t.Fatalf("expected UpdateInvestorTransparencyTool allowed on Investor plan, got %#v", okTransOut)
+	}
+}
+
+func TestPR211DatabaseSessionRetentionAndCookieLifetime(t *testing.T) {
+	client := tests.New(t, laraveltest.Env(map[string]string{
+		"SESSION_DRIVER":   "database",
+		"SESSION_LIFETIME": "120",
+	}))
+	ctx := client.Context()
+	sessionCfg := config.From(ctx).Session
+	authMaxAge := int(middleware.DefaultAuthenticatedSessionLifetime / time.Second)
+	guestMaxAge := int(120 * time.Minute / time.Second)
+
+	cookieByName := func(header http.Header, name string) *http.Cookie {
+		for _, c := range (&http.Response{Header: header}).Cookies() {
+			if c.Name == name {
+				return c
+			}
+		}
+		return nil
+	}
+
+	// Guest requests keep the standard idle cookie lifetime.
+	guestRes := client.Get("/login?method=email").AssertOK()
+	guestCookie := cookieByName(guestRes.Header, sessionCfg.Cookie)
+	if guestCookie == nil {
+		t.Fatalf("expected guest session cookie %q", sessionCfg.Cookie)
+	}
+	if guestCookie.MaxAge > guestMaxAge {
+		t.Fatalf("expected guest cookie MaxAge <= %d, got %d", guestMaxAge, guestCookie.MaxAge)
+	}
+
+	// Sign in via POST /login with remember omitted/false so database session retention is exercised.
+	userEmail := "session-retention@example.com"
+	user := client.Create(factories.User, func(u *models.User) {
+		u.Email = &userEmail
+	})
+	loginRes := client.WithoutRedirects().Post("/login", url.Values{
+		"email":    {userEmail},
+		"password": {"password"},
+	})
+	if loginRes.Status != http.StatusFound && loginRes.Status != http.StatusSeeOther && loginRes.Status != http.StatusOK {
+		t.Fatalf("expected login success, got status %d", loginRes.Status)
+	}
+
+	authCookie := cookieByName(loginRes.Header, sessionCfg.Cookie)
+	xsrfCookie := cookieByName(loginRes.Header, "XSRF-TOKEN")
+	if authCookie == nil || authCookie.MaxAge != authMaxAge {
+		t.Fatalf("expected authenticated session cookie MaxAge=%d, got %+v", authMaxAge, authCookie)
+	}
+	if xsrfCookie == nil || xsrfCookie.MaxAge != authMaxAge {
+		t.Fatalf("expected authenticated XSRF-TOKEN cookie MaxAge=%d, got %+v", authMaxAge, xsrfCookie)
+	}
+
+	type sessionRow struct {
+		ID           string
+		UserID       *int64
+		LastActivity time.Time
+	}
+	authRows, err := db.Table("sessions").Select("id", "user_id", "last_activity").Where("user_id", "=", user.ID).Get[sessionRow](ctx)
+	if err != nil || len(authRows) != 1 || authRows[0].UserID == nil || *authRows[0].UserID != user.ID {
+		t.Fatalf("expected 1 authenticated session row for user %d, got rows=%+v err=%v", user.ID, authRows, err)
+	}
+	authSessionID := authRows[0].ID
+
+	store := middleware.NewAuthenticatedDatabaseSessionStore("sessions", "", 120*time.Minute, middleware.DefaultAuthenticatedSessionLifetime)
+
+	// Insert an expired guest session, a second session for the same user, and another user's session.
+	otherUser := client.Create(factories.User)
+	expiredGuestID := session.NewID()
+	otherDeviceID := session.NewID()
+	otherUserSessionID := session.NewID()
+	now := date.Now(ctx)
+	if err := store.Write(ctx, expiredGuestID, []byte(`{"guest":true}`), session.Write{}); err != nil {
+		t.Fatalf("write expired guest session: %v", err)
+	}
+	if err := store.Write(ctx, otherDeviceID, []byte(`{"device":2}`), session.Write{UserID: strconv.FormatInt(user.ID, 10)}); err != nil {
+		t.Fatalf("write second device session: %v", err)
+	}
+	if err := store.Write(ctx, otherUserSessionID, []byte(`{"other":true}`), session.Write{UserID: strconv.FormatInt(otherUser.ID, 10)}); err != nil {
+		t.Fatalf("write other user session: %v", err)
+	}
+
+	// Age both guest and authenticated sessions past the 120-minute idle limit (3 hours ago).
+	threeHoursAgo := now.Add(-3 * time.Hour)
+	if _, err := db.Table("sessions").Where("id", "=", expiredGuestID).Update(ctx, db.Values{"last_activity": threeHoursAgo}); err != nil {
+		t.Fatalf("age guest session: %v", err)
+	}
+	if _, err := db.Table("sessions").Where("id", "=", authSessionID).Update(ctx, db.Values{"last_activity": threeHoursAgo}); err != nil {
+		t.Fatalf("age auth session: %v", err)
+	}
+
+	if err := store.CollectGarbage(ctx); err != nil {
+		t.Fatalf("CollectGarbage: %v", err)
+	}
+	if payload, err := store.Read(ctx, expiredGuestID); err != nil || payload != nil {
+		t.Fatalf("expected expired guest session deleted/unreadable, got payload=%q err=%v", payload, err)
+	}
+	if payload, err := store.Read(ctx, authSessionID); err != nil || payload == nil {
+		t.Fatalf("expected authenticated session to survive 3h idle limit and GC, got payload=%q err=%v", payload, err)
+	}
+
+	// Browser cookie (without ActingAs) remains authenticated after 3h idle on the team dashboard.
+	userTeam := client.Find[models.Team](*user.CurrentTeamID)
+	dashboardPath := "/" + userTeam.Slug + "/dashboard"
+	dashRes := client.WithoutRedirects().Get(dashboardPath)
+	if dashRes.Status != http.StatusOK {
+		t.Fatalf("expected authenticated session to access %s past guest idle limit, got status=%d location=%q", dashboardPath, dashRes.Status, dashRes.Header.Get("Location"))
+	}
+
+	// DestroyOthers removes only the same user's other device session.
+	if err := store.DestroyOthers(ctx, strconv.FormatInt(user.ID, 10), authSessionID); err != nil {
+		t.Fatalf("DestroyOthers: %v", err)
+	}
+	if payload, err := store.Read(ctx, otherDeviceID); err != nil || payload != nil {
+		t.Fatalf("expected other device session removed, got payload=%q err=%v", payload, err)
+	}
+	if payload, err := store.Read(ctx, authSessionID); err != nil || payload == nil {
+		t.Fatalf("expected current session retained after DestroyOthers, got payload=%q err=%v", payload, err)
+	}
+	if payload, err := store.Read(ctx, otherUserSessionID); err != nil || payload == nil {
+		t.Fatalf("expected other user session retained after DestroyOthers, got payload=%q err=%v", payload, err)
+	}
+
+	// Aging the authenticated session past 30 days expires it and allows GC to delete it.
+	thirtyOneDaysAgo := date.Now(ctx).Add(-31 * 24 * time.Hour)
+	if _, err := db.Table("sessions").Where("id", "=", authSessionID).Update(ctx, db.Values{"last_activity": thirtyOneDaysAgo}); err != nil {
+		t.Fatalf("age auth session past 30d: %v", err)
+	}
+	if payload, err := store.Read(ctx, authSessionID); err != nil || payload != nil {
+		t.Fatalf("expected 31-day-old authenticated session expired, got payload=%q err=%v", payload, err)
+	}
+	expiredRes := client.WithoutRedirects().Get(dashboardPath)
+	if loc := expiredRes.Header.Get("Location"); !strings.Contains(loc, "/login") {
+		t.Fatalf("expected 31-day-old session redirected to /login, got status=%d location=%q", expiredRes.Status, loc)
+	}
+	if err := store.CollectGarbage(ctx); err != nil {
+		t.Fatalf("CollectGarbage after 31d: %v", err)
+	}
+	if exists, err := db.Table("sessions").Where("id", "=", authSessionID).Exists(ctx); err != nil || exists {
+		t.Fatalf("expected 31-day-old authenticated session deleted by GC, exists=%v err=%v", exists, err)
+	}
+}
+
+func TestPR211EnforcesProductionPasswordPolicyAcrossAuthAndSettings(t *testing.T) {
+	client := tests.New(t, laraveltest.Env(map[string]string{
+		"APP_ENV": "production",
+		"APP_URL": "http://example.com",
+	}))
+	emails := mailtest.New(client)
+
+	// Registration and reset pages expose the production passwordRules attribute.
+	authInertiaGet(client, "/register").
+		AssertOK().
+		AssertJSONPath("component", "auth/Register").
+		AssertJSONPath("props.passwordRules", "min:12; required: lower; required: upper; required: digit; required: special;")
+	authInertiaGet(client, "/reset-password/sample-token?email=test%40example.com").
+		AssertOK().
+		AssertJSONPath("component", "auth/ResetPassword").
+		AssertJSONPath("props.passwordRules", "min:12; required: lower; required: upper; required: digit; required: special;")
+
+	// Registration enforces production complexity rules.
+	for _, weak := range []string{"password", "alllowercasepw"} {
+		client.Post("/register", url.Values{
+			"name":                  {"Policy User"},
+			"email":                 {"policy-user@example.com"},
+			"password":              {weak},
+			"password_confirmation": {weak},
+		}).AssertInvalid("password")
+	}
+	client.Post("/register", url.Values{
+		"name":                  {"Policy User"},
+		"email":                 {"policy-user@example.com"},
+		"password":              {"StrongPass123!"},
+		"password_confirmation": {"StrongPass123!"},
+	}).AssertValid()
+
+	user, err := model.Query[models.User]().WhereEq("email", "policy-user@example.com").First(client.Context())
+	if err != nil {
+		t.Fatalf("find registered user: %v", err)
+	}
+
+	// Reset password enforces production complexity rules (guest flow).
+	client.Post("/logout", nil)
+	client.Post("/forgot-password", url.Values{"email": {*user.Email}})
+	sent := emails.Queued[auth.ResetPasswordEmail]()
+	if len(sent) != 1 {
+		t.Fatalf("queued %d reset emails, want 1", len(sent))
+	}
+	link, err := url.Parse(sent[0].Mailable.URL)
+	if err != nil {
+		t.Fatalf("parse reset link: %v", err)
+	}
+	token := strings.TrimPrefix(link.Path, "/reset-password/")
+
+	client.Post("/reset-password", url.Values{
+		"token":                 {token},
+		"email":                 {*user.Email},
+		"password":              {"password"},
+		"password_confirmation": {"password"},
+	}).AssertInvalid("password")
+
+	client.Post("/reset-password", url.Values{
+		"token":                 {token},
+		"email":                 {*user.Email},
+		"password":              {"ResetPass456!"},
+		"password_confirmation": {"ResetPass456!"},
+	}).AssertRedirect("/login?method=email")
+
+	client.Refresh(&user)
+	if !hash.Check("ResetPass456!", user.Password) {
+		t.Fatal("expected password updated to ResetPass456!")
+	}
+
+	// Settings password update enforces the same production policy.
+	nowVerified := date.Now(client.Context()).UTC()
+	if err := model.Update(client.Context(), &user, db.Values{"email_verified_at": nowVerified}); err != nil {
+		t.Fatalf("mark user email verified: %v", err)
+	}
+	client.Refresh(&user)
+	client.ActingAs(&user).Put("/settings/password", url.Values{
+		"current_password":      {"ResetPass456!"},
+		"password":              {"password"},
+		"password_confirmation": {"password"},
+	}).AssertInvalid("password")
+
+	client.ActingAs(&user).Put("/settings/password", url.Values{
+		"current_password":      {"ResetPass456!"},
+		"password":              {"UpdatedPass789!"},
+		"password_confirmation": {"UpdatedPass789!"},
+	}).AssertValid()
+
+	client.Refresh(&user)
+	if !hash.Check("UpdatedPass789!", user.Password) {
+		t.Fatal("expected password updated to UpdatedPass789!")
+	}
+}
+
+func TestPR211ScopesCrossTenantRelationsInActionsAndAssistantTools(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	fake := aitest.New(client).PreventStrayPrompts()
+	today := date.Today(ctx)
+
+	// Workspace A (attacker's team on Investor plan).
+	ownerA := client.Create(factories.User)
+	teamA := client.Find[models.Team](*ownerA.CurrentTeamID)
+	aiToolsSetPlan(t, client, teamA, enums.WorkspacePlanInvestor)
+	invA := client.Create(factories.User)
+	aiToolsAttachMember(t, client, teamA, invA, enums.TeamRoleInvestor)
+	farmA := client.Create(factories.Farm, func(f *models.Farm) { f.TeamID = teamA.ID })
+	unitA := client.Create(factories.ProductionUnit.For(teamA).For(farmA))
+	commodityA := client.Create(factories.Commodity.For(teamA))
+	cycleA := client.Create(factories.ProductionCycle.For(teamA).For(farmA))
+	itemA := client.Create(factories.InventoryItem.For(teamA).For(farmA))
+	catA := client.Create(factories.ExpenseCategory.For(teamA))
+	if _, err := model.Sync(ctx, &cycleA, "production_units", []int64{unitA.ID}); err != nil {
+		t.Fatalf("seed cycleA unit: %v", err)
+	}
+
+	// Workspace B (victim's isolated team).
+	ownerB := client.Create(factories.User)
+	teamB := client.Find[models.Team](*ownerB.CurrentTeamID)
+	aiToolsSetPlan(t, client, teamB, enums.WorkspacePlanInvestor)
+	invB := client.Create(factories.User)
+	aiToolsAttachMember(t, client, teamB, invB, enums.TeamRoleInvestor)
+	farmB := client.Create(factories.Farm, func(f *models.Farm) { f.TeamID = teamB.ID })
+	unitB := client.Create(factories.ProductionUnit.For(teamB).For(farmB))
+	commodityB := client.Create(factories.Commodity.For(teamB))
+	cycleB := client.Create(factories.ProductionCycle.For(teamB).For(farmB))
+	itemB := client.Create(factories.InventoryItem.For(teamB).For(farmB))
+	catB := client.Create(factories.ExpenseCategory.For(teamB))
+	agreementB := client.Create(factories.InvestorAgreement.For(teamB).For(farmB).For(invB, "investor").For(ownerB, "created_by"))
+
+	// Build catalog for ownerA on teamA.
+	catalogA, err := tools.NewWorkspaceToolCatalog().For(ctx, teamA, ownerA, []string{"field_work", "reports", "investors", "harvests"}, false)
+	if err != nil {
+		t.Fatalf("catalogA: %v", err)
+	}
+	createCycleTool := pr211FindTool(t, catalogA, "CreateProductionCycleTool")
+	updateCycleTool := pr211FindTool(t, catalogA, "UpdateProductionCycleTool")
+	summaryTool := pr211FindTool(t, catalogA, "GenerateFarmSummaryTool")
+	harvestExportTool := pr211FindTool(t, catalogA, "GenerateHarvestExportTool")
+
+	// CreateProductionCycleTool rejects foreign unitB and commodityB IDs (no cycle or pivot rows created).
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "foreign production unit",
+			args: map[string]any{
+				"farm_id":             farmA.ID,
+				"name":                "Evil Unit Cycle",
+				"farm_type":           enums.FarmTypePoultry.String(),
+				"planned_start_on":    today.String(),
+				"production_unit_ids": []any{unitB.ID},
+			},
+		},
+		{
+			name: "foreign primary_commodity_id",
+			args: map[string]any{
+				"farm_id":              farmA.ID,
+				"name":                 "Evil Primary Commodity Cycle",
+				"farm_type":            enums.FarmTypePoultry.String(),
+				"planned_start_on":     today.String(),
+				"production_unit_ids":  []any{unitA.ID},
+				"primary_commodity_id": commodityB.ID,
+			},
+		},
+		{
+			name: "foreign commodities array",
+			args: map[string]any{
+				"farm_id":             farmA.ID,
+				"name":                "Evil Commodity Array Cycle",
+				"farm_type":           enums.FarmTypePoultry.String(),
+				"planned_start_on":    today.String(),
+				"production_unit_ids": []any{unitA.ID},
+				"commodities":         []any{map[string]any{"id": commodityB.ID, "role": enums.CommodityRolePrimary.String()}},
+			},
+		},
+	} {
+		_, out := aiToolsRunApprovedWrite(t, client, fake, createCycleTool, tc.args)
+		if out["error"] == nil {
+			t.Fatalf("expected CreateProductionCycleTool to reject %s, got %#v", tc.name, out)
+		}
+	}
+
+	// Direct CreateProductionCycle rejects foreign unitB and commodityB.
+	if _, err := farmops.CreateProductionCycle(ctx, teamA, farmA, ownerA, farmops.CreateProductionCycleInput{
+		Name:              "Direct Evil Unit",
+		FarmType:          enums.FarmTypePoultry.String(),
+		PlannedStartOn:    today,
+		ProductionUnitIDs: []int64{unitB.ID},
+	}); err == nil {
+		t.Fatal("expected CreateProductionCycle to reject foreign unitB")
+	}
+	if _, err := farmops.CreateProductionCycle(ctx, teamA, farmA, ownerA, farmops.CreateProductionCycleInput{
+		Name:           "Direct Evil Commodity",
+		FarmType:       enums.FarmTypePoultry.String(),
+		PlannedStartOn: today,
+		Commodities:    []farmops.CycleCommodityInput{{ID: commodityB.ID, Role: enums.CommodityRolePrimary.String()}},
+	}); err == nil {
+		t.Fatal("expected CreateProductionCycle to reject foreign commodityB")
+	}
+
+	if count, err := model.Query[models.ProductionCycle]().WhereEq("team_id", teamA.ID).Count(ctx); err != nil || count != 1 {
+		t.Fatalf("expected only seeded cycleA after rejected creates, got count=%d err=%v", count, err)
+	}
+
+	// UpdateProductionCycleTool and direct UpdateProductionCycle reject foreign unitB without altering cycleA pivots.
+	_, updOut := aiToolsRunApprovedWrite(t, client, fake, updateCycleTool, map[string]any{
+		"farm_id":             farmA.ID,
+		"production_cycle_id": cycleA.ID,
+		"production_unit_ids": []any{unitB.ID},
+	})
+	if updOut["error"] == nil {
+		t.Fatalf("expected UpdateProductionCycleTool to reject foreign unitB, got %#v", updOut)
+	}
+	if _, err := farmops.UpdateProductionCycle(ctx, teamA, cycleA, ownerA, farmops.UpdateProductionCycleInput{
+		SyncUnits:         true,
+		ProductionUnitIDs: []int64{unitB.ID},
+	}); err == nil {
+		t.Fatal("expected UpdateProductionCycle to reject foreign unitB")
+	}
+	unitIDs, err := db.Table("production_cycle_production_unit").
+		WhereEq("production_cycle_id", cycleA.ID).
+		Pluck[int64](ctx, "production_unit_id")
+	if err != nil || len(unitIDs) != 1 || unitIDs[0] != unitA.ID {
+		t.Fatalf("expected cycleA units unchanged [%d], got %v err=%v", unitA.ID, unitIDs, err)
+	}
+
+	// Same-team create and update succeed.
+	_, okCreateOut := aiToolsRunApprovedWrite(t, client, fake, createCycleTool, map[string]any{
+		"farm_id":              farmA.ID,
+		"name":                 "Valid Cycle A",
+		"farm_type":            enums.FarmTypePoultry.String(),
+		"planned_start_on":     today.String(),
+		"production_unit_ids":  []any{unitA.ID},
+		"primary_commodity_id": commodityA.ID,
+	})
+	if okCreateOut["error"] != nil {
+		t.Fatalf("expected valid CreateProductionCycleTool to succeed, got %#v", okCreateOut)
+	}
+	_, okUpdOut := aiToolsRunApprovedWrite(t, client, fake, updateCycleTool, map[string]any{
+		"farm_id":             farmA.ID,
+		"production_cycle_id": cycleA.ID,
+		"production_unit_ids": []any{unitA.ID},
+	})
+	if okUpdOut["error"] != nil {
+		t.Fatalf("expected valid UpdateProductionCycleTool to succeed, got %#v", okUpdOut)
+	}
+
+	// Sister shared actions reject foreign tenant IDs.
+	if _, err := farmops.RecordFarmActivity(ctx, teamA, ownerA, farmops.RecordFarmActivityInput{
+		FarmID: farmA.ID, ProductionUnitID: &unitB.ID, ActivityDate: today, ActivityType: "feeding", Description: "Evil unit",
+	}); err == nil {
+		t.Fatal("expected RecordFarmActivity to reject foreign unitB")
+	}
+	if _, err := farmops.RecordFarmActivity(ctx, teamA, ownerA, farmops.RecordFarmActivityInput{
+		FarmID: farmA.ID, CommodityID: &commodityB.ID, ActivityDate: today, ActivityType: "feeding", Description: "Evil commodity",
+	}); err == nil {
+		t.Fatal("expected RecordFarmActivity to reject foreign commodityB")
+	}
+	if _, err := farmops.CreateFarmTask(ctx, teamA, ownerA, farmops.CreateFarmTaskInput{
+		FarmID: farmA.ID, ProductionUnitID: &unitB.ID, Title: "Evil task", DueOn: today,
+	}); err == nil {
+		t.Fatal("expected CreateFarmTask to reject foreign unitB")
+	}
+	if _, err := farmops.CreateFarmTask(ctx, teamA, ownerA, farmops.CreateFarmTaskInput{
+		FarmID: farmA.ID, AssignedToID: &ownerB.ID, Title: "Evil assignee", DueOn: today,
+	}); err == nil {
+		t.Fatal("expected CreateFarmTask to reject foreign ownerB")
+	}
+	if _, err := farmops.RecordProductionLog(ctx, teamA, farmA, &cycleA, ownerA, farmops.RecordProductionLogInput{
+		ProductionUnitID: &unitB.ID, LogDate: today, Domain: enums.ProductionLogDomainPoultry.String(),
+	}); err == nil {
+		t.Fatal("expected RecordProductionLog to reject foreign unitB")
+	}
+	if _, err := farmops.RecordProductionLog(ctx, teamA, farmA, &cycleA, ownerA, farmops.RecordProductionLogInput{
+		InventoryItemID: &itemB.ID, LogDate: today, Domain: enums.ProductionLogDomainPoultry.String(),
+	}); err == nil {
+		t.Fatal("expected RecordProductionLog to reject foreign itemB")
+	}
+	if _, err := inventory.RecordMovement(ctx, &teamA, &itemA, &ownerA, inventory.RecordMovementInput{
+		MovementType: enums.InventoryMovementTypeUsage, Quantity: numeric.FromInt(1), ProductionCycleID: &cycleB.ID,
+	}); err == nil {
+		t.Fatal("expected inventory.RecordMovement to reject foreign cycleB")
+	}
+	if _, err := health.CreateEvent(ctx, &teamA, &ownerA, health.CreateEventInput{
+		FarmID: farmA.ID, ProductionUnitID: &unitB.ID, EventType: enums.HealthEventTypeVaccination, Title: "Evil unit", ScheduledOn: today,
+	}); err == nil {
+		t.Fatal("expected health.CreateEvent to reject foreign unitB")
+	}
+	if _, err := health.CreateEvent(ctx, &teamA, &ownerA, health.CreateEventInput{
+		FarmID: farmA.ID, InventoryItemID: &itemB.ID, EventType: enums.HealthEventTypeVaccination, Title: "Evil item", ScheduledOn: today,
+	}); err == nil {
+		t.Fatal("expected health.CreateEvent to reject foreign itemB")
+	}
+	if _, err := finance.CreateBudget(ctx, teamA, ownerA, finance.CreateBudgetInput{
+		FarmID: farmA.ID, ProductionCycleID: &cycleB.ID, Name: "Evil cycle budget",
+	}); err == nil {
+		t.Fatal("expected finance.CreateBudget to reject foreign cycleB")
+	}
+	if _, err := finance.CreateBudget(ctx, teamA, ownerA, finance.CreateBudgetInput{
+		FarmID: farmA.ID, Name: "Evil cat budget",
+		Lines: []finance.CreateBudgetLineInput{{ExpenseCategoryID: &catB.ID, Description: "Evil", PlannedAmountMinor: 1000}},
+	}); err == nil {
+		t.Fatal("expected finance.CreateBudget to reject foreign catB")
+	}
+	if _, err := finance.RecordExpense(ctx, teamA, ownerA, finance.RecordExpenseInput{
+		FarmID: farmA.ID, ExpenseCategoryID: catA.ID, InvestorAgreementID: &agreementB.ID, IncurredOn: today, Description: "Evil ag", AmountMinor: 1000,
+	}); err == nil {
+		t.Fatal("expected finance.RecordExpense to reject foreign agreementB")
+	}
+	if _, err := finance.RecordExpense(ctx, teamA, ownerA, finance.RecordExpenseInput{
+		FarmID: farmA.ID, ExpenseCategoryID: catA.ID, ProductionCycleID: &cycleB.ID, IncurredOn: today, Description: "Evil cycle", AmountMinor: 1000,
+	}); err == nil {
+		t.Fatal("expected finance.RecordExpense to reject foreign cycleB")
+	}
+	if _, err := finance.RecordExternalTransfer(ctx, teamA, ownerA, finance.RecordExternalTransferInput{
+		FarmID: farmA.ID, InvestorAgreementID: &agreementB.ID, TransferType: "bank_transfer", AmountMinor: 1000, TransferredOn: today,
+	}); err == nil {
+		t.Fatal("expected finance.RecordExternalTransfer to reject foreign agreementB")
+	}
+	if _, err := harvests.RecordHarvest(ctx, teamA, ownerA, harvests.RecordHarvestInput{
+		FarmID: farmA.ID, CommodityID: commodityB.ID, HarvestedOn: today, Stage: enums.HarvestStageSingle, Quantity: numeric.FromInt(5), QuantityUnit: "kg",
+	}, nil, nil); err == nil {
+		t.Fatal("expected harvests.RecordHarvest to reject foreign commodityB")
+	}
+	if _, err := harvests.RecordHarvest(ctx, teamA, ownerA, harvests.RecordHarvestInput{
+		FarmID: farmA.ID, CommodityID: commodityA.ID, ProductionUnitID: &unitB.ID, HarvestedOn: today, Stage: enums.HarvestStageSingle, Quantity: numeric.FromInt(5), QuantityUnit: "kg",
+	}, nil, nil); err == nil {
+		t.Fatal("expected harvests.RecordHarvest to reject foreign unitB")
+	}
+	if _, err := investors.CreateInvestorAgreement(ctx, teamA, ownerA, investors.CreateAgreementInput{
+		InvestorID: invA.ID, FarmID: farmB.ID, Title: "Evil farm", AmountCommittedMinor: 100_000, InvestorProfitSharePercentage: 40, FarmProfitSharePercentage: 60, Currency: "NGN",
+	}, nil, nil); err == nil {
+		t.Fatal("expected investors.CreateInvestorAgreement to reject foreign farmB")
+	}
+	if _, err := investors.CreateInvestorAgreement(ctx, teamA, ownerA, investors.CreateAgreementInput{
+		InvestorID: invA.ID, FarmID: farmA.ID, ProductionCycleID: &cycleB.ID, Title: "Evil cycle", AmountCommittedMinor: 100_000, InvestorProfitSharePercentage: 40, FarmProfitSharePercentage: 60, Currency: "NGN",
+	}, nil, nil); err == nil {
+		t.Fatal("expected investors.CreateInvestorAgreement to reject foreign cycleB")
+	}
+
+	// GenerateFarmSummaryTool rejects foreign IDs on Investor plan and rejects Pro plan.
+	for _, args := range []map[string]any{
+		{"type": "weekly", "farm_id": farmB.ID},
+		{"type": "investor_progress", "agreement_id": agreementB.ID},
+	} {
+		_, out := aiToolsRunApprovedWrite(t, client, fake, summaryTool, args)
+		if out["error"] == nil {
+			t.Fatalf("expected GenerateFarmSummaryTool to reject foreign IDs %#v, got %#v", args, out)
+		}
+	}
+	proOwner := client.Create(factories.User)
+	proTeam := client.Find[models.Team](*proOwner.CurrentTeamID)
+	aiToolsSetPlan(t, client, proTeam, enums.WorkspacePlanPro)
+	proCatalog, err := tools.NewWorkspaceToolCatalog().For(ctx, proTeam, proOwner, []string{"reports"}, false)
+	if err != nil {
+		t.Fatalf("proCatalog: %v", err)
+	}
+	proSummaryTool := pr211FindTool(t, proCatalog, "GenerateFarmSummaryTool")
+	_, proSumOut := aiToolsRunApprovedWrite(t, client, fake, proSummaryTool, map[string]any{"type": "weekly"})
+	if proSumOut["error"] == nil {
+		t.Fatalf("expected GenerateFarmSummaryTool rejected on Pro plan, got %#v", proSumOut)
+	}
+
+	// GenerateHarvestExportTool (exportActionDef) rejects foreign production_cycle_id.
+	_, expOut := aiToolsRunApprovedWrite(t, client, fake, harvestExportTool, map[string]any{
+		"farm_id":             farmA.ID,
+		"production_cycle_id": cycleB.ID,
+		"period_start":        today.String(),
+		"period_end":          today.String(),
+	})
+	if expOut["error"] == nil {
+		t.Fatalf("expected GenerateHarvestExportTool to reject foreign cycleB, got %#v", expOut)
 	}
 }

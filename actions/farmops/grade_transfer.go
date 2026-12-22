@@ -68,6 +68,10 @@ func TransferGradedFish(
 			return err
 		}
 
+		if err := requireOptionalUnitInFarm(txCtx, team.ID, lockedSource.FarmID, int64PtrVal(input.SourceUnitID), "source_unit_id"); err != nil {
+			return err
+		}
+
 		var available int64
 		if lockedSource.CurrentStockCount != nil {
 			available = *lockedSource.CurrentStockCount

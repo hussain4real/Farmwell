@@ -46,6 +46,65 @@ type ReconcileExternalTransferInput struct {
 // RecordExternalTransfer mirrors App\Actions\Finance\RecordExternalTransfer inside a transaction.
 func RecordExternalTransfer(ctx context.Context, team models.Team, actor models.User, input RecordExternalTransferInput) (models.ExternalTransfer, error) {
 	return db.TransactionValue(ctx, func(tx context.Context) (models.ExternalTransfer, error) {
+		if input.FarmID <= 0 {
+			return models.ExternalTransfer{}, NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if ok, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", input.FarmID).Exists(tx); err != nil {
+			return models.ExternalTransfer{}, err
+		} else if !ok {
+			return models.ExternalTransfer{}, NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return models.ExternalTransfer{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(tx); err != nil {
+				return models.ExternalTransfer{}, err
+			} else if !ok {
+				return models.ExternalTransfer{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+		}
+		if input.BudgetID != nil {
+			if *input.BudgetID <= 0 {
+				return models.ExternalTransfer{}, NewValidationError("budget_id", "The selected budget is invalid.")
+			}
+			if ok, err := db.Table("budgets").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.BudgetID).Exists(tx); err != nil {
+				return models.ExternalTransfer{}, err
+			} else if !ok {
+				return models.ExternalTransfer{}, NewValidationError("budget_id", "The selected budget is invalid.")
+			}
+		}
+		if input.FundingPhaseID != nil {
+			if *input.FundingPhaseID <= 0 {
+				return models.ExternalTransfer{}, NewValidationError("funding_phase_id", "The selected funding phase is invalid.")
+			}
+			if ok, err := db.Table("funding_phases").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.FundingPhaseID).Exists(tx); err != nil {
+				return models.ExternalTransfer{}, err
+			} else if !ok {
+				return models.ExternalTransfer{}, NewValidationError("funding_phase_id", "The selected funding phase is invalid.")
+			}
+		}
+		if input.InvestorAgreementID != nil {
+			if *input.InvestorAgreementID <= 0 {
+				return models.ExternalTransfer{}, NewValidationError("investor_agreement_id", "The selected investor agreement is invalid.")
+			}
+			if ok, err := db.Table("investor_agreements").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.InvestorAgreementID).Exists(tx); err != nil {
+				return models.ExternalTransfer{}, err
+			} else if !ok {
+				return models.ExternalTransfer{}, NewValidationError("investor_agreement_id", "The selected investor agreement is invalid.")
+			}
+		}
+		if input.ExpenseID != nil {
+			if *input.ExpenseID <= 0 {
+				return models.ExternalTransfer{}, NewValidationError("expense_id", "The selected expense is invalid.")
+			}
+			if ok, err := db.Table("expenses").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ExpenseID).Exists(tx); err != nil {
+				return models.ExternalTransfer{}, err
+			} else if !ok {
+				return models.ExternalTransfer{}, NewValidationError("expense_id", "The selected expense is invalid.")
+			}
+		}
+
 		currency, err := ResolveTeamFinanceCurrency(tx, team)
 		if err != nil {
 			return models.ExternalTransfer{}, err

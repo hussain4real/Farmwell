@@ -62,6 +62,45 @@ func CreateEvent(ctx context.Context, team *models.Team, actor *models.User, inp
 
 	var event models.HealthEvent
 	err := db.Transaction(ctx, func(tx context.Context) error {
+		if input.FarmID <= 0 {
+			return &inventory.ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+		}
+		if ok, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", input.FarmID).Exists(tx); err != nil {
+			return err
+		} else if !ok {
+			return &inventory.ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return &inventory.ValidationError{Field: "production_cycle_id", Message: "The selected production cycle is invalid."}
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(tx); err != nil {
+				return err
+			} else if !ok {
+				return &inventory.ValidationError{Field: "production_cycle_id", Message: "The selected production cycle is invalid."}
+			}
+		}
+		if input.ProductionUnitID != nil {
+			if *input.ProductionUnitID <= 0 {
+				return &inventory.ValidationError{Field: "production_unit_id", Message: "The selected production unit is invalid."}
+			}
+			if ok, err := db.Table("production_units").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionUnitID).Exists(tx); err != nil {
+				return err
+			} else if !ok {
+				return &inventory.ValidationError{Field: "production_unit_id", Message: "The selected production unit is invalid."}
+			}
+		}
+		if input.InventoryItemID != nil {
+			if *input.InventoryItemID <= 0 {
+				return &inventory.ValidationError{Field: "inventory_item_id", Message: "The selected inventory item is invalid."}
+			}
+			if ok, err := db.Table("inventory_items").WhereEq("team_id", team.ID).WhereEq("id", *input.InventoryItemID).Exists(tx); err != nil {
+				return err
+			} else if !ok {
+				return &inventory.ValidationError{Field: "inventory_item_id", Message: "The selected inventory item is invalid."}
+			}
+		}
+
 		completedOn := input.CompletedOn
 		if completedOn == nil && status == enums.HealthEventStatusCompleted {
 			today := date.Today(tx)

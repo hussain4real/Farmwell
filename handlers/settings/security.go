@@ -4,12 +4,9 @@ import (
 	"net/http"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/config"
 	"go.laravel.com/date"
-	"go.laravel.com/hash"
 	"go.laravel.com/inertia"
 	"go.laravel.com/model"
-	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
@@ -69,18 +66,13 @@ func EditSecurity(r *web.Request) *web.Response {
 		})
 	}
 
-	passwordRules := "min:8"
-	if config.From(r).App.Env == "production" {
-		passwordRules = "min:12; required: lower; required: upper; required: digit; required: special;"
-	}
-
 	twoFactorEnabled := user.TwoFactorConfirmedAt != nil && user.TwoFactorSecret != nil && *user.TwoFactorSecret != ""
 
 	return inertia.Render("settings/Security", inertia.Props{
 		"canManageTwoFactor":   true,
 		"canManagePasskeys":    true,
 		"passkeys":             passkeys,
-		"passwordRules":        passwordRules,
+		"passwordRules":        support.PasswordRulesAttribute(r),
 		"twoFactorEnabled":     twoFactorEnabled,
 		"requiresConfirmation": true,
 	})
@@ -89,25 +81,10 @@ func EditSecurity(r *web.Request) *web.Response {
 // UpdatePassword updates the authenticated user's password and logs out other devices.
 func UpdatePassword(r *web.Request) *web.Response {
 	var form UpdatePasswordForm
-	passwordRules := []validation.Rule{
-		rule.Required,
-		rule.Min(8),
-		hash.Password,
-		rule.Confirmed,
-	}
-	if config.From(r).App.Env == "production" {
-		passwordRules = []validation.Rule{
-			rule.Required,
-			rule.Password.Min(12).MixedCase().Letters().Numbers().Symbols(),
-			hash.Password,
-			rule.Confirmed,
-		}
-	}
-
 	if err := r.ValidateInto(
 		&form,
 		rule.Field(&form.CurrentPassword, rule.Required, auth.CurrentPassword),
-		rule.Field(&form.Password, passwordRules...),
+		rule.Field(&form.Password, support.PasswordValidationRules()...),
 	); err != nil {
 		return web.Fail(err)
 	}

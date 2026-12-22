@@ -2080,16 +2080,59 @@ func defaultActionDefinitions() []ActionDef {
 				"input_text":          strField(false),
 			},
 			Execute: func(ctx context.Context, tc Context, args map[string]any) (map[string]any, error) {
+				plan, err := teams.ResolveWorkspacePlan(ctx, &models.Team{ID: tc.Team.ID})
+				if err != nil {
+					return safeMapError("Unable to verify workspace plan right now. Please try again."), nil
+				}
+				if !plan.AllowsAiSummaries() {
+					return safeMapError("AI summaries require the Investor / Pilot plan."), nil
+				}
 				sumType := argString(args, "type")
 				if sumType == "" {
 					sumType = "weekly"
 				}
+				requiredPerm := "manageFarmOperations"
+				if sumType == "investor_progress" {
+					requiredPerm = "manageInvestorAgreements"
+				}
+				allowed, err := tc.allows(ctx, requiredPerm)
+				if err != nil {
+					return safeMapError("Unable to verify permissions right now. Please try again."), nil
+				}
+				if !allowed {
+					return safeMapError("You do not have permission for this operation."), nil
+				}
+				agreementID := argInt64Ptr(args, "agreement_id")
+				if agreementID != nil {
+					if _, ok, _ := teamModelByID[models.InvestorAgreement](ctx, tc.Team.ID, *agreementID); !ok {
+						return safeMapError("The record is unavailable or you do not have permission."), nil
+					}
+				}
+				farmID := argInt64Ptr(args, "farm_id")
+				if farmID != nil {
+					if _, ok, _ := teamModelByID[models.Farm](ctx, tc.Team.ID, *farmID); !ok {
+						return safeMapError("The record is unavailable or you do not have permission."), nil
+					}
+				}
+				cycleID := argInt64Ptr(args, "production_cycle_id")
+				if cycleID != nil {
+					cycle, ok, _ := teamModelByID[models.ProductionCycle](ctx, tc.Team.ID, *cycleID)
+					if !ok || (farmID != nil && cycle.FarmID != *farmID) {
+						return safeMapError("The record is unavailable or you do not have permission."), nil
+					}
+				}
+				intakeID := argInt64Ptr(args, "whatsapp_intake_id")
+				if intakeID != nil {
+					if _, ok, _ := teamModelByID[models.WhatsappIntake](ctx, tc.Team.ID, *intakeID); !ok {
+						return safeMapError("The record is unavailable or you do not have permission."), nil
+					}
+				}
 				summary := models.AiSummary{
 					TeamID:              tc.Team.ID,
-					InvestorAgreementID: argInt64Ptr(args, "agreement_id"),
-					FarmID:              argInt64Ptr(args, "farm_id"),
-					ProductionCycleID:   argInt64Ptr(args, "production_cycle_id"),
-					WhatsappIntakeID:    argInt64Ptr(args, "whatsapp_intake_id"),
+					InvestorAgreementID: agreementID,
+					FarmID:              farmID,
+					ProductionCycleID:   cycleID,
+					WhatsappIntakeID:    intakeID,
 					RequestedByID:       &tc.User.ID,
 					Type:                sumType,
 					Status:              "pending",
@@ -2446,13 +2489,20 @@ func exportActionDef(name, label, route string, abilities, domains []string, art
 			if _, ok, _ := teamModelByID[models.Farm](ctx, tc.Team.ID, farmID); !ok {
 				return safeMapError("The record is unavailable or you do not have permission."), nil
 			}
+			cycleID := argInt64Ptr(args, "production_cycle_id")
+			if cycleID != nil {
+				cycle, ok, _ := teamModelByID[models.ProductionCycle](ctx, tc.Team.ID, *cycleID)
+				if !ok || cycle.FarmID != farmID {
+					return safeMapError("The record is unavailable or you do not have permission."), nil
+				}
+			}
 
 			artifact := models.ReportArtifact{
 				TeamID:              tc.Team.ID,
 				InvestorAgreementID: agID,
 				GeneratedByID:       tc.User.ID,
 				FarmID:              farmID,
-				ProductionCycleID:   argInt64Ptr(args, "production_cycle_id"),
+				ProductionCycleID:   cycleID,
 				Type:                artifactType,
 				PeriodStart:         start,
 				PeriodEnd:           end,

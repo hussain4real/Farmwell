@@ -86,6 +86,42 @@ func RecordHarvest(
 
 	var result models.HarvestRecord
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		if input.FarmID <= 0 {
+			return NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if ok, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", input.FarmID).Exists(txCtx); err != nil {
+			return err
+		} else if !ok {
+			return NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if input.CommodityID <= 0 {
+			return NewValidationError("commodity_id", "The selected commodity is invalid.")
+		}
+		if ok, err := db.Table("commodities").WhereEq("team_id", team.ID).WhereEq("id", input.CommodityID).Exists(txCtx); err != nil {
+			return err
+		} else if !ok {
+			return NewValidationError("commodity_id", "The selected commodity is invalid.")
+		}
+		if input.ProductionUnitID != nil {
+			if *input.ProductionUnitID <= 0 {
+				return NewValidationError("production_unit_id", "The selected production unit is invalid.")
+			}
+			if ok, err := db.Table("production_units").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionUnitID).Exists(txCtx); err != nil {
+				return err
+			} else if !ok {
+				return NewValidationError("production_unit_id", "The selected production unit is invalid.")
+			}
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(txCtx); err != nil {
+				return err
+			} else if !ok {
+				return NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+		}
 		if err := validateAgreementScope(txCtx, team.ID, input.InvestorAgreementID, input.FarmID, input.ProductionCycleID); err != nil {
 			return err
 		}

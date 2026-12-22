@@ -128,6 +128,24 @@ func CreateInvestorAgreement(
 		if !investorExists {
 			return NewValidationError("investor_id", "The selected investor must be an investor member of this workspace.")
 		}
+		if input.FarmID <= 0 {
+			return NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if ok, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", input.FarmID).Exists(txCtx); err != nil {
+			return err
+		} else if !ok {
+			return NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(txCtx); err != nil {
+				return err
+			} else if !ok {
+				return NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+		}
 
 		actorID := actor.ID
 		agreement := models.InvestorAgreement{
@@ -248,6 +266,16 @@ func UpdateInvestorAgreement(
 				return ErrNotFound
 			}
 			return err
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", agreement.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(txCtx); err != nil {
+				return err
+			} else if !ok {
+				return NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
 		}
 
 		oldValues := agreementAuditValues(agreement)

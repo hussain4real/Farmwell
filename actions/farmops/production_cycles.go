@@ -101,6 +101,14 @@ func CreateProductionCycle(ctx context.Context, team models.Team, farm models.Fa
 
 	var cycle models.ProductionCycle
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		unitIDs, err := requireUnitsInFarm(txCtx, team.ID, farm.ID, input.ProductionUnitIDs, "production_unit_ids")
+		if err != nil {
+			return err
+		}
+		if err := requireCommoditiesInTeam(txCtx, team.ID, input.Commodities); err != nil {
+			return err
+		}
+
 		cycle = models.ProductionCycle{
 			TeamID:                 team.ID,
 			FarmID:                 farm.ID,
@@ -127,7 +135,7 @@ func CreateProductionCycle(ctx context.Context, team models.Team, farm models.Fa
 			return err
 		}
 
-		if _, err := model.Sync(txCtx, &cycle, "production_units", input.ProductionUnitIDs); err != nil {
+		if _, err := model.Sync(txCtx, &cycle, "production_units", unitIDs); err != nil {
 			return err
 		}
 
@@ -153,7 +161,7 @@ func CreateProductionCycle(ctx context.Context, team models.Team, farm models.Fa
 		}
 
 		subjectType, subjectID := audit.SubjectRef("production_cycle", cycle.ID)
-		_, err := audit.Record(txCtx, audit.Input{
+		_, err = audit.Record(txCtx, audit.Input{
 			TeamID:      &team.ID,
 			ActorID:     &actor.ID,
 			Action:      "production_cycle.created",
@@ -166,7 +174,7 @@ func CreateProductionCycle(ctx context.Context, team models.Team, farm models.Fa
 				"farm_type":           cycle.FarmType,
 				"status":              cycle.Status,
 				"plan_version":        cycle.PlanVersion,
-				"production_unit_ids": input.ProductionUnitIDs,
+				"production_unit_ids": unitIDs,
 				"commodities":         auditCommodities,
 			},
 		})
@@ -275,6 +283,14 @@ func UpdateProductionCycle(ctx context.Context, team models.Team, cycle models.P
 			updates["actual_end_on"] = today
 		}
 
+		var unitIDs []int64
+		if input.SyncUnits {
+			unitIDs, err = requireUnitsInFarm(txCtx, team.ID, locked.FarmID, input.ProductionUnitIDs, "production_unit_ids")
+			if err != nil {
+				return err
+			}
+		}
+
 		if len(updates) > 0 {
 			if err := model.Update(txCtx, &locked, updates); err != nil {
 				return err
@@ -282,7 +298,7 @@ func UpdateProductionCycle(ctx context.Context, team models.Team, cycle models.P
 		}
 
 		if input.SyncUnits {
-			if _, err := model.Sync(txCtx, &locked, "production_units", input.ProductionUnitIDs); err != nil {
+			if _, err := model.Sync(txCtx, &locked, "production_units", unitIDs); err != nil {
 				return err
 			}
 		}

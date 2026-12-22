@@ -12,6 +12,7 @@ import (
 
 	"app/middleware"
 	"app/models"
+	"app/support"
 )
 
 type ForgotPasswordForm struct {
@@ -34,7 +35,7 @@ func (f *ResetPasswordForm) Rules() validation.Rules {
 	return validation.For(f,
 		rule.Field(&f.Token, rule.Required),
 		rule.Field(&f.Email, rule.Required, rule.Email),
-		rule.Field(&f.Password, rule.Required, rule.Min(8), rule.Confirmed),
+		rule.Field(&f.Password, support.PasswordValidationRules()...),
 	)
 }
 
@@ -82,8 +83,9 @@ func SendResetLink(r *web.Request) *web.Response {
 
 func ShowResetPassword(r *web.Request) *web.Response {
 	return inertia.Render("auth/ResetPassword", inertia.Props{
-		"token": r.PathValue("token"),
-		"email": r.URL.Query().Get("email"),
+		"token":         r.PathValue("token"),
+		"email":         r.URL.Query().Get("email"),
+		"passwordRules": support.PasswordRulesAttribute(r),
 	})
 }
 

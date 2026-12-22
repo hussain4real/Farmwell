@@ -83,6 +83,12 @@ func RecordProductionLog(
 		if cycle != nil {
 			cycleID = &cycle.ID
 		}
+		if err := requireOptionalUnitInFarm(txCtx, team.ID, farm.ID, int64PtrVal(input.ProductionUnitID), "production_unit_id"); err != nil {
+			return err
+		}
+		if err := requireOptionalInventoryItemInTeam(txCtx, team.ID, int64PtrVal(input.InventoryItemID), "inventory_item_id"); err != nil {
+			return err
+		}
 
 		log = models.ProductionLog{
 			TeamID:               team.ID,

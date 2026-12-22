@@ -148,6 +148,34 @@ func RecordMovement(ctx context.Context, team *models.Team, item *models.Invento
 		if farmID == nil {
 			farmID = lockedItem.FarmID
 		}
+		if input.FarmID != nil {
+			if *input.FarmID <= 0 {
+				return &ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+			}
+			exists, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", *input.FarmID).Exists(tx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return &ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+			}
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return &ValidationError{Field: "production_cycle_id", Message: "The selected production cycle is invalid."}
+			}
+			q := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("id", *input.ProductionCycleID)
+			if farmID != nil {
+				q = q.WhereEq("farm_id", *farmID)
+			}
+			exists, err := q.Exists(tx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return &ValidationError{Field: "production_cycle_id", Message: "The selected production cycle is invalid."}
+			}
+		}
 
 		movementDate := date.Today(tx)
 		if input.MovementDate != nil && !input.MovementDate.IsZero() {

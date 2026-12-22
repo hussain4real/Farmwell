@@ -23,6 +23,7 @@ import (
 	"app/middleware"
 	"app/models"
 	"app/services"
+	"app/support"
 )
 
 type LoginForm struct {
@@ -48,7 +49,7 @@ func (f *RegisterForm) Rules() validation.Rules {
 	return validation.For(f,
 		rule.Field(&f.Name, rule.Required, rule.Max(255)),
 		rule.Field(&f.Email, rule.Required, rule.Email, rule.Max(255), model.Unique[models.User]()),
-		rule.Field(&f.Password, rule.Required, rule.Min(8), hash.Password, rule.Confirmed),
+		rule.Field(&f.Password, support.PasswordValidationRules()...),
 	)
 }
 
@@ -154,8 +155,10 @@ func Logout(r *web.Request) *web.Response {
 	return res
 }
 
-func ShowRegister(*web.Request) *web.Response {
-	return inertia.Render("auth/Register")
+func ShowRegister(r *web.Request) *web.Response {
+	return inertia.Render("auth/Register", inertia.Props{
+		"passwordRules": support.PasswordRulesAttribute(r),
+	})
 }
 
 func Register(r *web.Request) *web.Response {

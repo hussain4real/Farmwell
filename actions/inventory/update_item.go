@@ -57,6 +57,18 @@ func UpdateItem(ctx context.Context, team *models.Team, item *models.InventoryIt
 
 		values := db.Values{}
 		if input.FarmID.Present {
+			if input.FarmID.Value != nil {
+				if *input.FarmID.Value <= 0 {
+					return &ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+				}
+				exists, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", *input.FarmID.Value).Exists(tx)
+				if err != nil {
+					return err
+				}
+				if !exists {
+					return &ValidationError{Field: "farm_id", Message: "The selected farm is invalid."}
+				}
+			}
 			values["farm_id"] = input.FarmID.Value
 		}
 		if input.Name.Present {

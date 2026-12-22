@@ -49,6 +49,37 @@ type UpdateBudgetInput struct {
 // CreateBudget mirrors App\Actions\Finance\CreateBudget inside a transaction.
 func CreateBudget(ctx context.Context, team models.Team, actor models.User, input CreateBudgetInput) (models.Budget, error) {
 	return db.TransactionValue(ctx, func(tx context.Context) (models.Budget, error) {
+		if input.FarmID <= 0 {
+			return models.Budget{}, NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if ok, err := db.Table("farms").WhereEq("team_id", team.ID).WhereEq("id", input.FarmID).Exists(tx); err != nil {
+			return models.Budget{}, err
+		} else if !ok {
+			return models.Budget{}, NewValidationError("farm_id", "The selected farm is invalid.")
+		}
+		if input.ProductionCycleID != nil {
+			if *input.ProductionCycleID <= 0 {
+				return models.Budget{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+			if ok, err := db.Table("production_cycles").WhereEq("team_id", team.ID).WhereEq("farm_id", input.FarmID).WhereEq("id", *input.ProductionCycleID).Exists(tx); err != nil {
+				return models.Budget{}, err
+			} else if !ok {
+				return models.Budget{}, NewValidationError("production_cycle_id", "The selected production cycle is invalid.")
+			}
+		}
+		for _, lineInput := range input.Lines {
+			if lineInput.ExpenseCategoryID != nil {
+				if *lineInput.ExpenseCategoryID <= 0 {
+					return models.Budget{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+				}
+				if ok, err := db.Table("expense_categories").WhereEq("team_id", team.ID).WhereEq("id", *lineInput.ExpenseCategoryID).Exists(tx); err != nil {
+					return models.Budget{}, err
+				} else if !ok {
+					return models.Budget{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+				}
+			}
+		}
+
 		currency, err := ResolveTeamFinanceCurrency(tx, team)
 		if err != nil {
 			return models.Budget{}, err
@@ -227,6 +258,20 @@ func UpdateBudget(ctx context.Context, team models.Team, actor models.User, budg
 
 // CreateBudgetLine mirrors App\Actions\Finance\CreateBudgetLine.
 func CreateBudgetLine(ctx context.Context, team models.Team, actor models.User, budget models.Budget, input CreateBudgetLineInput) (models.BudgetLine, error) {
+	if budget.TeamID != team.ID {
+		return models.BudgetLine{}, NewValidationError("budget_id", "The selected budget is invalid.")
+	}
+	if input.ExpenseCategoryID != nil {
+		if *input.ExpenseCategoryID <= 0 {
+			return models.BudgetLine{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+		}
+		if ok, err := db.Table("expense_categories").WhereEq("team_id", team.ID).WhereEq("id", *input.ExpenseCategoryID).Exists(ctx); err != nil {
+			return models.BudgetLine{}, err
+		} else if !ok {
+			return models.BudgetLine{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+		}
+	}
+
 	var sortOrder int64
 	if input.SortOrder != nil {
 		sortOrder = *input.SortOrder
@@ -272,7 +317,21 @@ func CreateBudgetLine(ctx context.Context, team models.Team, actor models.User, 
 
 // UpdateBudgetLine mirrors App\Actions\Finance\UpdateBudgetLine and reconciles related budget overruns.
 func UpdateBudgetLine(ctx context.Context, team models.Team, actor models.User, budget models.Budget, lineID int64, input CreateBudgetLineInput) (models.BudgetLine, error) {
+	if budget.TeamID != team.ID {
+		return models.BudgetLine{}, NewValidationError("budget_id", "The selected budget is invalid.")
+	}
 	return db.TransactionValue(ctx, func(tx context.Context) (models.BudgetLine, error) {
+		if input.ExpenseCategoryID != nil {
+			if *input.ExpenseCategoryID <= 0 {
+				return models.BudgetLine{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+			}
+			if ok, err := db.Table("expense_categories").WhereEq("team_id", team.ID).WhereEq("id", *input.ExpenseCategoryID).Exists(tx); err != nil {
+				return models.BudgetLine{}, err
+			} else if !ok {
+				return models.BudgetLine{}, NewValidationError("expense_category_id", "The selected expense category is invalid.")
+			}
+		}
+
 		line, err := model.Query[models.BudgetLine]().
 			WhereEq("budget_id", budget.ID).
 			WhereEq("team_id", team.ID).

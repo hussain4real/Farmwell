@@ -65,6 +65,19 @@ func RecordFarmActivity(ctx context.Context, team models.Team, actor models.User
 
 	var activity models.FarmActivity
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		if err := requireFarmInTeam(txCtx, team.ID, input.FarmID); err != nil {
+			return err
+		}
+		if err := requireOptionalUnitInFarm(txCtx, team.ID, input.FarmID, int64PtrVal(input.ProductionUnitID), "production_unit_id"); err != nil {
+			return err
+		}
+		if err := requireOptionalCycleInFarm(txCtx, team.ID, input.FarmID, int64PtrVal(input.ProductionCycleID), "production_cycle_id"); err != nil {
+			return err
+		}
+		if err := requireOptionalCommodityInTeam(txCtx, team.ID, int64PtrVal(input.CommodityID), "commodity_id"); err != nil {
+			return err
+		}
+
 		activity = models.FarmActivity{
 			TeamID:              team.ID,
 			FarmID:              input.FarmID,
