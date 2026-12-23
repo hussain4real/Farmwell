@@ -235,6 +235,16 @@ var classificationProviderPresets = []providerPresetSpec{
 		},
 	},
 	{
+		id:               "openai",
+		label:            "OpenAI Decisions",
+		envKeyName:       "OPENAI_API_KEY",
+		defaultModel:     "gpt-6-luna",
+		fastDefaultModel: "gpt-6-luna",
+		curatedModels: []string{
+			"gpt-6-luna",
+		},
+	},
+	{
 		id:               "laravel-cloud",
 		label:            "Laravel Cloud Gateway",
 		envKeyName:       "LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY",
@@ -595,6 +605,10 @@ func buildModelOptions(
 		if price != nil {
 			inRate := price.InputCostPerMillion.Float64()
 			outRate := price.OutputCostPerMillion.Float64()
+			if classification && spec.id == "openai" {
+				// OpenAI Decisions bills $0/1M output tokens even though gpt-6-luna chat generation bills output tokens.
+				outRate = 0.0
+			}
 			opt.InputPerMillion = &inRate
 			opt.OutputPerMillion = &outRate
 			opt.ContextLimit = price.ContextLimit
@@ -638,6 +652,9 @@ func buildModelOptions(
 			}
 			low := strings.ToLower(p.ModelID)
 			if classification {
+				if spec.id == "openai" && strings.Contains(low, "decision") {
+					continue
+				}
 				if !strings.Contains(low, "decision") && !strings.Contains(low, "clef") && !strings.Contains(low, "jev") {
 					continue
 				}

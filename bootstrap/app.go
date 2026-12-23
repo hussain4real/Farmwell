@@ -165,6 +165,7 @@ func Options() laravel.Options {
 				app.Env().String("CLOUDFLARE_KEY"),
 			))
 			app.AIProvider("gemini", services.NewGeminiProvider(app.Config().AI, app.Config().App.BasePath))
+			app.AIProvider("openai", services.NewOpenAIProvider(app.Config().AI, app.Config().App.BasePath))
 			listeners.WireHooks()
 
 			return nil

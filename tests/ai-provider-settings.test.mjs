@@ -100,6 +100,24 @@ const sampleCatalog = {
             ],
         },
         {
+            id: 'openai',
+            label: 'OpenAI Decisions',
+            envKeyName: 'OPENAI_API_KEY',
+            configured: true,
+            defaultModel: 'gpt-6-luna',
+            fastDefaultModel: 'gpt-6-luna',
+            models: [
+                {
+                    id: 'gpt-6-luna',
+                    displayName: 'GPT-6 Luna',
+                    inputPerMillion: 0.1,
+                    outputPerMillion: 0,
+                    contextLimit: 200000,
+                    curated: true,
+                },
+            ],
+        },
+        {
             id: 'typesafe',
             label: 'TypeSafe Jev',
             envKeyName: 'TYPESAFE_API_KEY',
@@ -179,6 +197,55 @@ test('switching text provider auto-selects provider defaults and requires verify
         required.map((r) => r.key).sort(),
         ['text:openai:gpt-6-luna', 'text:openai:gpt-6.2-sol'],
     );
+});
+
+test('switching classification provider to openai selects gpt-6-luna and requires a separate classification verification', () => {
+    const draft = applyProviderChange(
+        draftFromEffective(baseEffective),
+        'classification',
+        'openai',
+        sampleCatalog,
+    );
+    assert.equal(draft.classificationProvider, 'openai');
+    assert.equal(draft.classificationModel, 'gpt-6-luna');
+
+    const required = getRequiredVerifications(draft, baseEffective);
+    assert.deepEqual(
+        required.map((r) => r.key),
+        ['classification:openai:gpt-6-luna'],
+    );
+
+    const textOnlyPassed = {
+        'text:openai:gpt-6-luna': {
+            status: 'passed',
+            verificationToken: 'tok-text-luna',
+        },
+    };
+    assert.equal(areAllRequiredTestsPassed(required, textOnlyPassed), false);
+    assert.equal(
+        canConfirmSave(draft, baseEffective, sampleCatalog, textOnlyPassed),
+        false,
+    );
+    assert.deepEqual(
+        buildVerificationTokensPayload(required, textOnlyPassed),
+        {},
+    );
+
+    const clsPassed = {
+        ...textOnlyPassed,
+        'classification:openai:gpt-6-luna': {
+            status: 'passed',
+            verificationToken: 'tok-cls-luna',
+        },
+    };
+    assert.equal(areAllRequiredTestsPassed(required, clsPassed), true);
+    assert.equal(
+        canConfirmSave(draft, baseEffective, sampleCatalog, clsPassed),
+        true,
+    );
+    assert.deepEqual(buildVerificationTokensPayload(required, clsPassed), {
+        'classification:openai:gpt-6-luna': 'tok-cls-luna',
+    });
 });
 
 test('disabling classification allows save without testing classification, while re-enabling requires test', () => {
