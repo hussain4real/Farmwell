@@ -491,8 +491,7 @@ export function AiProviderSettingsCard({
     ) => {
         const models = provider?.models ?? [];
         const matchesPreset = models.some((m) => m.id === value);
-        const isCustom =
-            Boolean(customInputs[slot]) || (!matchesPreset && value !== '');
+        const isCustom = customInputs[slot] ?? (!matchesPreset && value !== '');
         const key = verificationKey(target, providerId, value);
         const changed = requiredKeySet.has(key);
         const result = results[key];
