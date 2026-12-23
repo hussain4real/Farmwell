@@ -87,7 +87,7 @@ func Index(r *web.Request) *web.Response {
 			return web.Fail(err)
 		}
 
-		var latestInputForm map[string]any
+		var latestInputForm any
 		var latestMeta map[string]any
 		var latestRole string
 
@@ -102,7 +102,7 @@ func Index(r *web.Request) *web.Response {
 				}
 			}
 
-			var inputForm map[string]any
+			var inputForm any
 			visibleCalls := []map[string]any{}
 			if msg.ToolCalls != nil && strings.TrimSpace(*msg.ToolCalls) != "" {
 				var calls []ai.ToolCall

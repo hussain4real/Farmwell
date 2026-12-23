@@ -1,6 +1,7 @@
 import '../css/app.css';
 import { createInertiaApp, router } from '@inertiajs/react';
 import type { ReactNode } from 'react';
+import { AppErrorBoundary } from '@/components/common/AppErrorBoundary';
 import { Toaster } from '@/components/ui/sonner';
 import { initializeTheme } from '@/hooks/useAppearance';
 import { AppLayout } from '@/layouts/AppLayout';
@@ -60,6 +61,7 @@ router.on('flash', (event) => {
 void createInertiaApp({
     serverHead: true,
     title: (title) => (title ? `${title} - ${appName}` : appName),
+    withApp: (app) => <AppErrorBoundary>{app}</AppErrorBoundary>,
     layout: (name) => {
         switch (true) {
             case name === 'Welcome':

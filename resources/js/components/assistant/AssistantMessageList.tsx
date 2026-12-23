@@ -218,247 +218,259 @@ export function AssistantMessageList({
                 </div>
             ) : null}
 
-            {messages.map((message, messageIndex) => (
-                <div
-                    key={message.id}
-                    className={cn(
-                        'flex flex-col gap-2',
-                        message.role === 'user' ? 'items-end' : 'items-start',
-                    )}
-                >
-                    {message.role === 'user' ? (
-                        <div className="flex max-w-[85%] flex-col items-end gap-2">
-                            {message.attachments.length > 0 && (
-                                <div
-                                    className="flex flex-wrap justify-end gap-2"
-                                    data-testid="assistant-message-attachments"
-                                >
-                                    {message.attachments.map(
-                                        (att, attIndex) => {
-                                            const key = `${message.id}-att-${att.index ?? attIndex}`;
+            {messages.map((message, messageIndex) => {
+                const validInputForm =
+                    message.input_form &&
+                    Array.isArray(message.input_form.fields) &&
+                    message.input_form.fields.length > 0
+                        ? message.input_form
+                        : null;
 
-                                            if (
-                                                att.kind === 'image' &&
-                                                att.url
-                                            ) {
-                                                return (
-                                                    <a
-                                                        key={key}
-                                                        href={att.url}
-                                                        target="_blank"
-                                                        rel="noopener noreferrer"
-                                                        className="group overflow-hidden rounded-xl border border-border/80 bg-card shadow-xs transition hover:border-primary/50"
-                                                        title={att.name}
-                                                    >
-                                                        <img
-                                                            src={att.url}
-                                                            alt={att.name}
-                                                            className="h-24 w-24 object-cover transition group-hover:scale-[1.03]"
-                                                        />
-                                                    </a>
-                                                );
-                                            }
+                return (
+                    <div
+                        key={message.id}
+                        className={cn(
+                            'flex flex-col gap-2',
+                            message.role === 'user'
+                                ? 'items-end'
+                                : 'items-start',
+                        )}
+                    >
+                        {message.role === 'user' ? (
+                            <div className="flex max-w-[85%] flex-col items-end gap-2">
+                                {message.attachments.length > 0 && (
+                                    <div
+                                        className="flex flex-wrap justify-end gap-2"
+                                        data-testid="assistant-message-attachments"
+                                    >
+                                        {message.attachments.map(
+                                            (att, attIndex) => {
+                                                const key = `${message.id}-att-${att.index ?? attIndex}`;
 
-                                            if (att.url) {
+                                                if (
+                                                    att.kind === 'image' &&
+                                                    att.url
+                                                ) {
+                                                    return (
+                                                        <a
+                                                            key={key}
+                                                            href={att.url}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="group overflow-hidden rounded-xl border border-border/80 bg-card shadow-xs transition hover:border-primary/50"
+                                                            title={att.name}
+                                                        >
+                                                            <img
+                                                                src={att.url}
+                                                                alt={att.name}
+                                                                className="h-24 w-24 object-cover transition group-hover:scale-[1.03]"
+                                                            />
+                                                        </a>
+                                                    );
+                                                }
+
+                                                if (att.url) {
+                                                    return (
+                                                        <a
+                                                            key={key}
+                                                            href={att.url}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="inline-flex max-w-56 items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-xs transition hover:border-primary/50"
+                                                            title={att.name}
+                                                        >
+                                                            <FileText className="size-3.5 shrink-0 text-primary" />
+                                                            <span className="truncate">
+                                                                {att.name}
+                                                            </span>
+                                                        </a>
+                                                    );
+                                                }
+
                                                 return (
-                                                    <a
+                                                    <span
                                                         key={key}
-                                                        href={att.url}
-                                                        target="_blank"
-                                                        rel="noopener noreferrer"
-                                                        className="inline-flex max-w-56 items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-xs transition hover:border-primary/50"
-                                                        title={att.name}
+                                                        className="inline-flex max-w-56 items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-xs"
                                                     >
                                                         <FileText className="size-3.5 shrink-0 text-primary" />
                                                         <span className="truncate">
                                                             {att.name}
                                                         </span>
-                                                    </a>
-                                                );
-                                            }
-
-                                            return (
-                                                <span
-                                                    key={key}
-                                                    className="inline-flex max-w-56 items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-xs"
-                                                >
-                                                    <FileText className="size-3.5 shrink-0 text-primary" />
-                                                    <span className="truncate">
-                                                        {att.name}
                                                     </span>
-                                                </span>
-                                            );
-                                        },
-                                    )}
-                                </div>
-                            )}
-
-                            {message.content && (
-                                <div className="rounded-2xl rounded-br-sm bg-primary px-3.5 py-2.5 text-sm leading-relaxed font-medium whitespace-pre-wrap text-primary-foreground shadow-xs">
-                                    {message.content}
-                                </div>
-                            )}
-
-                            {message.reaction && (
-                                <span
-                                    data-testid="assistant-user-reaction"
-                                    className="-mt-1.5 mr-1 inline-flex items-center rounded-full border border-border/80 bg-card px-2 py-0.5 text-xs leading-none shadow-xs"
-                                    aria-label={`Assistant reacted with ${message.reaction}`}
-                                >
-                                    {message.reaction}
-                                </span>
-                            )}
-                        </div>
-                    ) : (
-                        <>
-                            <div className="flex w-full max-w-[96%] items-center justify-between gap-2 px-0.5">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-                                        <Sparkles className="size-3 text-primary" />
-                                        <span>Farmwell AI</span>
-                                    </span>
-
-                                    {message.switched_from &&
-                                    message.workspace_name ? (
-                                        <Badge
-                                            variant="outline"
-                                            className="gap-1 rounded-full border-primary/35 bg-primary/10 px-2 py-0 text-[10.5px] font-medium text-primary"
-                                            data-testid="assistant-workspace-switched-badge"
-                                        >
-                                            <Sprout
-                                                className="size-2.5"
-                                                aria-hidden="true"
-                                            />
-                                            <span>
-                                                Switched to{' '}
-                                                {message.workspace_name}
-                                            </span>
-                                        </Badge>
-                                    ) : message.workspace_name ? (
-                                        <Badge
-                                            variant="outline"
-                                            className="gap-1 rounded-full border-border/75 bg-muted/40 px-2 py-0 text-[10.5px] font-normal text-muted-foreground"
-                                        >
-                                            <Sprout
-                                                className="size-2.5"
-                                                aria-hidden="true"
-                                            />
-                                            <span>
-                                                {message.workspace_name}
-                                            </span>
-                                        </Badge>
-                                    ) : null}
-
-                                    {message.tool_calls.map((call) => (
-                                        <Badge
-                                            key={call.id || call.name}
-                                            variant="outline"
-                                            className={cn(
-                                                'gap-1 rounded-full border-border/70 bg-muted/40 px-2 py-0 text-[11px] font-normal',
-                                                call.answered &&
-                                                    !call.denied &&
-                                                    call.successful
-                                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                                    : call.denied ||
-                                                        !call.successful
-                                                      ? 'border-destructive/30 bg-destructive/10 text-destructive'
-                                                      : undefined,
-                                            )}
-                                        >
-                                            {streaming && !call.answered ? (
-                                                <Loader2 className="size-2.5 animate-spin" />
-                                            ) : call.denied ||
-                                              !call.successful ? (
-                                                <XCircle className="size-2.5" />
-                                            ) : (
-                                                <CheckCircle2 className="size-2.5" />
-                                            )}
-                                            <span>
-                                                {formatToolName(call.name)}
-                                            </span>
-                                        </Badge>
-                                    ))}
-                                </div>
-
-                                {message.content && !streaming && (
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-sm"
-                                        className="size-6 rounded-md text-muted-foreground hover:text-foreground"
-                                        title={
-                                            copiedMessageId === message.id
-                                                ? 'Copied'
-                                                : 'Copy response'
-                                        }
-                                        onClick={() =>
-                                            onCopyMessage(
-                                                message.id,
-                                                message.content,
-                                            )
-                                        }
-                                    >
-                                        {copiedMessageId === message.id ? (
-                                            <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
-                                        ) : (
-                                            <Copy className="size-3" />
+                                                );
+                                            },
                                         )}
-                                        <span className="sr-only">
-                                            Copy response
-                                        </span>
-                                    </Button>
+                                    </div>
+                                )}
+
+                                {message.content && (
+                                    <div className="rounded-2xl rounded-br-sm bg-primary px-3.5 py-2.5 text-sm leading-relaxed font-medium whitespace-pre-wrap text-primary-foreground shadow-xs">
+                                        {message.content}
+                                    </div>
+                                )}
+
+                                {message.reaction && (
+                                    <span
+                                        data-testid="assistant-user-reaction"
+                                        className="-mt-1.5 mr-1 inline-flex items-center rounded-full border border-border/80 bg-card px-2 py-0.5 text-xs leading-none shadow-xs"
+                                        aria-label={`Assistant reacted with ${message.reaction}`}
+                                    >
+                                        {message.reaction}
+                                    </span>
                                 )}
                             </div>
+                        ) : (
+                            <>
+                                <div className="flex w-full max-w-[96%] items-center justify-between gap-2 px-0.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                                            <Sparkles className="size-3 text-primary" />
+                                            <span>Farmwell AI</span>
+                                        </span>
 
-                            {message.content ? (
-                                <div className="w-full max-w-[96%] rounded-2xl rounded-tl-sm border border-border/75 bg-card/95 px-4 py-3.5 shadow-xs dark:bg-card/85">
-                                    <AssistantMessageContent
-                                        content={message.content}
-                                    />
-                                </div>
-                            ) : streaming &&
-                              !message.input_form &&
-                              !message.workspace_action ? (
-                                <div className="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs text-muted-foreground">
-                                    <Loader2 className="size-3.5 animate-spin text-primary" />
-                                    <span>{activeToolLabel(message)}</span>
-                                </div>
-                            ) : null}
+                                        {message.switched_from &&
+                                        message.workspace_name ? (
+                                            <Badge
+                                                variant="outline"
+                                                className="gap-1 rounded-full border-primary/35 bg-primary/10 px-2 py-0 text-[10.5px] font-medium text-primary"
+                                                data-testid="assistant-workspace-switched-badge"
+                                            >
+                                                <Sprout
+                                                    className="size-2.5"
+                                                    aria-hidden="true"
+                                                />
+                                                <span>
+                                                    Switched to{' '}
+                                                    {message.workspace_name}
+                                                </span>
+                                            </Badge>
+                                        ) : message.workspace_name ? (
+                                            <Badge
+                                                variant="outline"
+                                                className="gap-1 rounded-full border-border/75 bg-muted/40 px-2 py-0 text-[10.5px] font-normal text-muted-foreground"
+                                            >
+                                                <Sprout
+                                                    className="size-2.5"
+                                                    aria-hidden="true"
+                                                />
+                                                <span>
+                                                    {message.workspace_name}
+                                                </span>
+                                            </Badge>
+                                        ) : null}
 
-                            {message.workspace_action && (
-                                <AssistantWorkspaceCard
-                                    action={message.workspace_action}
-                                    disabled={streaming}
-                                    onSelectWorkspace={
-                                        onSelectClarificationWorkspace
-                                    }
-                                    onSwitchWorkspace={onSwitchWorkspace}
-                                />
-                            )}
+                                        {message.tool_calls.map((call) => (
+                                            <Badge
+                                                key={call.id || call.name}
+                                                variant="outline"
+                                                className={cn(
+                                                    'gap-1 rounded-full border-border/70 bg-muted/40 px-2 py-0 text-[11px] font-normal',
+                                                    call.answered &&
+                                                        !call.denied &&
+                                                        call.successful
+                                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                                        : call.denied ||
+                                                            !call.successful
+                                                          ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                                                          : undefined,
+                                                )}
+                                            >
+                                                {streaming && !call.answered ? (
+                                                    <Loader2 className="size-2.5 animate-spin" />
+                                                ) : call.denied ||
+                                                  !call.successful ? (
+                                                    <XCircle className="size-2.5" />
+                                                ) : (
+                                                    <CheckCircle2 className="size-2.5" />
+                                                )}
+                                                <span>
+                                                    {formatToolName(call.name)}
+                                                </span>
+                                            </Badge>
+                                        ))}
+                                    </div>
 
-                            {message.input_form && (
-                                <AssistantInputCard
-                                    key={message.id}
-                                    formId={message.id}
-                                    form={message.input_form}
-                                    workspaceName={
-                                        isCrossWorkspace
-                                            ? activeWorkspaceName
-                                            : null
-                                    }
-                                    submitted={hasLaterUserMessage(
-                                        messageIndex,
+                                    {message.content && !streaming && (
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon-sm"
+                                            className="size-6 rounded-md text-muted-foreground hover:text-foreground"
+                                            title={
+                                                copiedMessageId === message.id
+                                                    ? 'Copied'
+                                                    : 'Copy response'
+                                            }
+                                            onClick={() =>
+                                                onCopyMessage(
+                                                    message.id,
+                                                    message.content,
+                                                )
+                                            }
+                                        >
+                                            {copiedMessageId === message.id ? (
+                                                <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                                            ) : (
+                                                <Copy className="size-3" />
+                                            )}
+                                            <span className="sr-only">
+                                                Copy response
+                                            </span>
+                                        </Button>
                                     )}
-                                    disabled={
-                                        streaming || pendingApprovals.length > 0
-                                    }
-                                    onSubmit={onSelectPrompt}
-                                />
-                            )}
-                        </>
-                    )}
-                </div>
-            ))}
+                                </div>
+
+                                {message.content ? (
+                                    <div className="w-full max-w-[96%] rounded-2xl rounded-tl-sm border border-border/75 bg-card/95 px-4 py-3.5 shadow-xs dark:bg-card/85">
+                                        <AssistantMessageContent
+                                            content={message.content}
+                                        />
+                                    </div>
+                                ) : streaming &&
+                                  !validInputForm &&
+                                  !message.workspace_action ? (
+                                    <div className="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs text-muted-foreground">
+                                        <Loader2 className="size-3.5 animate-spin text-primary" />
+                                        <span>{activeToolLabel(message)}</span>
+                                    </div>
+                                ) : null}
+
+                                {message.workspace_action && (
+                                    <AssistantWorkspaceCard
+                                        action={message.workspace_action}
+                                        disabled={streaming}
+                                        onSelectWorkspace={
+                                            onSelectClarificationWorkspace
+                                        }
+                                        onSwitchWorkspace={onSwitchWorkspace}
+                                    />
+                                )}
+
+                                {validInputForm && (
+                                    <AssistantInputCard
+                                        key={message.id}
+                                        formId={message.id}
+                                        form={validInputForm}
+                                        workspaceName={
+                                            isCrossWorkspace
+                                                ? activeWorkspaceName
+                                                : null
+                                        }
+                                        submitted={hasLaterUserMessage(
+                                            messageIndex,
+                                        )}
+                                        disabled={
+                                            streaming ||
+                                            pendingApprovals.length > 0
+                                        }
+                                        onSubmit={onSelectPrompt}
+                                    />
+                                )}
+                            </>
+                        )}
+                    </div>
+                );
+            })}
 
             {showFollowUpSection && (
                 <div
