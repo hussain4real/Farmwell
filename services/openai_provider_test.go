@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -675,3 +676,329 @@ func mustUserParts(t *testing.T, input any) []map[string]any {
 	}
 	return out
 }
+
+func TestSanitizeOptionalNullJSON(t *testing.T) {
+	t.Run("strips top-level optional null fields for ListPendingApprovalsTool", func(t *testing.T) {
+		schema := ai.Schema{Raw: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agreement_id":        map[string]any{"type": "integer"},
+				"approval_request_id": map[string]any{"type": "integer"},
+			},
+			"additionalProperties": false,
+		}}
+
+		got, changed := SanitizeOptionalNullJSON(jsontext.Value(`{"agreement_id":null,"approval_request_id":null}`), schema)
+		if !changed {
+			t.Fatalf("expected changed=true")
+		}
+		if string(got) != `{}` {
+			t.Fatalf("expected {}, got %s", string(got))
+		}
+	})
+
+	t.Run("strips optional nulls while preserving required fields for QueryWorkspaceTool", func(t *testing.T) {
+		schema := ai.Schema{Raw: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"resource":              map[string]any{"type": "string"},
+				"section":               map[string]any{"type": "string"},
+				"farm_id":               map[string]any{"type": "integer"},
+				"production_cycle_id":   map[string]any{"type": "integer"},
+				"budget_id":             map[string]any{"type": "integer"},
+				"investor_agreement_id": map[string]any{"type": "integer"},
+				"task":                  map[string]any{"type": "integer"},
+				"filter":                map[string]any{"type": "string"},
+				"search":                map[string]any{"type": "string"},
+				"page":                  map[string]any{"type": "integer"},
+				"limit":                 map[string]any{"type": "integer"},
+			},
+			"required":             []string{"resource"},
+			"additionalProperties": false,
+		}}
+
+		raw := `{"resource":"investor_portal","section":"agreements","farm_id":null,"production_cycle_id":null,"budget_id":null,"investor_agreement_id":null,"task":null,"filter":null,"search":null,"page":null,"limit":null}`
+		got, changed := SanitizeOptionalNullJSON(jsontext.Value(raw), schema)
+		if !changed {
+			t.Fatalf("expected changed=true")
+		}
+		if string(got) != `{"resource":"investor_portal","section":"agreements"}` {
+			t.Fatalf("unexpected sanitized JSON: %s", string(got))
+		}
+	})
+
+	t.Run("strips nested object and array-item optional nulls recursively", func(t *testing.T) {
+		schema := ai.Schema{Raw: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"meta": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"note": map[string]any{"type": "string"},
+						"tag":  map[string]any{"type": "string"},
+					},
+					"required": []any{"tag"},
+				},
+				"items": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"name": map[string]any{"type": "string"},
+							"hint": map[string]any{"type": "string"},
+						},
+						"required": []any{"name"},
+					},
+				},
+			},
+		}}
+
+		raw := `{"meta":{"note":null,"tag":"a"},"items":[{"name":"one","hint":null},{"name":"two","hint":"keep"}]}`
+		got, changed := SanitizeOptionalNullJSON(jsontext.Value(raw), schema)
+		if !changed {
+			t.Fatalf("expected changed=true")
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(got, &parsed); err != nil {
+			t.Fatalf("decode sanitized output: %v", err)
+		}
+		meta := parsed["meta"].(map[string]any)
+		if _, exists := meta["note"]; exists || meta["tag"] != "a" {
+			t.Fatalf("unexpected meta: %#v", meta)
+		}
+		items := parsed["items"].([]any)
+		first := items[0].(map[string]any)
+		if _, exists := first["hint"]; exists || first["name"] != "one" {
+			t.Fatalf("unexpected first item: %#v", first)
+		}
+		second := items[1].(map[string]any)
+		if second["hint"] != "keep" {
+			t.Fatalf("unexpected second item: %#v", second)
+		}
+	})
+
+	t.Run("preserves null on required fields, explicitly nullable fields, and unknown keys", func(t *testing.T) {
+		schema := ai.Schema{Raw: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"resource": map[string]any{"type": "string"},
+				"nullable": map[string]any{"type": []any{"string", "null"}},
+				"opt":      map[string]any{"type": "string"},
+			},
+			"required": []any{"resource"},
+		}}
+
+		raw := `{"resource":null,"nullable":null,"opt":null,"unknown":null}`
+		got, changed := SanitizeOptionalNullJSON(jsontext.Value(raw), schema)
+		if !changed {
+			t.Fatalf("expected changed=true because opt should be removed")
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(got, &parsed); err != nil {
+			t.Fatalf("decode sanitized output: %v", err)
+		}
+		if _, ok := parsed["opt"]; ok {
+			t.Fatalf("expected opt to be stripped, got %s", string(got))
+		}
+		for _, kept := range []string{"resource", "nullable", "unknown"} {
+			v, ok := parsed[kept]
+			if !ok || v != nil {
+				t.Fatalf("expected %s to remain present with null value, got %s", kept, string(got))
+			}
+		}
+
+		// When only required/nullable/unknown keys are null, changed must be false.
+		rawKept := `{"resource":null,"nullable":null,"unknown":null}`
+		gotKept, changedKept := SanitizeOptionalNullJSON(jsontext.Value(rawKept), schema)
+		if changedKept || string(gotKept) != rawKept {
+			t.Fatalf("expected unchanged output %s, got changed=%v %s", rawKept, changedKept, string(gotKept))
+		}
+	})
+
+	t.Run("preserves large int64 precision", func(t *testing.T) {
+		schema := ai.Schema{Raw: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":  map[string]any{"type": "integer"},
+				"opt": map[string]any{"type": "string"},
+			},
+			"required": []string{"id"},
+		}}
+
+		got, changed := SanitizeOptionalNullJSON(jsontext.Value(`{"id":9007199254740993,"opt":null}`), schema)
+		if !changed {
+			t.Fatalf("expected changed=true")
+		}
+		if string(got) != `{"id":9007199254740993}` {
+			t.Fatalf("expected exact int64 preservation, got %s", string(got))
+		}
+	})
+
+	t.Run("leaves malformed JSON and trailing tokens untouched", func(t *testing.T) {
+		schema := ai.Schema{Raw: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"opt": map[string]any{"type": "string"}},
+		}}
+
+		for _, raw := range []string{`{"opt":null`, `{"opt":null} trailing`, ``} {
+			got, changed := SanitizeOptionalNullJSON(jsontext.Value(raw), schema)
+			if changed || string(got) != raw {
+				t.Fatalf("expected malformed input %q unchanged, got changed=%v %q", raw, changed, string(got))
+			}
+		}
+	})
+}
+
+func TestOpenAIProviderGenerateTextSanitizesStrictNullToolArgs(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.UnmarshalRead(r.Body, &capturedBody); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{
+			"id": "resp_test_1",
+			"model": "gpt-6.2-sol",
+			"status": "completed",
+			"output": [
+				{
+					"type": "function_call",
+					"call_id": "call_1",
+					"name": "ListPendingApprovalsTool",
+					"arguments": "{\"agreement_id\":null,\"approval_request_id\":null}"
+				},
+				{
+					"type": "message",
+					"role": "assistant",
+					"content": [
+						{"type": "output_text", "text": "{\"summary\":\"ok\",\"note\":null}"}
+					]
+				}
+			],
+			"usage": {"input_tokens": 10, "output_tokens": 5}
+		}`)
+	}))
+	defer srv.Close()
+
+	provider := NewOpenAIProviderWithClient(testOpenAIConfig(srv.URL+"/v1"), t.TempDir(), srv.Client())
+	step, err := provider.GenerateText(context.Background(), ai.TextRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []ai.Message{
+			ai.UserMessage("Check pending approvals"),
+		},
+		Tools: []ai.ToolSpec{
+			{
+				Kind:        ai.ToolKindFunction,
+				Name:        "ListPendingApprovalsTool",
+				Description: "List pending approvals",
+				Schema: ai.Schema{Raw: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"agreement_id":        map[string]any{"type": "integer"},
+						"approval_request_id": map[string]any{"type": "integer"},
+					},
+					"additionalProperties": false,
+				}},
+			},
+		},
+		OutputSchema: &ai.Schema{
+			Name: "TestOut",
+			Raw: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"summary": map[string]any{"type": "string"},
+					"note":    map[string]any{"type": "string"},
+				},
+				"required":             []string{"summary"},
+				"additionalProperties": false,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GenerateText error: %v", err)
+	}
+
+	toolsRaw, ok := capturedBody["tools"].([]any)
+	if !ok || len(toolsRaw) != 1 {
+		t.Fatalf("expected 1 outbound tool spec, got %#v", capturedBody["tools"])
+	}
+	toolMap := toolsRaw[0].(map[string]any)
+	if strict, _ := toolMap["strict"].(bool); !strict {
+		t.Fatalf("expected outbound tool strict=true, got %#v", toolMap)
+	}
+	if len(step.ToolCalls) != 1 || string(step.ToolCalls[0].Arguments) != `{}` {
+		t.Fatalf("expected sanitized tool call arguments {}, got %#v", step.ToolCalls)
+	}
+	if step.Text != `{"summary":"ok"}` {
+		t.Fatalf("expected sanitized output_text {\"summary\":\"ok\"}, got %q", step.Text)
+	}
+}
+
+func TestOpenAIProviderStreamTextSanitizesStrictNullToolArgs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		events := []string{
+			`{"type":"response.created","response":{"id":"resp_stream_1","model":"gpt-6.2-sol"}}`,
+			`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_stream_1","name":"QueryWorkspaceTool","arguments":"{\"resource\":\"investor_portal\",\"section\":null,\"farm_id\":null,\"page\":null}"}}`,
+			`{"type":"response.completed","response":{"id":"resp_stream_1","model":"gpt-6.2-sol","status":"completed","usage":{"input_tokens":12,"output_tokens":4}}}`,
+		}
+		for _, ev := range events {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	provider := NewOpenAIProviderWithClient(testOpenAIConfig(srv.URL+"/v1"), t.TempDir(), srv.Client())
+	var gotCalls []ai.ToolCall
+	for chunk, err := range provider.StreamText(context.Background(), ai.TextRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []ai.Message{
+			ai.UserMessage("Check investor portal"),
+		},
+		Tools: []ai.ToolSpec{
+			{
+				Kind:        ai.ToolKindFunction,
+				Name:        "QueryWorkspaceTool",
+				Description: "Query workspace",
+				Schema: ai.Schema{Raw: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"resource": map[string]any{"type": "string"},
+						"section":  map[string]any{"type": "string"},
+						"farm_id":  map[string]any{"type": "integer"},
+						"page":     map[string]any{"type": "integer"},
+					},
+					"required":             []string{"resource"},
+					"additionalProperties": false,
+				}},
+			},
+		},
+	}) {
+		if err != nil {
+			t.Fatalf("StreamText error: %v", err)
+		}
+		if chunk.Kind == ai.ChunkToolCall && chunk.ToolCall != nil {
+			gotCalls = append(gotCalls, *chunk.ToolCall)
+		}
+	}
+
+	if len(gotCalls) != 1 {
+		t.Fatalf("expected 1 streamed tool call, got %#v", gotCalls)
+	}
+	if string(gotCalls[0].Arguments) != `{"resource":"investor_portal"}` {
+		t.Fatalf("expected sanitized streamed tool args, got %s", string(gotCalls[0].Arguments))
+	}
+}
+

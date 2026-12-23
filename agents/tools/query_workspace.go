@@ -274,12 +274,20 @@ func NewQueryWorkspaceTool(tc Context, queries map[string]QueryDef) ai.DynamicTo
 		}
 
 		belongs, err := userOwnsTeamScope(ctx, tc.User, tc.Team)
-		if err != nil || !belongs {
+		if err != nil {
+			tc.logToolError(ctx, "QueryWorkspaceTool", "team_scope", err)
+			return safeMapError("You do not have access to this workspace resource."), nil
+		}
+		if !belongs {
 			return safeMapError("You do not have access to this workspace resource."), nil
 		}
 
 		allowed, err := tc.allowsAny(ctx, def.Abilities)
-		if err != nil || !allowed {
+		if err != nil {
+			tc.logToolError(ctx, "QueryWorkspaceTool", "authorize:"+resource, err)
+			return safeMapError("You do not have access to this workspace resource."), nil
+		}
+		if !allowed {
 			return safeMapError("You do not have access to this workspace resource."), nil
 		}
 
@@ -304,6 +312,7 @@ func NewQueryWorkspaceTool(tc Context, queries map[string]QueryDef) ai.DynamicTo
 
 		res, err := executeWorkspaceQuery(ctx, tc, resource, def, args, sections, page, limit, search)
 		if err != nil {
+			tc.logToolError(ctx, "QueryWorkspaceTool", "query:"+resource, err)
 			return safeMapError("Unable to complete that action right now. Please try again."), nil
 		}
 		return res, nil

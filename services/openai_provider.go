@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	stdjson "encoding/json"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"net/http"
 	"slices"
@@ -110,6 +113,198 @@ func (p *OpenAIProvider) Name() string {
 // DefaultClassificationModel returns the default OpenAI Decisions model ("gpt-6-luna").
 func (p *OpenAIProvider) DefaultClassificationModel() string {
 	return defaultOpenAIClassificationModel
+}
+
+// GenerateText delegates to the built-in OpenAI Responses provider and strips
+// null values for optional non-nullable schema fields emitted under strict mode.
+func (p *OpenAIProvider) GenerateText(ctx context.Context, req ai.TextRequest) (ai.TextStep, error) {
+	step, err := p.TextProvider.GenerateText(ctx, req)
+	if err != nil {
+		return step, err
+	}
+
+	if len(step.ToolCalls) > 0 && len(req.Tools) > 0 {
+		toolSchemas := indexToolSchemas(req.Tools)
+		for i := range step.ToolCalls {
+			sc, ok := toolSchemas[step.ToolCalls[i].Name]
+			if !ok {
+				continue
+			}
+			if cleaned, changed := SanitizeOptionalNullJSON(step.ToolCalls[i].Arguments, sc); changed {
+				step.ToolCalls[i].Arguments = cleaned
+			}
+		}
+	}
+
+	if req.OutputSchema != nil && len(req.OutputSchema.Raw) > 0 && strings.TrimSpace(step.Text) != "" {
+		if cleaned, changed := SanitizeOptionalNullJSON(jsontext.Value(step.Text), *req.OutputSchema); changed {
+			step.Text = string(cleaned)
+		}
+	}
+
+	return step, nil
+}
+
+// StreamText delegates to the built-in OpenAI Responses provider and strips
+// null values for optional non-nullable schema fields on emitted tool calls.
+func (p *OpenAIProvider) StreamText(ctx context.Context, req ai.TextRequest) iter.Seq2[ai.StreamChunk, error] {
+	toolSchemas := indexToolSchemas(req.Tools)
+	return func(yield func(ai.StreamChunk, error) bool) {
+		for chunk, err := range p.TextProvider.StreamText(ctx, req) {
+			if err != nil {
+				yield(chunk, err)
+				return
+			}
+			if chunk.Kind == ai.ChunkToolCall && chunk.ToolCall != nil {
+				if sc, ok := toolSchemas[chunk.ToolCall.Name]; ok {
+					if cleaned, changed := SanitizeOptionalNullJSON(chunk.ToolCall.Arguments, sc); changed {
+						tc := *chunk.ToolCall
+						tc.Arguments = cleaned
+						chunk.ToolCall = &tc
+					}
+				}
+			}
+			if !yield(chunk, nil) {
+				return
+			}
+		}
+	}
+}
+
+// SanitizeOptionalNullJSON removes null entries for optional, non-nullable object
+// properties defined in schema. Required fields, explicitly nullable fields, and
+// unknown keys are preserved so schema validation continues to reject invalid input.
+func SanitizeOptionalNullJSON(raw jsontext.Value, schema ai.Schema) (jsontext.Value, bool) {
+	if len(raw) == 0 || len(schema.Raw) == 0 {
+		return raw, false
+	}
+
+	dec := stdjson.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return raw, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return raw, false
+	}
+
+	cleaned, changed := stripOptionalNulls(decoded, schema.Raw)
+	if !changed {
+		return raw, false
+	}
+
+	b, err := stdjson.Marshal(cleaned)
+	if err != nil {
+		return raw, false
+	}
+	return jsontext.Value(b), true
+}
+
+func indexToolSchemas(tools []ai.ToolSpec) map[string]ai.Schema {
+	out := make(map[string]ai.Schema, len(tools))
+	for _, t := range tools {
+		if t.Name != "" && len(t.Schema.Raw) > 0 {
+			out[t.Name] = t.Schema
+		}
+	}
+	return out
+}
+
+func stripOptionalNulls(val any, node map[string]any) (any, bool) {
+	if node == nil {
+		return val, false
+	}
+
+	switch v := val.(type) {
+	case map[string]any:
+		if props, ok := node["properties"].(map[string]any); ok && len(props) > 0 {
+			reqSet := schemaRequiredKeys(node)
+			changed := false
+			for k, elem := range v {
+				propNode, hasProp := props[k].(map[string]any)
+				if !hasProp {
+					continue
+				}
+				if elem == nil {
+					if !reqSet[k] && !schemaAllowsNull(propNode) {
+						delete(v, k)
+						changed = true
+					}
+					continue
+				}
+				if nextElem, subChanged := stripOptionalNulls(elem, propNode); subChanged {
+					v[k] = nextElem
+					changed = true
+				}
+			}
+			return v, changed
+		}
+		if apNode, ok := node["additionalProperties"].(map[string]any); ok {
+			changed := false
+			for k, elem := range v {
+				if elem == nil {
+					continue
+				}
+				if nextElem, subChanged := stripOptionalNulls(elem, apNode); subChanged {
+					v[k] = nextElem
+					changed = true
+				}
+			}
+			return v, changed
+		}
+	case []any:
+		if itemNode, ok := node["items"].(map[string]any); ok {
+			changed := false
+			for i, elem := range v {
+				if elem == nil {
+					continue
+				}
+				if nextElem, subChanged := stripOptionalNulls(elem, itemNode); subChanged {
+					v[i] = nextElem
+					changed = true
+				}
+			}
+			return v, changed
+		}
+	}
+
+	return val, false
+}
+
+func schemaRequiredKeys(node map[string]any) map[string]bool {
+	out := map[string]bool{}
+	switch req := node["required"].(type) {
+	case []string:
+		for _, k := range req {
+			out[k] = true
+		}
+	case []any:
+		for _, item := range req {
+			if s, ok := item.(string); ok {
+				out[s] = true
+			}
+		}
+	}
+	return out
+}
+
+func schemaAllowsNull(node map[string]any) bool {
+	switch typ := node["type"].(type) {
+	case string:
+		return typ == "null"
+	case []string:
+		return slices.Contains(typ, "null")
+	case []any:
+		for _, item := range typ {
+			if s, ok := item.(string); ok && s == "null" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *OpenAIProvider) decisionsEndpoint() string {
