@@ -151,6 +151,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 			b.Text("tool_results").Nullable()
 			b.Text("usage")
 			b.Text("meta")
+			b.Text("approval_state").Nullable()
 			b.Text("steps").Nullable()
 			b.String("status").Length(25).Default("completed")
 			b.Timestamps()
@@ -512,7 +513,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 		"agent":            `App\Ai\Agents\FarmwellAssistant`,
 		"role":             "user",
 		"content":          "How much did we spend on feed?",
-		"attachments":      "[]",
+		"attachments":      fmt.Sprintf(`[{"type":"stored-image","disk":"farmwell_private","path":"assistant-attachments/%d/%d/receipt.jpg","name":"Feed Receipt.jpg","mime":"image/jpeg"}]`, team.ID, membership.ID),
 		"tool_calls":       "[]",
 		"tool_results":     "[]",
 		"usage":            "{}",
@@ -905,7 +906,13 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	var hist struct {
 		ActiveConversationID string `json:"activeConversationId"`
 		Messages             []struct {
-			ID        string `json:"id"`
+			ID          string `json:"id"`
+			Attachments []struct {
+				Index int    `json:"index"`
+				Name  string `json:"name"`
+				Kind  string `json:"kind"`
+				URL   string `json:"url"`
+			} `json:"attachments"`
 			ToolCalls []struct {
 				ID         string `json:"id"`
 				Name       string `json:"name"`
@@ -921,6 +928,11 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	}
 	if hist.ActiveConversationID != convID || len(hist.Messages) != 3 {
 		t.Fatalf("unexpected assistant history header: active=%q len=%d body=%s", hist.ActiveConversationID, len(hist.Messages), histRes.Body)
+	}
+	msg1Atts := hist.Messages[0].Attachments
+	if len(msg1Atts) != 1 || msg1Atts[0].Name != "Feed Receipt.jpg" || msg1Atts[0].Kind != "image" ||
+		!strings.HasSuffix(msg1Atts[0].URL, "/assistant/messages/aaaaaaaa-1111-2222-3333-444444444444/attachments/0") {
+		t.Fatalf("expected translated legacy attachment on message 1, got %+v", msg1Atts)
 	}
 	msg3 := hist.Messages[2]
 	if msg3.InputForm == nil || msg3.InputForm["ui_type"] != "input_form" || msg3.InputForm["title"] != "Funding Release Details" {
@@ -939,4 +951,46 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	// Verify notification inbox pagination and recent feed deserialize the migrated approval notification.
 	client.WithHeader("Accept", "application/json").Get("/legacy-farm-co/notifications/recent").AssertOK()
 	client.Get("/legacy-farm-co/notifications").AssertOK()
+}
+
+func TestPHPSchemaCutoverRejectsPendingApprovals(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+
+	_, _, _, _, _, _, _, convID := setupLegacyPHPDatabase(t, ctx)
+
+	// Case A: Non-completed/non-failed status (awaiting_approval) rejects both dry-run and force.
+	if _, err := db.Table("agent_conversation_messages").
+		WhereEq("id", "cccccccc-1111-2222-3333-444444444444").
+		Update(ctx, db.Values{"status": "awaiting_approval"}); err != nil {
+		t.Fatalf("mark message awaiting_approval: %v", err)
+	}
+	for _, opts := range []commands.UpgradePHPSchemaOptions{{DryRun: true}, {Force: true}} {
+		_, err := commands.UpgradePHPSchemaToNative(ctx, opts)
+		if err == nil || !strings.Contains(err.Error(), "pending AI tool approvals") || !strings.Contains(err.Error(), convID) {
+			t.Fatalf("expected awaiting_approval preflight error (opts=%+v), got: %v", opts, err)
+		}
+	}
+	if err := commands.CheckNativeSchema(ctx); err == nil {
+		t.Fatalf("expected database to remain untouched after awaiting_approval rejection")
+	}
+
+	// Case B: Completed status with non-empty approval_state also rejects both dry-run and force.
+	if _, err := db.Table("agent_conversation_messages").
+		WhereEq("id", "cccccccc-1111-2222-3333-444444444444").
+		Update(ctx, db.Values{
+			"status":         "completed",
+			"approval_state": `{"pending":[{"id":"call_99"}]}`,
+		}); err != nil {
+		t.Fatalf("set message approval_state: %v", err)
+	}
+	for _, opts := range []commands.UpgradePHPSchemaOptions{{DryRun: true}, {Force: true}} {
+		_, err := commands.UpgradePHPSchemaToNative(ctx, opts)
+		if err == nil || !strings.Contains(err.Error(), "pending AI tool approvals") || !strings.Contains(err.Error(), convID) {
+			t.Fatalf("expected approval_state preflight error (opts=%+v), got: %v", opts, err)
+		}
+	}
+	if err := commands.CheckNativeSchema(ctx); err == nil {
+		t.Fatalf("expected database to remain untouched after approval_state rejection")
+	}
 }

@@ -7,6 +7,8 @@ import (
 	"encoding/json/jsontext"
 	"flag"
 	"fmt"
+	"mime"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -949,7 +951,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 			"CAST(meta AS TEXT) AS meta",
 		}
 		hasCreatedAt := false
-		for _, opt := range []string{"participant_type", "participant_id", "user_id", "status", "steps", "created_at", "updated_at"} {
+		for _, opt := range []string{"participant_type", "participant_id", "user_id", "status", "steps", "approval_state", "created_at", "updated_at"} {
 			hasCol, colErr := schema.HasColumn(ctx, "agent_conversation_messages", opt)
 			if colErr != nil {
 				return nil, nil, colErr
@@ -958,7 +960,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 				continue
 			}
 			switch opt {
-			case "participant_id", "user_id", "steps":
+			case "participant_id", "user_id", "steps", "approval_state":
 				selectExprs = append(selectExprs, "CAST("+opt+" AS TEXT) AS "+opt)
 			case "created_at":
 				hasCreatedAt = true
@@ -982,6 +984,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 			ToolCalls       *string    `db:"tool_calls"`
 			ToolResults     *string    `db:"tool_results"`
 			Steps           *string    `db:"steps"`
+			ApprovalState   *string    `db:"approval_state"`
 			Usage           *string    `db:"usage"`
 			Meta            *string    `db:"meta"`
 			CreatedAt       *time.Time `db:"created_at"`
@@ -997,12 +1000,39 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 			return nil, nil, err
 		}
 
+		pendingConvSet := map[string]struct{}{}
 		msgs = make([]nativeConversationMessageRow, 0, len(rawRows))
+		for _, r := range rawRows {
+			st := strings.ToLower(strings.TrimSpace(derefStr(r.Status)))
+			isPendingStatus := st != "" && st != string(ai.MessageStatusCompleted) && st != string(ai.MessageStatusFailed)
+			rawApproval := strings.TrimSpace(derefStr(r.ApprovalState))
+			hasApprovalState := rawApproval != "" && rawApproval != "null" && rawApproval != "{}" && rawApproval != "[]"
+			if isPendingStatus || hasApprovalState {
+				pendingConvSet[r.ConversationID] = struct{}{}
+			}
+		}
+		if len(pendingConvSet) > 0 {
+			pendingConvIDs := make([]string, 0, len(pendingConvSet))
+			for convID := range pendingConvSet {
+				pendingConvIDs = append(pendingConvIDs, convID)
+			}
+			slices.Sort(pendingConvIDs)
+			return nil, nil, fmt.Errorf(
+				"ops:upgrade-php-schema: found %d conversation(s) with pending AI tool approvals or incomplete turns (%s); approve or decline all pending assistant actions before running cutover",
+				len(pendingConvIDs),
+				strings.Join(pendingConvIDs, ", "),
+			)
+		}
+
 		for _, r := range rawRows {
 			content := derefStr(r.Content)
 			partsJSON, callsOut, resultsOut, err := translateLegacyMessageToolHistory(content, r.ToolCalls, r.ToolResults, r.Steps)
 			if err != nil {
 				return nil, nil, fmt.Errorf("ops:upgrade-php-schema: translate message %s tool history: %w", r.ID, err)
+			}
+			attachmentsOut, err := translateLegacyAttachments(r.Attachments)
+			if err != nil {
+				return nil, nil, fmt.Errorf("ops:upgrade-php-schema: translate message %s attachments: %w", r.ID, err)
 			}
 			agentName := normalizeLegacyAgentName(derefStr(r.Agent))
 			if convAgents[r.ConversationID] == "" {
@@ -1025,7 +1055,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 				Status:         cmp.Or(strings.TrimSpace(derefStr(r.Status)), string(ai.MessageStatusCompleted)),
 				Content:        content,
 				Parts:          partsJSON,
-				Attachments:    r.Attachments,
+				Attachments:    attachmentsOut,
 				ToolCalls:      callsOut,
 				ToolResults:    resultsOut,
 				Usage:          r.Usage,
@@ -1827,4 +1857,79 @@ func normalizeToolResultOutput(raw any, denied, failed bool) (jsontext.Value, er
 	}
 
 	return jsontext.Value(payload), nil
+}
+
+func translateLegacyAttachments(rawPtr *string) (*string, error) {
+	raw := strings.TrimSpace(derefStr(rawPtr))
+	if raw == "" || raw == "null" || raw == "[]" {
+		return nil, nil
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("decode attachments: %w", err)
+	}
+	out := make([]ai.Attachment, 0, len(entries))
+	for _, entry := range entries {
+		kindStr := strField(entry, "kind")
+		typeStr := strField(entry, "type")
+		disk := strField(entry, "disk")
+		relPath := strField(entry, "path")
+		urlStr := strField(entry, "url")
+		filename := cmp.Or(strField(entry, "filename"), strField(entry, "name"))
+		mediaType := cmp.Or(strField(entry, "media_type"), strField(entry, "mime"), strField(entry, "mime_type"))
+
+		var kind ai.AttachmentKind
+		if kindStr != "" {
+			kind = ai.AttachmentKind(kindStr)
+		} else {
+			switch typeStr {
+			case "stored-image", "stored-document":
+				kind = ai.AttachmentStorage
+			case "remote-image", "remote-document":
+				kind = ai.AttachmentURL
+			default:
+				if relPath != "" {
+					kind = ai.AttachmentStorage
+				} else if urlStr != "" {
+					kind = ai.AttachmentURL
+				} else {
+					continue
+				}
+			}
+		}
+
+		if mediaType == "" {
+			mediaType = mime.TypeByExtension(strings.ToLower(filepath.Ext(cmp.Or(relPath, filename))))
+			if mediaType == "" {
+				if strings.Contains(typeStr, "image") {
+					mediaType = "image/jpeg"
+				} else {
+					mediaType = "application/octet-stream"
+				}
+			}
+		}
+
+		out = append(out, ai.Attachment{
+			Kind:      kind,
+			MediaType: mediaType,
+			Filename:  filename,
+			Disk:      disk,
+			Path:      relPath,
+			URL:       urlStr,
+		})
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("marshal attachments: %w", err)
+	}
+	s := string(b)
+	return &s, nil
+}
+
+func strField(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
 }
