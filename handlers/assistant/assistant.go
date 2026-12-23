@@ -439,6 +439,7 @@ func Send(r *web.Request) *web.Response {
 	}
 
 	pending := def.Prompt(messageText).
+		Provider(AssistantProvider(turnCtx)).
 		Model(selectedModel).
 		Conversation(ai.ConversationID(conversationID), owner)
 	if len(attachments) > 0 {
@@ -715,6 +716,7 @@ func ResolveApprovals(r *web.Request) *web.Response {
 	}
 
 	stream := def.Resume(ai.ConversationID(conversationID), decisions, owner).
+		Provider(AssistantProvider(turnCtx)).
 		Model(AssistantModel(turnCtx)).
 		Stream(turnCtx)
 

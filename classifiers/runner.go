@@ -11,8 +11,8 @@ import (
 	"go.laravel.com/ai"
 	"go.laravel.com/storage"
 
+	aiactions "app/actions/ai"
 	"app/enums"
-	"app/services"
 )
 
 // SupportedImageMIMETypes mirrors App\Ai\ClassificationRunner::SupportedImageMimeTypes.
@@ -33,12 +33,7 @@ func IsClassificationEnabled(ctx context.Context) bool {
 		return true
 	}
 
-	svc := services.From(ctx)
-	if svc == nil {
-		return true
-	}
-
-	return svc.AIConfig.ClassificationEnabled
+	return aiactions.ResolveAIConfig(ctx).ClassificationEnabled
 }
 
 // IsSupportedImage reports whether media has a MIME type supported by classification models.
@@ -88,14 +83,13 @@ func Run(
 		return nil, nil
 	}
 
+	cfg := aiactions.ResolveAIConfig(ctx)
 	configuredTimeout := 10
-	configuredModel := ""
-	if svc := services.From(ctx); svc != nil {
-		if svc.AIConfig.ClassificationTimeout > 0 {
-			configuredTimeout = svc.AIConfig.ClassificationTimeout
-		}
-		configuredModel = strings.TrimSpace(svc.AIConfig.ClassificationModel)
+	if cfg.ClassificationTimeout > 0 {
+		configuredTimeout = cfg.ClassificationTimeout
 	}
+	configuredProvider := strings.TrimSpace(cfg.ClassificationProvider)
+	configuredModel := strings.TrimSpace(cfg.ClassificationModel)
 
 	effectiveTimeout := configuredTimeout
 	if timeoutSeconds > 0 {
@@ -106,6 +100,9 @@ func Run(
 	}
 
 	req := pending.Timeout(time.Duration(effectiveTimeout) * time.Second)
+	if configuredProvider != "" {
+		req = req.Provider(ai.Provider(configuredProvider))
+	}
 	if configuredModel != "" {
 		req = req.Model(configuredModel)
 	}

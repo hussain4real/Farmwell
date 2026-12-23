@@ -1638,6 +1638,80 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
                         summary: 'gpt-6.2-sol',
                     },
                 },
+                aiSettings: {
+                    effective: {
+                        defaultProvider: 'openai',
+                        assistantModel: 'gpt-6.2-sol',
+                        assistantFastModel: 'gpt-6-luna',
+                        summaryModel: 'gpt-6.2-sol',
+                        classificationEnabled: true,
+                        classificationProvider: 'gemini',
+                        classificationModel: 'gemini-decision-2',
+                        classificationTimeout: 10,
+                        hasOverrides: false,
+                        updatedAt: null,
+                        updatedByName: null,
+                    },
+                    envDefaults: {
+                        defaultProvider: 'openai',
+                        assistantModel: 'gpt-6.2-sol',
+                        assistantFastModel: 'gpt-6-luna',
+                        summaryModel: 'gpt-6.2-sol',
+                        classificationEnabled: true,
+                        classificationProvider: 'gemini',
+                        classificationModel: 'gemini-decision-2',
+                    },
+                    catalog: {
+                        textProviders: [
+                            {
+                                id: 'openai',
+                                label: 'OpenAI',
+                                envKeyName: 'OPENAI_API_KEY',
+                                configured: true,
+                                defaultModel: 'gpt-6.2-sol',
+                                fastDefaultModel: 'gpt-6-luna',
+                                models: [
+                                    {
+                                        id: 'gpt-6.2-sol',
+                                        displayName: 'GPT-6.2 Sol',
+                                        inputPerMillion: 2.5,
+                                        outputPerMillion: 10,
+                                        contextLimit: 200000,
+                                        curated: true,
+                                    },
+                                    {
+                                        id: 'gpt-6-luna',
+                                        displayName: 'GPT-6 Luna',
+                                        inputPerMillion: 0.25,
+                                        outputPerMillion: 1,
+                                        contextLimit: 200000,
+                                        curated: true,
+                                    },
+                                ],
+                            },
+                        ],
+                        classificationProviders: [
+                            {
+                                id: 'gemini',
+                                label: 'Google Gemini Decisions',
+                                envKeyName: 'GEMINI_API_KEY',
+                                configured: true,
+                                defaultModel: 'gemini-decision-2',
+                                fastDefaultModel: 'gemini-decision-2',
+                                models: [
+                                    {
+                                        id: 'gemini-decision-2',
+                                        displayName: 'Gemini Decision 2',
+                                        inputPerMillion: 0.1,
+                                        outputPerMillion: 0.2,
+                                        contextLimit: 128000,
+                                        curated: true,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                },
                 errors: {},
             },
             clearHistory: false,
@@ -1650,6 +1724,8 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
 
     const populatedHtml = renderedHtml(populatedPage.body);
     assert.match(populatedHtml, /AI Usage &amp; Costs/);
+    assert.match(populatedHtml, /Provider &amp; Model Configuration/);
+    assert.match(populatedHtml, /Confirm &amp; Save/);
     assert.match(populatedHtml, /gpt-6\.2-sol/);
     assert.match(populatedHtml, /\$0\.0560/);
     assert.match(populatedHtml, /unpriced-experimental/);
