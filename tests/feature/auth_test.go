@@ -885,3 +885,185 @@ func TestTeamPathRewriteAndRouteCoexistence(t *testing.T) {
 	client.ActingAs(&user).Get("/email/verify/1/invalid").AssertForbidden()
 	client.ActingAs(&user).Get("/invitations/missing-code/accept").AssertNotFound()
 }
+
+func TestAuthenticatedRedirectsOnGuestRoutesAndPilotHome(t *testing.T) {
+	t.Run("authenticated owner redirects to team dashboard on guest routes", func(t *testing.T) {
+		client := tests.New(t)
+		configurePhoneServices(client, services.PhoneLoginConfig{
+			Enabled:  true,
+			Provider: "infobip",
+		})
+		owner := client.Create(factories.User)
+		team, err := policies.PersonalTeam(client.Context(), &owner)
+		if err != nil || team == nil {
+			t.Fatalf("expected personal team: team=%v err=%v", team, err)
+		}
+
+		expected := "/" + team.Slug + "/dashboard"
+		for _, path := range []string{"/login", "/register", "/forgot-password", "/login/phone"} {
+			res := client.ActingAs(&owner).WithoutRedirects().Get(path)
+			res.AssertRedirect(expected)
+			if strings.Contains(res.Header.Get("Location"), "/_t/") {
+				t.Fatalf("redirect leaked internal /_t/ prefix: %s", res.Header.Get("Location"))
+			}
+		}
+
+		client.ActingAs(&owner).Get(expected).AssertOK()
+	})
+
+	t.Run("authenticated investor-only user redirects to investor portal", func(t *testing.T) {
+		client := tests.New(t)
+		investor := client.Create(factories.User)
+		team := client.Create(factories.Team)
+		if err := model.Create(client.Context(), &models.Membership{
+			TeamID: team.ID,
+			UserID: investor.ID,
+			Role:   enums.TeamRoleInvestor.String(),
+		}); err != nil {
+			t.Fatalf("create investor membership: %v", err)
+		}
+		if err := model.Update(client.Context(), &investor, db.Values{"current_team_id": team.ID}); err != nil {
+			t.Fatalf("set current team: %v", err)
+		}
+
+		expected := "/" + team.Slug + "/investor-portal"
+		client.ActingAs(&investor).WithoutRedirects().Get("/login").AssertRedirect(expected)
+	})
+
+	t.Run("full-workspace pilot host home redirects authenticated users directly and guests to login", func(t *testing.T) {
+		client := tests.New(t)
+		configurePhoneServices(client, services.PhoneLoginConfig{
+			Enabled:       true,
+			Provider:      "infobip",
+			PilotHost:     "app.farmwell.test",
+			FullWorkspace: true,
+		})
+
+		owner := client.Create(factories.User)
+		ownerTeam, err := policies.PersonalTeam(client.Context(), &owner)
+		if err != nil || ownerTeam == nil {
+			t.Fatalf("expected owner team: team=%v err=%v", ownerTeam, err)
+		}
+
+		investor := client.Create(factories.User)
+		invTeam := client.Create(factories.Team)
+		if err := model.Create(client.Context(), &models.Membership{
+			TeamID: invTeam.ID,
+			UserID: investor.ID,
+			Role:   enums.TeamRoleInvestor.String(),
+		}); err != nil {
+			t.Fatalf("create investor membership: %v", err)
+		}
+		if err := model.Update(client.Context(), &investor, db.Values{"current_team_id": invTeam.ID}); err != nil {
+			t.Fatalf("set investor current team: %v", err)
+		}
+
+		// Authenticated users launch PWA start_url "/" directly to their workspace home.
+		client.ActingAs(&owner).WithoutRedirects().Get("https://app.farmwell.test/").
+			AssertRedirect("/" + ownerTeam.Slug + "/dashboard")
+		client.ActingAs(&investor).WithoutRedirects().Get("https://app.farmwell.test/").
+			AssertRedirect("/" + invTeam.Slug + "/investor-portal")
+
+		// Guest with Infobip enabled -> /login/phone; with Infobip disabled -> /login.
+		client.WithoutRedirects().Get("https://app.farmwell.test/").AssertRedirect("/login/phone")
+		services.From(client.Context()).Infobip = nil
+		client.WithoutRedirects().Get("https://app.farmwell.test/").AssertRedirect("/login")
+	})
+
+	t.Run("authenticated user with no active teams redirects safely without 500", func(t *testing.T) {
+		client := tests.New(t)
+		regular := client.Create(factories.User)
+		if _, err := db.Table("team_members").WhereEq("user_id", regular.ID).Delete(client.Context()); err != nil {
+			t.Fatalf("remove regular memberships: %v", err)
+		}
+		if err := model.Update(client.Context(), &regular, db.Values{"current_team_id": nil}); err != nil {
+			t.Fatalf("clear regular current team: %v", err)
+		}
+		client.ActingAs(&regular).WithoutRedirects().Get("/login").AssertRedirect("/settings/teams")
+
+		superRole := enums.PlatformRoleSuperAdmin.String()
+		admin := client.Create(factories.User)
+		if _, err := db.Table("team_members").WhereEq("user_id", admin.ID).Delete(client.Context()); err != nil {
+			t.Fatalf("remove admin memberships: %v", err)
+		}
+		if err := model.Update(client.Context(), &admin, db.Values{
+			"current_team_id": nil,
+			"platform_role":   superRole,
+		}); err != nil {
+			t.Fatalf("update super admin: %v", err)
+		}
+		client.ActingAs(&admin).WithoutRedirects().Get("/login").AssertRedirect("/platform")
+	})
+
+	t.Run("restricted pilot host redirects verified pilot user to invited team and blocks others", func(t *testing.T) {
+		client := tests.New(t)
+		configurePhoneServices(client, services.PhoneLoginConfig{
+			Enabled:       true,
+			Provider:      "infobip",
+			PilotHost:     "pilot.farmwell.test",
+			FullWorkspace: false,
+		})
+
+		user := client.Create(factories.User)
+		phone := "+97455551111"
+		verifiedAt := time.Now().UTC()
+		if err := model.Update(client.Context(), &user, db.Values{
+			"phone":             phone,
+			"phone_verified_at": verifiedAt,
+		}); err != nil {
+			t.Fatalf("update phone user: %v", err)
+		}
+
+		uninvitedTeam := client.Create(factories.Team)
+		invitedTeam := client.Create(factories.Team)
+		acceptedAt := time.Now().UTC()
+		inv := models.TeamInvitation{
+			TeamID:     invitedTeam.ID,
+			Phone:      &phone,
+			Role:       enums.TeamRoleOperator.String(),
+			InvitedBy:  user.ID,
+			AcceptedAt: &acceptedAt,
+		}
+		if err := model.Create(client.Context(), &inv); err != nil {
+			t.Fatalf("create invitation: %v", err)
+		}
+		for _, tm := range []models.Team{uninvitedTeam, invitedTeam} {
+			if err := model.Create(client.Context(), &models.Membership{
+				TeamID: tm.ID,
+				UserID: user.ID,
+				Role:   enums.TeamRoleOperator.String(),
+			}); err != nil {
+				t.Fatalf("create membership: %v", err)
+			}
+		}
+		// Even if user's current_team_id points to an uninvited team, redirect must stay on invitedTeam.
+		if err := model.Update(client.Context(), &user, db.Values{"current_team_id": uninvitedTeam.ID}); err != nil {
+			t.Fatalf("set current team to uninvited: %v", err)
+		}
+
+		expected := "/" + invitedTeam.Slug + "/dashboard"
+		for _, tc := range []struct {
+			path  string
+			route string
+			mw    web.Middleware
+		}{
+			{path: "https://pilot.farmwell.test/", route: "home", mw: appmw.EnsurePilotPhoneAccess{}},
+			{path: "https://pilot.farmwell.test/login", route: "login", mw: appmw.EnsurePilotPhoneAccess{}},
+			{path: "https://pilot.farmwell.test/login/phone", route: "phone-login.show", mw: appmw.RedirectIfAuthenticated{}},
+		} {
+			reqAllowed := makeRequest(client.Context(), &user, http.MethodGet, tc.path, tc.route, nil, map[string]any{
+				appmw.PilotPhoneUserSessionKey: user.ID,
+			})
+			resAllowed := tc.mw.Handle(reqAllowed, func(*web.Request) *web.Response { return web.Text("next") })
+			if resAllowed.Status != http.StatusFound || resAllowed.Header.Get("Location") != expected {
+				t.Fatalf("%s with pilot session: got status=%d location=%q, want 302 %q", tc.path, resAllowed.Status, resAllowed.Header.Get("Location"), expected)
+			}
+
+			reqNoPilot := makeRequest(client.Context(), &user, http.MethodGet, tc.path, tc.route, nil, nil)
+			resNoPilot := tc.mw.Handle(reqNoPilot, func(*web.Request) *web.Response { return web.Text("next") })
+			if resNoPilot.Status != http.StatusForbidden {
+				t.Fatalf("%s without pilot session: got status=%d, want 403", tc.path, resNoPilot.Status)
+			}
+		}
+	})
+}
