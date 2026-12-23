@@ -592,7 +592,9 @@ func Suggestions(r *web.Request) *web.Response {
 				items = append(items, s)
 			}
 		}
-		return web.JSON(map[string]any{"suggestions": normalizeSuggestions(items)})
+		if normalized := normalizeSuggestions(items); len(normalized) > 0 {
+			return web.JSON(map[string]any{"suggestions": normalized})
+		}
 	}
 
 	var lines []string
@@ -630,14 +632,16 @@ func Suggestions(r *web.Request) *web.Response {
 	}
 
 	suggestions := normalizeSuggestions(res.Output.Suggestions)
-	meta["suggestions"] = suggestions
-	if encoded, err := json.Marshal(meta); err == nil {
-		_, _ = db.Table("agent_conversation_messages").
-			WhereEq("id", latest.ID).
-			Update(r, db.Values{
-				"meta":       string(encoded),
-				"updated_at": date.Now(r).UTC(),
-			})
+	if len(suggestions) > 0 {
+		meta["suggestions"] = suggestions
+		if encoded, err := json.Marshal(meta); err == nil {
+			_, _ = db.Table("agent_conversation_messages").
+				WhereEq("id", latest.ID).
+				Update(r, db.Values{
+					"meta":       string(encoded),
+					"updated_at": date.Now(r).UTC(),
+				})
+		}
 	}
 
 	return web.JSON(map[string]any{"suggestions": suggestions})

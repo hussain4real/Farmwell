@@ -1733,6 +1733,26 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
     assert.match(populatedHtml, /via Aminu Hussain/);
     assert.match(populatedHtml, /role="region"/);
     assert.match(populatedHtml, /scope="col"/);
+    assert.match(populatedHtml, /data-testid="toggle-all-ai-sections"/);
+    assert.match(
+        populatedHtml,
+        /data-testid="toggle-section-provider-settings"/,
+    );
+    assert.match(populatedHtml, /data-testid="toggle-section-filters"/);
+    assert.match(populatedHtml, /data-testid="toggle-section-overview"/);
+    assert.match(populatedHtml, /data-testid="toggle-section-daily-usage"/);
+    assert.match(
+        populatedHtml,
+        /data-testid="toggle-section-cost-by-feature"/,
+    );
+    assert.match(populatedHtml, /data-testid="toggle-section-cost-by-model"/);
+    assert.match(populatedHtml, /data-testid="toggle-section-cost-by-user"/);
+    assert.match(
+        populatedHtml,
+        /data-testid="toggle-section-cost-by-workspace"/,
+    );
+    assert.match(populatedHtml, /data-testid="toggle-section-recent-calls"/);
+    assert.match(populatedHtml, /aria-expanded="true"/);
 });
 
 test('the assistant submits approval choices only after every current card has a decision', () => {
@@ -1917,4 +1937,210 @@ test('confirmation cards render record names for lists, nested rows and invitati
 
     assert.match(invitation, />grower@example\.test<\/dd>/);
     assert.doesNotMatch(invitation, /private-invite-code/);
+});
+
+test('useFarmwellAssistant fetches follow-up suggestions immediately after sendPrompt without a useEffect flush', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const internals =
+        React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    const states = [];
+    const refs = [];
+    const memos = [];
+    const initialEffects = [];
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+
+    const createRunner =
+        (hookFn) =>
+        (flushInitialEffects = false) => {
+            let stateIndex = 0;
+            let refIndex = 0;
+            let memoIndex = 0;
+            const prevDispatcher = internals.H;
+            internals.H = {
+                use() {
+                    return pageValue;
+                },
+                useContext() {
+                    return pageValue;
+                },
+                useState(initial) {
+                    const idx = stateIndex++;
+
+                    if (!(idx in states)) {
+                        states[idx] =
+                            typeof initial === 'function' ? initial() : initial;
+                    }
+
+                    const setState = (next) => {
+                        states[idx] =
+                            typeof next === 'function'
+                                ? next(states[idx])
+                                : next;
+                    };
+
+                    return [states[idx], setState];
+                },
+                useRef(initial) {
+                    const idx = refIndex++;
+
+                    if (!(idx in refs)) {
+                        refs[idx] = { current: initial };
+                    }
+
+                    return refs[idx];
+                },
+                useMemo(factory, deps) {
+                    const idx = memoIndex++;
+                    const previous = memos[idx];
+
+                    if (!previous || !depsEqual(previous.deps, deps)) {
+                        memos[idx] = { value: factory(), deps };
+                    }
+
+                    return memos[idx].value;
+                },
+                useCallback(fn, deps) {
+                    const idx = memoIndex++;
+                    const previous = memos[idx];
+
+                    if (!previous || !depsEqual(previous.deps, deps)) {
+                        memos[idx] = { value: fn, deps };
+                    }
+
+                    return memos[idx].value;
+                },
+                useEffect(create) {
+                    if (flushInitialEffects) {
+                        initialEffects.push(create);
+                    }
+                },
+            };
+
+            try {
+                return hookFn();
+            } finally {
+                internals.H = prevDispatcher;
+            }
+        };
+    const render = createRunner(() => useFarmwellAssistant());
+
+    const requestedUrls = [];
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+    globalThis.fetch = async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+
+        if (url === '/test-farm/assistant/messages') {
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"conv-1"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"No pending approvals."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (url === '/test-farm/assistant?conversation_id=conv-1') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        { id: 'conv-1', title: 'Test', updated_at: null },
+                    ],
+                    activeConversationId: 'conv-1',
+                    messages: [
+                        {
+                            id: 'u1',
+                            role: 'user',
+                            content: 'Any approvals?',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                        {
+                            id: 'a1',
+                            role: 'assistant',
+                            content: 'No pending approvals.',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                    ],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations/conv-1/suggestions') {
+            return new Response(
+                JSON.stringify({
+                    suggestions: ['Show open tasks', 'View recent expenses'],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    try {
+        // Initial mount flushes effects once; subsequent renders do NOT flush effects.
+        const initial = render(true);
+
+        for (const fn of initialEffects) {
+            fn();
+        }
+
+        await initial.sendPrompt('Any approvals?');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        assert.ok(
+            requestedUrls.includes(
+                '/test-farm/assistant/conversations/conv-1/suggestions',
+            ),
+            `Expected suggestions endpoint to be fetched, got: ${JSON.stringify(requestedUrls)}`,
+        );
+
+        const afterTurn = render(false);
+        assert.deepEqual(afterTurn.followUpSuggestions, [
+            'Show open tasks',
+            'View recent expenses',
+        ]);
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
 });
