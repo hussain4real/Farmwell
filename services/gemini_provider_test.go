@@ -3,12 +3,14 @@ package services
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.laravel.com/ai"
 	"go.laravel.com/config"
@@ -342,5 +344,77 @@ func TestGeminiProviderEncodeInputDeduplicatesReplayedFunctionCalls(t *testing.T
 	fc2 := encoded[4].(map[string]any)
 	if fc2["id"] != "fc_2" || fc2["name"] != "GetWorkspaceOverviewTool" {
 		t.Fatalf("expected fallback fc_2, got %#v", fc2)
+	}
+}
+
+func TestGeminiProviderStreamTextReportsTransportErrorInsteadOfCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL
+	client := srv.Client()
+	srv.Close()
+
+	provider := NewGeminiProviderWithClient(testGeminiConfig(url), t.TempDir(), client)
+
+	var gotErr error
+	for _, err := range provider.StreamText(context.Background(), ai.TextRequest{
+		Model:    "gemini-4-helium",
+		Messages: []ai.Message{ai.UserMessage("Hi")},
+		Timeout:  5 * time.Second,
+	}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected transport error, got nil")
+	}
+	if errors.Is(gotErr, ai.ErrCancelled) {
+		t.Fatalf("expected retryable ProviderError, got ErrCancelled: %v", gotErr)
+	}
+	var pe *ai.ProviderError
+	if !errors.As(gotErr, &pe) || !pe.Retryable {
+		t.Fatalf("expected retryable *ai.ProviderError, got %T: %v", gotErr, gotErr)
+	}
+}
+
+func TestGeminiProviderStreamTextRejectsTruncatedStreamWithoutCompletedEvent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"Partial answer\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	provider := NewGeminiProviderWithClient(testGeminiConfig(srv.URL), t.TempDir(), srv.Client())
+
+	var (
+		gotText   strings.Builder
+		gotErr    error
+		sawFinish bool
+	)
+	for chunk, err := range provider.StreamText(context.Background(), ai.TextRequest{
+		Model:    "gemini-4-helium",
+		Messages: []ai.Message{ai.UserMessage("Hi")},
+	}) {
+		if err != nil {
+			gotErr = err
+			continue
+		}
+		if chunk.Kind == ai.ChunkTextDelta {
+			gotText.WriteString(chunk.Delta)
+		}
+		if chunk.Kind == ai.ChunkFinish {
+			sawFinish = true
+		}
+	}
+	if gotText.String() != "Partial answer" {
+		t.Fatalf("expected streamed partial text before EOF, got %q", gotText.String())
+	}
+	if sawFinish {
+		t.Fatal("expected stream without interaction.completed NOT to emit ChunkFinish")
+	}
+	var pe *ai.ProviderError
+	if !errors.As(gotErr, &pe) || !pe.Retryable || !strings.Contains(pe.Message, "before interaction completed") {
+		t.Fatalf("expected retryable ProviderError for truncated stream, got %T: %v", gotErr, gotErr)
 	}
 }

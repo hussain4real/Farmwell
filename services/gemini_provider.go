@@ -641,14 +641,20 @@ func (p *GeminiProvider) StreamText(ctx context.Context, req ai.TextRequest) ite
 			}
 		}
 
+		if finalInteraction == nil {
+			yield(ai.StreamChunk{}, &ai.ProviderError{
+				Provider:  p.name,
+				Message:   "Gemini stream ended before interaction completed",
+				Retryable: true,
+			})
+			return
+		}
+
 		if len(emittedCalls) > 0 {
 			finishReason = ai.FinishToolCalls
 		}
 		if finishReason == ai.FinishError || lastStatus == "failed" {
-			var errPayload []byte
-			if finalInteraction != nil {
-				errPayload = marshalGeminiRaw(finalInteraction)
-			}
+			errPayload := marshalGeminiRaw(finalInteraction)
 			yield(ai.StreamChunk{}, classifyGeminiHTTPError(p.name, http.StatusInternalServerError, nil, errPayload))
 			return
 		}
@@ -757,9 +763,10 @@ func (p *GeminiProvider) openSSERequest(
 
 	res, err := p.client.Do(req)
 	if err != nil {
+		ctxErr := ctx.Err()
 		cancel()
-		if ctx.Err() != nil {
-			return nil, nil, fmt.Errorf("%w: %v", ai.ErrCancelled, ctx.Err())
+		if ctxErr != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ai.ErrCancelled, ctxErr)
 		}
 		return nil, nil, &ai.ProviderError{
 			Provider:  p.name,
