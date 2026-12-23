@@ -698,3 +698,85 @@ func TestAiHooksDispatchWhenEnabledAndSkipWhenDisabled(t *testing.T) {
 	_ = health.OnHealthEventCreated(disabledClient.Context(), 99)
 	disabledQueue.AssertNothingPushed()
 }
+
+func TestRouteAssistantTurnUsesPlainBooleanAndAssistantReasoningLevels(t *testing.T) {
+	client := tests.New(t, laraveltest.FakeDisk("farmwell_private"))
+	ctx := client.Context()
+	owner := client.Create(factories.User)
+	team := client.Create(factories.Team)
+	aiAgentsSeedMember(t, client, team, owner, enums.TeamRoleOwner)
+
+	clsFake := aitest.FakeClassification(client).PreventStray()
+	clsFake.Respond(
+		aitest.NewClassificationReply().
+			Choice("primary_domain", "general", 0.90).
+			Boolean("is_write_request", 0.05).
+			Choice("complexity", "simple", 0.92).
+			Boolean("is_prompt_injection", 0.01).
+			Boolean("is_out_of_scope", 0.01).
+			Choice("reaction", "wave", 0.85),
+	)
+
+	decision := classifiers.RouteAssistantTurn(ctx, team, owner, "Hi", "web", false)
+	if decision.Tier != "fast" {
+		t.Fatalf("expected fast tier, got %q", decision.Tier)
+	}
+	recordedCls := clsFake.Recorded()
+	if len(recordedCls) != 1 {
+		t.Fatalf("expected 1 recorded classification, got %d", len(recordedCls))
+	}
+	var foundWriteQuestion bool
+	for _, q := range recordedCls[0].Questions {
+		if q.Key == "is_write_request" {
+			foundWriteQuestion = true
+			if q.Kind != ai.QuestionBoolean {
+				t.Fatalf("expected is_write_request kind boolean, got %v", q.Kind)
+			}
+			if q.TrueDescription != "" || q.FalseDescription != "" {
+				t.Fatalf("expected plain boolean without criteria descriptions, got true=%q false=%q", q.TrueDescription, q.FalseDescription)
+			}
+		}
+	}
+	if !foundWriteQuestion {
+		t.Fatalf("expected is_write_request question in recorded classification: %#v", recordedCls[0].Questions)
+	}
+
+	aiFake := aitest.New(client).PreventStrayPrompts()
+
+	fastRouting := classifiers.AssistantRoutingDecision{Tier: "fast"}
+	fastDef, err := agents.FarmwellAssistant(ctx, team, owner, agents.FarmwellAssistantOptions{
+		Channel: "web",
+		Routing: &fastRouting,
+	})
+	if err != nil {
+		t.Fatalf("FarmwellAssistant fast: %v", err)
+	}
+	aitest.ForAgent(aiFake, fastDef, aitest.Text("Hi!"))
+	if _, err := fastDef.Prompt("Hi").Run(ctx); err != nil {
+		t.Fatalf("fast run: %v", err)
+	}
+
+	flagshipRouting := classifiers.AssistantRoutingDecision{Tier: "flagship"}
+	flagshipDef, err := agents.FarmwellAssistant(ctx, team, owner, agents.FarmwellAssistantOptions{
+		Channel: "web",
+		Routing: &flagshipRouting,
+	})
+	if err != nil {
+		t.Fatalf("FarmwellAssistant flagship: %v", err)
+	}
+	aitest.ForAgent(aiFake, flagshipDef, aitest.Text("Detailed answer."))
+	if _, err := flagshipDef.Prompt("Reconcile expenses").Run(ctx); err != nil {
+		t.Fatalf("flagship run: %v", err)
+	}
+
+	reqs := aiFake.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 AI requests, got %d", len(reqs))
+	}
+	if reqs[0].Request.Reasoning != ai.ReasoningLow {
+		t.Fatalf("expected fast tier reasoning=low, got %q", reqs[0].Request.Reasoning)
+	}
+	if reqs[1].Request.Reasoning != ai.ReasoningMedium {
+		t.Fatalf("expected flagship tier reasoning=medium, got %q", reqs[1].Request.Reasoning)
+	}
+}

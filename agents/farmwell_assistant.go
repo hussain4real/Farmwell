@@ -84,11 +84,17 @@ func FarmwellAssistant(
 		}
 	}
 
+	reasoning := ai.ReasoningMedium
+	if opts.Routing != nil && opts.Routing.Tier == "fast" {
+		reasoning = ai.ReasoningLow
+	}
+
 	def := ai.Agent(FarmwellAssistantName).
 		Instructions(instructions).
 		Tools(resolvedTools...).
 		MaxSteps(6).
 		Timeout(45 * time.Second).
+		Reasoning(reasoning).
 		CacheInstructions(true).
 		CacheToolDefinitions(true).
 		RepairUnknownTools(true)
