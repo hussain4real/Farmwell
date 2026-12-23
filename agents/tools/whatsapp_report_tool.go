@@ -52,10 +52,12 @@ func NewSendWhatsappReportPdfTool(tc Context) ai.FunctionTool[SendWhatsappReport
 func sendInvestorStatementPDF(ctx context.Context, tc Context, in SendWhatsappReportPdfInput) (string, error) {
 	canPortal, err := tc.allows(ctx, "viewInvestorPortal")
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "authorize_portal", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 	canAgreements, err := tc.allows(ctx, "viewInvestorAgreements")
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "authorize_agreements", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 	if !canPortal && !canAgreements {
@@ -64,6 +66,7 @@ func sendInvestorStatementPDF(ctx context.Context, tc Context, in SendWhatsappRe
 
 	role, err := teamRole(ctx, &tc.User, tc.Team.ID)
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "team_role", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 	investorOnly := !canAgreements || role == enums.TeamRoleInvestor
@@ -85,12 +88,14 @@ func sendInvestorStatementPDF(ctx context.Context, tc Context, in SendWhatsappRe
 			if isNotFound(err) {
 				return errorResult("Investor agreement not found.")
 			}
+			tc.logToolError(ctx, "SendWhatsappReportPdfTool", "find_agreement", err)
 			return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 		}
 		agreement = ag
 	} else {
 		agreements, err := q.OrderBy("id").Get(ctx)
 		if err != nil {
+			tc.logToolError(ctx, "SendWhatsappReportPdfTool", "list_agreements", err)
 			return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 		}
 		if len(agreements) == 0 {
@@ -142,10 +147,12 @@ func sendInvestorStatementPDF(ctx context.Context, tc Context, in SendWhatsappRe
 
 	html, err := investors.RenderStatementHTML(ctx, agreement, start, end, summaryText)
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "render_statement_html", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 	pdfBytes, err := pdf.From(ctx).HTML(html).Format(pdf.A4).Bytes(ctx)
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "render_statement_pdf", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 
@@ -158,6 +165,7 @@ func sendInvestorStatementPDF(ctx context.Context, tc Context, in SendWhatsappRe
 	caption := fmt.Sprintf("📄 Investor Statement — %s (%s to %s)", agreement.Title, start, end)
 
 	if err := svcs.WhatsApp.SendDocument(ctx, tc.RecipientWaID, pdfBytes, filename, caption); err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "send_statement_document", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 
@@ -174,6 +182,7 @@ func sendInvestorStatementPDF(ctx context.Context, tc Context, in SendWhatsappRe
 func sendCycleSummaryPDF(ctx context.Context, tc Context, in SendWhatsappReportPdfInput) (string, error) {
 	allowed, err := tc.allows(ctx, "viewFieldWork")
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "authorize_field_work", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 	if !allowed {
@@ -191,12 +200,14 @@ func sendCycleSummaryPDF(ctx context.Context, tc Context, in SendWhatsappReportP
 			if isNotFound(err) {
 				return errorResult("Production cycle not found.")
 			}
+			tc.logToolError(ctx, "SendWhatsappReportPdfTool", "find_cycle", err)
 			return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 		}
 		cycle = c
 	} else {
 		cycles, err := q.OrderBy("id").Get(ctx)
 		if err != nil {
+			tc.logToolError(ctx, "SendWhatsappReportPdfTool", "list_cycles", err)
 			return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 		}
 		if len(cycles) == 0 {
@@ -229,6 +240,9 @@ func sendCycleSummaryPDF(ctx context.Context, tc Context, in SendWhatsappReportP
 	} else {
 		f, found, err := teamModelByID[models.Farm](ctx, tc.Team.ID, cycle.FarmID)
 		if err != nil || !found {
+			if err != nil {
+				tc.logToolError(ctx, "SendWhatsappReportPdfTool", "find_farm", err)
+			}
 			return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 		}
 		farm = f
@@ -236,11 +250,13 @@ func sendCycleSummaryPDF(ctx context.Context, tc Context, in SendWhatsappReportP
 
 	summary, err := farmops.BuildCycleSummaryExport(ctx, tc.Team, farm, cycle, tc.User)
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "build_cycle_summary", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 
 	pdfBytes, err := services.GenerateCycleSummaryPDF(ctx, summary.ToPDFData())
 	if err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "generate_cycle_summary_pdf", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 
@@ -253,6 +269,7 @@ func sendCycleSummaryPDF(ctx context.Context, tc Context, in SendWhatsappReportP
 	caption := fmt.Sprintf("📄 Cycle Summary — %s (%s)", farm.Name, cycle.Name)
 
 	if err := svcs.WhatsApp.SendDocument(ctx, tc.RecipientWaID, pdfBytes, filename, caption); err != nil {
+		tc.logToolError(ctx, "SendWhatsappReportPdfTool", "send_cycle_summary_document", err)
 		return errorResult("Unable to generate or send the PDF report right now. Please try again shortly.")
 	}
 
