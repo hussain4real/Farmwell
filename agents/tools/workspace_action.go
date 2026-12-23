@@ -39,6 +39,7 @@ func NewWorkspaceActionTool(tc Context, def ActionDef) ai.DynamicTool {
 	return ai.Dynamic(def.Name, desc, schema, func(ctx context.Context, rawArgs jsontext.Value) (any, error) {
 		allowed, err := tc.allowsAny(ctx, def.Abilities)
 		if err != nil {
+			tc.logToolError(ctx, def.Name, "authorize", err)
 			return safeMapError("Unable to complete that action right now. Please try again."), nil
 		}
 		if !allowed {
@@ -46,7 +47,11 @@ func NewWorkspaceActionTool(tc Context, def ActionDef) ai.DynamicTool {
 		}
 
 		belongs, err := userOwnsTeamScope(ctx, tc.User, tc.Team)
-		if err != nil || !belongs {
+		if err != nil {
+			tc.logToolError(ctx, def.Name, "team_scope", err)
+			return safeMapError("You do not have access to this workspace."), nil
+		}
+		if !belongs {
 			return safeMapError("You do not have access to this workspace."), nil
 		}
 
@@ -70,6 +75,7 @@ func NewWorkspaceActionTool(tc Context, def ActionDef) ai.DynamicTool {
 
 		result, err := def.Execute(ctx, tc, args)
 		if err != nil {
+			tc.logToolError(ctx, def.Name, "execute", err)
 			return safeMapError("Unable to complete that action right now. Please try again."), nil
 		}
 		if result == nil {
