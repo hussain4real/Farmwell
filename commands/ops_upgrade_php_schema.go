@@ -1295,7 +1295,7 @@ func normalizeLegacyMorphType(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if trimmed == `App\Models\TeamMember` {
+	if trimmed == `App\Models\Membership` || trimmed == `App\Models\TeamMember` {
 		return "membership"
 	}
 	if className, ok := strings.CutPrefix(trimmed, `App\Models\`); ok && className != "" {
@@ -1319,7 +1319,7 @@ func mapLegacyConversationOwner(participantType, participantID, legacyUserID *st
 	pType := strings.TrimPrefix(strings.TrimSpace(derefStr(participantType)), `\`)
 	pID := strings.TrimSpace(derefStr(participantID))
 	if pID != "" {
-		if strings.HasSuffix(pType, `TeamMember`) || pType == "membership" {
+		if pType == `App\Models\Membership` || strings.HasSuffix(pType, `TeamMember`) || pType == "membership" {
 			val := "membership:" + pID
 			return &val
 		}

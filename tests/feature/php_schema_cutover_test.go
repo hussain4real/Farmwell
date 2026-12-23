@@ -323,7 +323,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 	}
 
 	legacyExpenseMorph := `App\Models\Expense`
-	legacyMemberMorph := `App\Models\TeamMember`
+	legacyMemberMorph := `App\Models\Membership`
 	approval := models.ApprovalRequest{
 		TeamID:               team.ID,
 		InvestorAgreementID:  agreement.ID,
@@ -479,7 +479,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 	convID = "99999999-8888-7777-6666-555555555555"
 	if err := db.Table("agent_conversations").Insert(ctx, db.Values{
 		"id":               convID,
-		"participant_type": `App\Models\TeamMember`,
+		"participant_type": `App\Models\Membership`,
 		"participant_id":   membership.ID,
 		"title":            "Feed expenditure review",
 		"created_at":       now,
@@ -490,7 +490,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 	if err := db.Table("agent_conversation_messages").Insert(ctx, db.Values{
 		"id":               "aaaaaaaa-1111-2222-3333-444444444444",
 		"conversation_id":  convID,
-		"participant_type": `App\Models\TeamMember`,
+		"participant_type": `App\Models\Membership`,
 		"participant_id":   membership.ID,
 		"agent":            `App\Ai\Agents\FarmwellAssistant`,
 		"role":             "user",
@@ -509,7 +509,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 	if err := db.Table("agent_conversation_messages").Insert(ctx, db.Values{
 		"id":               "bbbbbbbb-1111-2222-3333-444444444444",
 		"conversation_id":  convID,
-		"participant_type": `App\Models\TeamMember`,
+		"participant_type": `App\Models\Membership`,
 		"participant_id":   membership.ID,
 		"agent":            `App\Ai\Agents\FarmwellAssistant`,
 		"role":             "assistant",
@@ -562,7 +562,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 	if err := db.Table("agent_conversation_messages").Insert(ctx, db.Values{
 		"id":               "cccccccc-1111-2222-3333-444444444444",
 		"conversation_id":  convID,
-		"participant_type": `App\Models\TeamMember`,
+		"participant_type": `App\Models\Membership`,
 		"participant_id":   membership.ID,
 		"agent":            `App\Ai\Agents\FarmwellAssistant`,
 		"role":             "assistant",
