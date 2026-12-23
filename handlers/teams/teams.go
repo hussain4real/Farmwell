@@ -226,7 +226,7 @@ func Edit(r *web.Request) *web.Response {
 		callingCode = &code
 	}
 
-	var phoneCountries map[string]string
+	var phoneCountries any
 	if svc.PhoneLogin.PilotHost != "" {
 		phoneCountries = support.PilotPhoneCountries()
 	}

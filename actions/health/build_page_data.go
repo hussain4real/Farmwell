@@ -172,8 +172,8 @@ func EventPayload(ctx context.Context, event models.HealthEvent) map[string]any 
 		s := ends.String()
 		withdrawalEndsOn = &s
 	}
-	var aiAssessment map[string]any
-	if event.AIAssessment != nil {
+	var aiAssessment any
+	if event.AIAssessment != nil && len(event.AIAssessment.V) > 0 {
 		aiAssessment = event.AIAssessment.V
 	}
 

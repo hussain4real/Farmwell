@@ -215,7 +215,7 @@ func BuildInvestorsPageData(ctx context.Context, team models.Team, user models.U
 	if code, ok := support.PhoneCallingCodeForRecipient(allowedNumber); ok {
 		callingCode = &code
 	}
-	var phoneCountries map[string]string
+	var phoneCountries any
 	if pilotHost != "" {
 		phoneCountries = support.PilotPhoneCountries()
 	}
@@ -1007,6 +1007,10 @@ func BuildPortfolioPageData(ctx context.Context, user models.User) (map[string]a
 			if err != nil {
 				return nil, err
 			}
+			var latestActivity any
+			if latestAct != nil {
+				latestActivity = latestAct
+			}
 			agrItems = append(agrItems, map[string]any{
 				"id":                   a.ID,
 				"title":                a.Title,
@@ -1023,7 +1027,7 @@ func BuildPortfolioPageData(ctx context.Context, user models.User) (map[string]a
 				"productionCycleName":  cycleName,
 				"cycleProgressPercent": cyclePct,
 				"pendingDecisionCount": pendingCount,
-				"latestActivity":       latestAct,
+				"latestActivity":       latestActivity,
 			})
 		}
 		farmPayloads = append(farmPayloads, map[string]any{
