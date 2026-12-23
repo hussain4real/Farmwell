@@ -33,7 +33,11 @@ func (EnsurePilotPhoneAccess) Handle(r *web.Request, next web.Next) *web.Respons
 			return next(r)
 		}
 
-		if models.CurrentUser(r) == nil && svc.Infobip != nil && svc.Infobip.Enabled() {
+		if user := models.CurrentUser(r); user != nil {
+			return RedirectAuthenticatedHome(r, user)
+		}
+
+		if svc.Infobip != nil && svc.Infobip.Enabled() {
 			return web.RedirectRoute("phone-login.show")
 		}
 
@@ -41,6 +45,10 @@ func (EnsurePilotPhoneAccess) Handle(r *web.Request, next web.Next) *web.Respons
 	}
 
 	if r.RouteIs("home", "login") {
+		if user := models.CurrentUser(r); user != nil {
+			return RedirectAuthenticatedHome(r, user)
+		}
+
 		return web.RedirectRoute("phone-login.show")
 	}
 	if r.RouteIs("phone-login.*", "logout") {

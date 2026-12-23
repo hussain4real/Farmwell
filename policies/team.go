@@ -582,7 +582,11 @@ func RedirectPathForCurrentTeam(ctx context.Context, user *models.User, team *mo
 		if err != nil {
 			return "", err
 		}
-		if canInvestor && !canOps {
+		canField, err := HasTeamPermission(ctx, user, team, enums.TeamPermissionManageFieldWork)
+		if err != nil {
+			return "", err
+		}
+		if canInvestor && !canOps && !canField {
 			return "/" + team.Slug + "/investor-portal", nil
 		}
 	}
