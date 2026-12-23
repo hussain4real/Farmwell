@@ -27,6 +27,7 @@ import (
 	"go.laravel.com/vite"
 	"go.laravel.com/webtest"
 
+	aiactions "app/actions/ai"
 	teamactions "app/actions/teams"
 	"app/agents"
 	"app/bootstrap"
@@ -949,5 +950,139 @@ func TestAssistantHistoryMergesMultiStepToolRowsAndSuggestionsRespectInputForms(
 	}
 	if len(sugBody.Suggestions) != 0 {
 		t.Fatalf("expected 0 suggestions when AskUserInputTool form is active in RoleTool row, got %#v", sugBody.Suggestions)
+	}
+}
+
+func TestAssistantSuggestionsRegeneratesEmptyCacheAndUsesOverriddenFastModel(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Foxtrot Farm", "foxtrot-farm", enums.WorkspacePlanInvestor, owner)
+
+	convOwner := assistant.OwnerForMembership(ownerMembership)
+	convID := "01950000-0000-7000-8000-000000000301"
+	now := time.Now().UTC().Add(-time.Minute)
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         convID,
+		"user_id":    convOwner.UserID,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Follow-up suggestions regression",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	userMsgID := "01950000-0000-7000-8000-000000000302"
+	assistantMsgID := "01950000-0000-7000-8000-000000000303"
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              userMsgID,
+		"conversation_id": convID,
+		"user_id":         convOwner.UserID,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            "user",
+		"status":          "completed",
+		"content":         "Any pending approvals?",
+		"parts":           "[]",
+		"created_at":      now.Add(1 * time.Second),
+		"updated_at":      now.Add(1 * time.Second),
+	}); err != nil {
+		t.Fatalf("insert user message: %v", err)
+	}
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              assistantMsgID,
+		"conversation_id": convID,
+		"user_id":         convOwner.UserID,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            "assistant",
+		"status":          "completed",
+		"content":         "No pending approvals right now.",
+		"parts":           "[]",
+		"meta":            "{}",
+		"created_at":      now.Add(2 * time.Second),
+		"updated_at":      now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("insert assistant message: %v", err)
+	}
+
+	// Empty generated suggestions must NOT be cached in message meta.
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	returnEmpty := true
+	var calls int
+	var seenProvider, seenModel string
+	fakeAI.RespondFunc(func(req aitest.RecordedRequest) (aitest.Reply, error) {
+		calls++
+		seenProvider = req.Provider
+		seenModel = string(req.Request.Model)
+		if returnEmpty {
+			return aitest.Structured(agents.FollowUpSuggestions{Suggestions: []string{}}), nil
+		}
+		return aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Review open tasks", "Log an expense"},
+		}), nil
+	})
+	emptyRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	var sugBody struct {
+		Suggestions []string `json:"suggestions"`
+	}
+	if err := json.Unmarshal([]byte(emptyRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode empty suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 0 || calls != 1 {
+		t.Fatalf("expected 0 suggestions and 1 call, got calls=%d suggestions=%#v", calls, sugBody.Suggestions)
+	}
+	msgRow, err := db.Table("agent_conversation_messages").WhereEq("id", assistantMsgID).First[ai.ConversationMessage](client.Context())
+	if err != nil {
+		t.Fatalf("load assistant message: %v", err)
+	}
+	if msgRow.Meta != nil && strings.Contains(*msgRow.Meta, "suggestions") {
+		t.Fatalf("expected empty suggestions not to be cached in meta, got %q", *msgRow.Meta)
+	}
+
+	// Seed an empty cached suggestions list and an active platform AI override.
+	if _, err := db.Table("agent_conversation_messages").WhereEq("id", assistantMsgID).Update(client.Context(), db.Values{
+		"meta": `{"suggestions":[]}`,
+	}); err != nil {
+		t.Fatalf("seed empty cached suggestions: %v", err)
+	}
+	if _, err := aiactions.SavePlatformAISettings(client.Context(), aiactions.SavePlatformAISettingsInput{
+		DefaultProvider:        "gemini",
+		AssistantModel:         "gemini-4-helium",
+		AssistantFastModel:     "gemini-3.1-flash-lite",
+		SummaryModel:           "gemini-4-helium",
+		ClassificationEnabled:  true,
+		ClassificationProvider: "gemini",
+		ClassificationModel:    "gemini-decision-1",
+	}, &owner.ID); err != nil {
+		t.Fatalf("save platform_ai_settings: %v", err)
+	}
+
+	returnEmpty = false
+	regenRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	if err := json.Unmarshal([]byte(regenRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode regenerated suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 2 || sugBody.Suggestions[0] != "Review open tasks" {
+		t.Fatalf("expected regenerated suggestions, got %#v", sugBody.Suggestions)
+	}
+	if calls != 2 {
+		t.Fatalf("expected empty cached suggestions to trigger regeneration (calls=2), got %d", calls)
+	}
+	if seenProvider != "gemini" || seenModel != "gemini-3.1-flash-lite" {
+		t.Fatalf("expected SuggestAssistantFollowUps to use gemini/gemini-3.1-flash-lite override, got %s/%s", seenProvider, seenModel)
+	}
+
+	// Non-empty suggestions are now cached and returned without another model call.
+	cachedRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	if err := json.Unmarshal([]byte(cachedRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode cached suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 2 || calls != 2 {
+		t.Fatalf("expected cached suggestions without extra call (calls=%d), got %#v", calls, sugBody.Suggestions)
 	}
 }

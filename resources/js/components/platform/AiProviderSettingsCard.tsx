@@ -11,6 +11,7 @@ import {
     XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { CollapsibleSection } from '@/components/platform/CollapsibleSection';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -59,6 +60,8 @@ import { routes } from '@/routes';
 
 type AiProviderSettingsCardProps = {
     aiSettings: AiSettingsPayload;
+    open?: boolean;
+    onOpenChange?: (open: boolean) => void;
 };
 
 type ProbeResponse = {
@@ -182,8 +185,13 @@ function ProbeStatusBadge({
 
 export function AiProviderSettingsCard({
     aiSettings,
+    open,
+    onOpenChange,
 }: AiProviderSettingsCardProps) {
     const { effective, envDefaults, catalog } = aiSettings;
+    const [internalOpen, setInternalOpen] = useState(true);
+    const isOpen = open ?? internalOpen;
+    const handleOpenChange = onOpenChange ?? setInternalOpen;
 
     const effectiveSignature = [
         effective.defaultProvider,
@@ -628,34 +636,43 @@ export function AiProviderSettingsCard({
         );
     };
 
+    const collapsedSummary = (
+        <span>
+            {effective.defaultProvider} ({effective.assistantModel} /{' '}
+            {effective.assistantFastModel} / {effective.summaryModel}) ·
+            Classifier:{' '}
+            {effective.classificationEnabled
+                ? `${effective.classificationProvider}/${effective.classificationModel}`
+                : 'disabled'}
+        </span>
+    );
+
     return (
-        <section
-            id="ai-provider-settings"
-            data-testid="ai-provider-settings-card"
-            aria-label="AI Provider and Model Configuration"
-            className="space-y-4 rounded-xl border bg-card p-5 shadow-xs"
-        >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                        <SlidersHorizontal
-                            className="size-4 text-primary"
-                            aria-hidden="true"
-                        />
-                        <h2 className="text-base font-semibold tracking-tight">
-                            Provider &amp; Model Configuration
-                        </h2>
-                        {effective.hasOverrides ? (
-                            <Badge variant="default">
-                                Custom override active
-                            </Badge>
-                        ) : (
-                            <Badge variant="secondary">
-                                Using .env defaults
-                            </Badge>
-                        )}
-                    </div>
-                    <p className="text-xs text-muted-foreground">
+        <>
+            <CollapsibleSection
+                id="ai-provider-settings"
+                sectionKey="provider-settings"
+                testId="ai-provider-settings-card"
+                ariaLabel="AI Provider and Model Configuration"
+                open={isOpen}
+                onOpenChange={handleOpenChange}
+                contentClassName="space-y-4"
+                icon={
+                    <SlidersHorizontal
+                        className="size-4 shrink-0 text-primary"
+                        aria-hidden="true"
+                    />
+                }
+                title="Provider & Model Configuration"
+                badge={
+                    effective.hasOverrides ? (
+                        <Badge variant="default">Custom override active</Badge>
+                    ) : (
+                        <Badge variant="secondary">Using .env defaults</Badge>
+                    )
+                }
+                description={
+                    <>
                         Switch providers and models without editing environment
                         variables. Every changed model must pass a live test
                         before changes can be confirmed.
@@ -670,390 +687,414 @@ export function AiProviderSettingsCard({
                                 .
                             </>
                         ) : null}
-                    </p>
+                    </>
+                }
+                collapsedSummary={collapsedSummary}
+                headerActions={
+                    required.length > 0 || effective.hasOverrides ? (
+                        <>
+                            {required.length > 0 ? (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    data-testid="test-changed-models-button"
+                                    disabled={
+                                        anyTesting || unverifiedCount === 0
+                                    }
+                                    onClick={runPendingTests}
+                                >
+                                    {anyTesting ? (
+                                        <Loader2
+                                            className="mr-1.5 size-3.5 animate-spin"
+                                            aria-hidden="true"
+                                        />
+                                    ) : (
+                                        <Play
+                                            className="mr-1.5 size-3.5"
+                                            aria-hidden="true"
+                                        />
+                                    )}
+                                    Test changed models ({unverifiedCount})
+                                </Button>
+                            ) : null}
+
+                            {effective.hasOverrides ? (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    data-testid="reset-ai-settings-button"
+                                    disabled={resetting}
+                                    onClick={() => setResetOpen(true)}
+                                >
+                                    <RotateCcw
+                                        className="mr-1.5 size-3.5"
+                                        aria-hidden="true"
+                                    />
+                                    Reset to .env defaults
+                                </Button>
+                            ) : null}
+                        </>
+                    ) : undefined
+                }
+            >
+                <div className="grid gap-4 lg:grid-cols-2">
+                    {/* Generative AI panel */}
+                    <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                                <Cpu
+                                    className="size-4 text-muted-foreground"
+                                    aria-hidden="true"
+                                />
+                                <h3 className="text-sm font-medium">
+                                    Generative AI (Assistant &amp; Summaries)
+                                </h3>
+                            </div>
+                            {activeTextProvider ? (
+                                <Badge
+                                    variant={
+                                        activeTextProvider.configured
+                                            ? 'secondary'
+                                            : 'destructive'
+                                    }
+                                >
+                                    {activeTextProvider.configured
+                                        ? 'Configured'
+                                        : `Missing ${activeTextProvider.envKeyName}`}
+                                </Badge>
+                            ) : null}
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <Label
+                                htmlFor="ai-text-provider"
+                                className="text-xs font-medium"
+                            >
+                                Text Provider
+                            </Label>
+                            <Select
+                                value={draft.defaultProvider}
+                                onValueChange={(next) =>
+                                    setDraft((prev) =>
+                                        applyProviderChange(
+                                            prev,
+                                            'text',
+                                            next,
+                                            catalog,
+                                        ),
+                                    )
+                                }
+                            >
+                                <SelectTrigger
+                                    id="ai-text-provider"
+                                    className="w-full"
+                                    data-testid="select-text-provider"
+                                >
+                                    <SelectValue placeholder="Choose text provider" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    {catalog.textProviders.map((prov) => (
+                                        <SelectItem
+                                            key={prov.id}
+                                            value={prov.id}
+                                        >
+                                            {prov.label}{' '}
+                                            {prov.configured
+                                                ? '(Configured)'
+                                                : `(Missing ${prov.envKeyName})`}
+                                        </SelectItem>
+                                    ))}
+                                </SelectContent>
+                            </Select>
+                            {serverErrors.default_provider ? (
+                                <p className="text-xs text-destructive">
+                                    {serverErrors.default_provider}
+                                </p>
+                            ) : null}
+                        </div>
+
+                        {activeTextProvider &&
+                        !activeTextProvider.configured ? (
+                            <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-950 dark:text-amber-100">
+                                <AlertTriangle
+                                    className="size-4 text-amber-600 dark:text-amber-400"
+                                    aria-hidden="true"
+                                />
+                                <AlertDescription className="text-xs">
+                                    Set{' '}
+                                    <code>{activeTextProvider.envKeyName}</code>{' '}
+                                    in the environment before testing or
+                                    switching to{' '}
+                                    <strong>{activeTextProvider.label}</strong>.
+                                </AlertDescription>
+                            </Alert>
+                        ) : null}
+
+                        <div className="space-y-2.5">
+                            {renderModelRow(
+                                'assistant',
+                                'text',
+                                draft.defaultProvider,
+                                activeTextProvider,
+                                draft.assistantModel,
+                                (next) =>
+                                    setDraft((prev) => ({
+                                        ...prev,
+                                        assistantModel: next,
+                                    })),
+                                'assistant_model',
+                                false,
+                                'Primary model for complex, write, and tool-heavy turns.',
+                            )}
+                            {renderModelRow(
+                                'assistantFast',
+                                'text',
+                                draft.defaultProvider,
+                                activeTextProvider,
+                                draft.assistantFastModel,
+                                (next) =>
+                                    setDraft((prev) => ({
+                                        ...prev,
+                                        assistantFastModel: next,
+                                    })),
+                                'assistant_fast_model',
+                                false,
+                                'Fast model for simple read-only assistant turns.',
+                            )}
+                            {renderModelRow(
+                                'summary',
+                                'text',
+                                draft.defaultProvider,
+                                activeTextProvider,
+                                draft.summaryModel,
+                                (next) =>
+                                    setDraft((prev) => ({
+                                        ...prev,
+                                        summaryModel: next,
+                                    })),
+                                'summary_model',
+                                false,
+                                'Background jobs for farm and investor summaries.',
+                            )}
+                        </div>
+                    </div>
+
+                    {/* Classification & routing panel */}
+                    <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                                <ShieldCheck
+                                    className="size-4 text-muted-foreground"
+                                    aria-hidden="true"
+                                />
+                                <h3 className="text-sm font-medium">
+                                    Classification &amp; Routing
+                                </h3>
+                            </div>
+                            {activeClassificationProvider ? (
+                                <Badge
+                                    variant={
+                                        activeClassificationProvider.configured
+                                            ? 'secondary'
+                                            : 'destructive'
+                                    }
+                                >
+                                    {activeClassificationProvider.configured
+                                        ? 'Configured'
+                                        : `Missing ${activeClassificationProvider.envKeyName}`}
+                                </Badge>
+                            ) : null}
+                        </div>
+
+                        <div className="flex items-start gap-2.5 rounded-lg border bg-background/60 p-3">
+                            <Checkbox
+                                id="ai-classification-enabled"
+                                checked={draft.classificationEnabled}
+                                onCheckedChange={(checked) =>
+                                    setDraft((prev) => ({
+                                        ...prev,
+                                        classificationEnabled: checked === true,
+                                    }))
+                                }
+                            />
+                            <div className="space-y-0.5">
+                                <Label
+                                    htmlFor="ai-classification-enabled"
+                                    className="cursor-pointer text-xs font-medium"
+                                >
+                                    Enable AI classification &amp; intent
+                                    routing
+                                </Label>
+                                <p className="text-[11px] text-muted-foreground">
+                                    Routes simple turns to the fast model and
+                                    classifies WhatsApp intakes and evidence
+                                    photos.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <Label
+                                htmlFor="ai-classification-provider"
+                                className="text-xs font-medium"
+                            >
+                                Classification Provider
+                            </Label>
+                            <Select
+                                value={draft.classificationProvider}
+                                disabled={!draft.classificationEnabled}
+                                onValueChange={(next) =>
+                                    setDraft((prev) =>
+                                        applyProviderChange(
+                                            prev,
+                                            'classification',
+                                            next,
+                                            catalog,
+                                        ),
+                                    )
+                                }
+                            >
+                                <SelectTrigger
+                                    id="ai-classification-provider"
+                                    className="w-full"
+                                    data-testid="select-classification-provider"
+                                >
+                                    <SelectValue placeholder="Choose classification provider" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    {catalog.classificationProviders.map(
+                                        (prov) => (
+                                            <SelectItem
+                                                key={prov.id}
+                                                value={prov.id}
+                                            >
+                                                {prov.label}{' '}
+                                                {prov.configured
+                                                    ? '(Configured)'
+                                                    : `(Missing ${prov.envKeyName})`}
+                                            </SelectItem>
+                                        ),
+                                    )}
+                                </SelectContent>
+                            </Select>
+                            {serverErrors.classification_provider ? (
+                                <p className="text-xs text-destructive">
+                                    {serverErrors.classification_provider}
+                                </p>
+                            ) : null}
+                        </div>
+
+                        {draft.classificationEnabled &&
+                        activeClassificationProvider &&
+                        !activeClassificationProvider.configured ? (
+                            <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-950 dark:text-amber-100">
+                                <AlertTriangle
+                                    className="size-4 text-amber-600 dark:text-amber-400"
+                                    aria-hidden="true"
+                                />
+                                <AlertDescription className="text-xs">
+                                    Set{' '}
+                                    <code>
+                                        {
+                                            activeClassificationProvider.envKeyName
+                                        }
+                                    </code>{' '}
+                                    in the environment before enabling{' '}
+                                    <strong>
+                                        {activeClassificationProvider.label}
+                                    </strong>
+                                    .
+                                </AlertDescription>
+                            </Alert>
+                        ) : null}
+
+                        {renderModelRow(
+                            'classification',
+                            'classification',
+                            draft.classificationProvider,
+                            activeClassificationProvider,
+                            draft.classificationModel,
+                            (next) =>
+                                setDraft((prev) => ({
+                                    ...prev,
+                                    classificationModel: next,
+                                })),
+                            'classification_model',
+                            !draft.classificationEnabled,
+                            'Decision model for routing, guardrails, and intake triage.',
+                        )}
+
+                        <div className="rounded-lg border border-dashed bg-background/40 p-3 text-[11px] text-muted-foreground">
+                            <span className="font-medium text-foreground">
+                                Environment defaults:
+                            </span>{' '}
+                            {envDefaults.defaultProvider} (
+                            {envDefaults.assistantModel} /{' '}
+                            {envDefaults.assistantFastModel} /{' '}
+                            {envDefaults.summaryModel}) · Classifier:{' '}
+                            {envDefaults.classificationEnabled
+                                ? `${envDefaults.classificationProvider}/${envDefaults.classificationModel}`
+                                : 'disabled'}
+                        </div>
+                    </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                    {required.length > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+                    <div className="flex flex-1 flex-wrap items-center gap-3">
+                        <div className="w-full max-w-sm">
+                            <Label
+                                htmlFor="ai-settings-reason"
+                                className="sr-only"
+                            >
+                                Audit reason (optional)
+                            </Label>
+                            <Input
+                                id="ai-settings-reason"
+                                value={reason}
+                                placeholder="Optional audit note (e.g. switch to lower-latency model)"
+                                disabled={!dirty || saving}
+                                onChange={(e) => setReason(e.target.value)}
+                            />
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                            {!dirty
+                                ? 'No unsaved changes.'
+                                : unverifiedCount > 0
+                                  ? `Run live test on ${unverifiedCount} changed model${unverifiedCount === 1 ? '' : 's'} to enable Confirm & Save.`
+                                  : 'All changed models verified — ready to confirm.'}
+                        </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
                         <Button
                             type="button"
-                            variant="outline"
+                            variant="ghost"
                             size="sm"
-                            data-testid="test-changed-models-button"
-                            disabled={anyTesting || unverifiedCount === 0}
-                            onClick={runPendingTests}
+                            disabled={!dirty || saving}
+                            onClick={handleDiscard}
                         >
-                            {anyTesting ? (
+                            Discard
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            data-testid="confirm-ai-settings-button"
+                            disabled={!canSave || saving || anyTesting}
+                            onClick={handleSave}
+                        >
+                            {saving ? (
                                 <Loader2
                                     className="mr-1.5 size-3.5 animate-spin"
                                     aria-hidden="true"
                                 />
-                            ) : (
-                                <Play
-                                    className="mr-1.5 size-3.5"
-                                    aria-hidden="true"
-                                />
-                            )}
-                            Test changed models ({unverifiedCount})
+                            ) : null}
+                            {saving ? 'Saving…' : 'Confirm & Save'}
                         </Button>
-                    ) : null}
-
-                    {effective.hasOverrides ? (
-                        <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            data-testid="reset-ai-settings-button"
-                            disabled={resetting}
-                            onClick={() => setResetOpen(true)}
-                        >
-                            <RotateCcw
-                                className="mr-1.5 size-3.5"
-                                aria-hidden="true"
-                            />
-                            Reset to .env defaults
-                        </Button>
-                    ) : null}
-                </div>
-            </div>
-
-            <div className="grid gap-4 lg:grid-cols-2">
-                {/* Generative AI panel */}
-                <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                            <Cpu
-                                className="size-4 text-muted-foreground"
-                                aria-hidden="true"
-                            />
-                            <h3 className="text-sm font-medium">
-                                Generative AI (Assistant &amp; Summaries)
-                            </h3>
-                        </div>
-                        {activeTextProvider ? (
-                            <Badge
-                                variant={
-                                    activeTextProvider.configured
-                                        ? 'secondary'
-                                        : 'destructive'
-                                }
-                            >
-                                {activeTextProvider.configured
-                                    ? 'Configured'
-                                    : `Missing ${activeTextProvider.envKeyName}`}
-                            </Badge>
-                        ) : null}
-                    </div>
-
-                    <div className="space-y-1.5">
-                        <Label
-                            htmlFor="ai-text-provider"
-                            className="text-xs font-medium"
-                        >
-                            Text Provider
-                        </Label>
-                        <Select
-                            value={draft.defaultProvider}
-                            onValueChange={(next) =>
-                                setDraft((prev) =>
-                                    applyProviderChange(
-                                        prev,
-                                        'text',
-                                        next,
-                                        catalog,
-                                    ),
-                                )
-                            }
-                        >
-                            <SelectTrigger
-                                id="ai-text-provider"
-                                className="w-full"
-                                data-testid="select-text-provider"
-                            >
-                                <SelectValue placeholder="Choose text provider" />
-                            </SelectTrigger>
-                            <SelectContent>
-                                {catalog.textProviders.map((prov) => (
-                                    <SelectItem key={prov.id} value={prov.id}>
-                                        {prov.label}{' '}
-                                        {prov.configured
-                                            ? '(Configured)'
-                                            : `(Missing ${prov.envKeyName})`}
-                                    </SelectItem>
-                                ))}
-                            </SelectContent>
-                        </Select>
-                        {serverErrors.default_provider ? (
-                            <p className="text-xs text-destructive">
-                                {serverErrors.default_provider}
-                            </p>
-                        ) : null}
-                    </div>
-
-                    {activeTextProvider && !activeTextProvider.configured ? (
-                        <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-950 dark:text-amber-100">
-                            <AlertTriangle
-                                className="size-4 text-amber-600 dark:text-amber-400"
-                                aria-hidden="true"
-                            />
-                            <AlertDescription className="text-xs">
-                                Set <code>{activeTextProvider.envKeyName}</code>{' '}
-                                in the environment before testing or switching
-                                to <strong>{activeTextProvider.label}</strong>.
-                            </AlertDescription>
-                        </Alert>
-                    ) : null}
-
-                    <div className="space-y-2.5">
-                        {renderModelRow(
-                            'assistant',
-                            'text',
-                            draft.defaultProvider,
-                            activeTextProvider,
-                            draft.assistantModel,
-                            (next) =>
-                                setDraft((prev) => ({
-                                    ...prev,
-                                    assistantModel: next,
-                                })),
-                            'assistant_model',
-                            false,
-                            'Primary model for complex, write, and tool-heavy turns.',
-                        )}
-                        {renderModelRow(
-                            'assistantFast',
-                            'text',
-                            draft.defaultProvider,
-                            activeTextProvider,
-                            draft.assistantFastModel,
-                            (next) =>
-                                setDraft((prev) => ({
-                                    ...prev,
-                                    assistantFastModel: next,
-                                })),
-                            'assistant_fast_model',
-                            false,
-                            'Fast model for simple read-only assistant turns.',
-                        )}
-                        {renderModelRow(
-                            'summary',
-                            'text',
-                            draft.defaultProvider,
-                            activeTextProvider,
-                            draft.summaryModel,
-                            (next) =>
-                                setDraft((prev) => ({
-                                    ...prev,
-                                    summaryModel: next,
-                                })),
-                            'summary_model',
-                            false,
-                            'Background jobs for farm and investor summaries.',
-                        )}
                     </div>
                 </div>
-
-                {/* Classification & routing panel */}
-                <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                            <ShieldCheck
-                                className="size-4 text-muted-foreground"
-                                aria-hidden="true"
-                            />
-                            <h3 className="text-sm font-medium">
-                                Classification &amp; Routing
-                            </h3>
-                        </div>
-                        {activeClassificationProvider ? (
-                            <Badge
-                                variant={
-                                    activeClassificationProvider.configured
-                                        ? 'secondary'
-                                        : 'destructive'
-                                }
-                            >
-                                {activeClassificationProvider.configured
-                                    ? 'Configured'
-                                    : `Missing ${activeClassificationProvider.envKeyName}`}
-                            </Badge>
-                        ) : null}
-                    </div>
-
-                    <div className="flex items-start gap-2.5 rounded-lg border bg-background/60 p-3">
-                        <Checkbox
-                            id="ai-classification-enabled"
-                            checked={draft.classificationEnabled}
-                            onCheckedChange={(checked) =>
-                                setDraft((prev) => ({
-                                    ...prev,
-                                    classificationEnabled: checked === true,
-                                }))
-                            }
-                        />
-                        <div className="space-y-0.5">
-                            <Label
-                                htmlFor="ai-classification-enabled"
-                                className="cursor-pointer text-xs font-medium"
-                            >
-                                Enable AI classification &amp; intent routing
-                            </Label>
-                            <p className="text-[11px] text-muted-foreground">
-                                Routes simple turns to the fast model and
-                                classifies WhatsApp intakes and evidence photos.
-                            </p>
-                        </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                        <Label
-                            htmlFor="ai-classification-provider"
-                            className="text-xs font-medium"
-                        >
-                            Classification Provider
-                        </Label>
-                        <Select
-                            value={draft.classificationProvider}
-                            disabled={!draft.classificationEnabled}
-                            onValueChange={(next) =>
-                                setDraft((prev) =>
-                                    applyProviderChange(
-                                        prev,
-                                        'classification',
-                                        next,
-                                        catalog,
-                                    ),
-                                )
-                            }
-                        >
-                            <SelectTrigger
-                                id="ai-classification-provider"
-                                className="w-full"
-                                data-testid="select-classification-provider"
-                            >
-                                <SelectValue placeholder="Choose classification provider" />
-                            </SelectTrigger>
-                            <SelectContent>
-                                {catalog.classificationProviders.map((prov) => (
-                                    <SelectItem key={prov.id} value={prov.id}>
-                                        {prov.label}{' '}
-                                        {prov.configured
-                                            ? '(Configured)'
-                                            : `(Missing ${prov.envKeyName})`}
-                                    </SelectItem>
-                                ))}
-                            </SelectContent>
-                        </Select>
-                        {serverErrors.classification_provider ? (
-                            <p className="text-xs text-destructive">
-                                {serverErrors.classification_provider}
-                            </p>
-                        ) : null}
-                    </div>
-
-                    {draft.classificationEnabled &&
-                    activeClassificationProvider &&
-                    !activeClassificationProvider.configured ? (
-                        <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-950 dark:text-amber-100">
-                            <AlertTriangle
-                                className="size-4 text-amber-600 dark:text-amber-400"
-                                aria-hidden="true"
-                            />
-                            <AlertDescription className="text-xs">
-                                Set{' '}
-                                <code>
-                                    {activeClassificationProvider.envKeyName}
-                                </code>{' '}
-                                in the environment before enabling{' '}
-                                <strong>
-                                    {activeClassificationProvider.label}
-                                </strong>
-                                .
-                            </AlertDescription>
-                        </Alert>
-                    ) : null}
-
-                    {renderModelRow(
-                        'classification',
-                        'classification',
-                        draft.classificationProvider,
-                        activeClassificationProvider,
-                        draft.classificationModel,
-                        (next) =>
-                            setDraft((prev) => ({
-                                ...prev,
-                                classificationModel: next,
-                            })),
-                        'classification_model',
-                        !draft.classificationEnabled,
-                        'Decision model for routing, guardrails, and intake triage.',
-                    )}
-
-                    <div className="rounded-lg border border-dashed bg-background/40 p-3 text-[11px] text-muted-foreground">
-                        <span className="font-medium text-foreground">
-                            Environment defaults:
-                        </span>{' '}
-                        {envDefaults.defaultProvider} (
-                        {envDefaults.assistantModel} /{' '}
-                        {envDefaults.assistantFastModel} /{' '}
-                        {envDefaults.summaryModel}) · Classifier:{' '}
-                        {envDefaults.classificationEnabled
-                            ? `${envDefaults.classificationProvider}/${envDefaults.classificationModel}`
-                            : 'disabled'}
-                    </div>
-                </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
-                <div className="flex flex-1 flex-wrap items-center gap-3">
-                    <div className="w-full max-w-sm">
-                        <Label htmlFor="ai-settings-reason" className="sr-only">
-                            Audit reason (optional)
-                        </Label>
-                        <Input
-                            id="ai-settings-reason"
-                            value={reason}
-                            placeholder="Optional audit note (e.g. switch to lower-latency model)"
-                            disabled={!dirty || saving}
-                            onChange={(e) => setReason(e.target.value)}
-                        />
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                        {!dirty
-                            ? 'No unsaved changes.'
-                            : unverifiedCount > 0
-                              ? `Run live test on ${unverifiedCount} changed model${unverifiedCount === 1 ? '' : 's'} to enable Confirm & Save.`
-                              : 'All changed models verified — ready to confirm.'}
-                    </p>
-                </div>
-
-                <div className="flex items-center gap-2">
-                    <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={!dirty || saving}
-                        onClick={handleDiscard}
-                    >
-                        Discard
-                    </Button>
-                    <Button
-                        type="button"
-                        size="sm"
-                        data-testid="confirm-ai-settings-button"
-                        disabled={!canSave || saving || anyTesting}
-                        onClick={handleSave}
-                    >
-                        {saving ? (
-                            <Loader2
-                                className="mr-1.5 size-3.5 animate-spin"
-                                aria-hidden="true"
-                            />
-                        ) : null}
-                        {saving ? 'Saving…' : 'Confirm & Save'}
-                    </Button>
-                </div>
-            </div>
+            </CollapsibleSection>
 
             <Dialog open={resetOpen} onOpenChange={setResetOpen}>
                 <DialogContent>
@@ -1089,6 +1130,6 @@ export function AiProviderSettingsCard({
                     </DialogFooter>
                 </DialogContent>
             </Dialog>
-        </section>
+        </>
     );
 }
