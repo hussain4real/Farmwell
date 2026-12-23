@@ -1098,6 +1098,17 @@ export function useFarmwellAssistant(
                 if (streamError) {
                     setErrorMessage((curr) => curr ?? streamError);
                 }
+            } else if (streamError) {
+                setMessages((prev) =>
+                    prev.filter(
+                        (msg) =>
+                            msg.id !== draftId ||
+                            msg.content ||
+                            msg.tool_calls.length > 0 ||
+                            msg.input_form ||
+                            msg.workspace_action,
+                    ),
+                );
             }
 
             if (mutatingToolSucceeded) {

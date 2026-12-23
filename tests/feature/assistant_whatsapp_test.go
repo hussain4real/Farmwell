@@ -835,3 +835,119 @@ func TestProcessWhatsappAssistantMessageLinkSwitchAgentAndInteractive(t *testing
 	_ = services.WhatsAppDefaultAPIVersion
 	_ = time.Second
 }
+
+func TestAssistantHistoryMergesMultiStepToolRowsAndSuggestionsRespectInputForms(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Echo Farm", "echo-farm", enums.WorkspacePlanInvestor, owner)
+
+	convOwner := assistant.OwnerForMembership(ownerMembership)
+	convID := "01950000-0000-7000-8000-000000000101"
+	now := time.Now().UTC().Add(-time.Minute)
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         convID,
+		"user_id":    convOwner.UserID,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Multi-step test",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	insertMsg := func(offset time.Duration, id, role, content string, toolCalls, toolResults any) {
+		t.Helper()
+		ts := now.Add(offset)
+		if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+			"id":              id,
+			"conversation_id": convID,
+			"user_id":         convOwner.UserID,
+			"agent":           agents.FarmwellAssistantName,
+			"role":            role,
+			"status":          "completed",
+			"content":         content,
+			"parts":           "[]",
+			"tool_calls":      toolCalls,
+			"tool_results":    toolResults,
+			"created_at":      ts,
+			"updated_at":      ts,
+		}); err != nil {
+			t.Fatalf("insert message %s: %v", id, err)
+		}
+	}
+
+	// Turn 1: user -> assistant(tool_call) -> tool(tool_result) -> assistant(empty failed) -> assistant(final text).
+	insertMsg(1*time.Second, "01950000-0000-7000-8000-000000000201", "user", "Any pending approvals?", nil, nil)
+	insertMsg(2*time.Second, "01950000-0000-7000-8000-000000000202", "assistant", "", `[{"id":"call_approvals","name":"ListPendingApprovalsTool","arguments":{}}]`, nil)
+	insertMsg(3*time.Second, "01950000-0000-7000-8000-000000000203", "tool", "", nil, `[{"call_id":"call_approvals","name":"ListPendingApprovalsTool","output":{"items":[]},"is_error":false}]`)
+	insertMsg(4*time.Second, "01950000-0000-7000-8000-000000000204", "assistant", "   ", nil, nil)
+	insertMsg(5*time.Second, "01950000-0000-7000-8000-000000000205", "assistant", "There are no pending approvals.", nil, nil)
+
+	// Turn 2: user -> assistant(AskUserInputTool) -> tool(input_form) -> assistant(intro text).
+	insertMsg(6*time.Second, "01950000-0000-7000-8000-000000000206", "user", "Record an expense", nil, nil)
+	insertMsg(7*time.Second, "01950000-0000-7000-8000-000000000207", "assistant", "", `[{"id":"call_form","name":"AskUserInputTool","arguments":{}}]`, nil)
+	insertMsg(8*time.Second, "01950000-0000-7000-8000-000000000208", "tool", "", nil, `[{"call_id":"call_form","name":"AskUserInputTool","output":{"ui_type":"input_form","title":"Expense details","fields":[{"name":"amount","label":"Amount","type":"currency","required":true}]},"is_error":false}]`)
+	insertMsg(9*time.Second, "01950000-0000-7000-8000-000000000209", "assistant", "Please complete the form below.", nil, nil)
+
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).
+		AssertOK()
+
+	var hist struct {
+		Messages []struct {
+			ID        string `json:"id"`
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				ID         string `json:"id"`
+				Name       string `json:"name"`
+				Successful bool   `json:"successful"`
+				Answered   bool   `json:"answered"`
+			} `json:"tool_calls"`
+			InputForm map[string]any `json:"input_form"`
+		} `json:"messages"`
+		FollowUpSuggestions []string `json:"followUpSuggestions"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &hist); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(hist.Messages) != 4 {
+		t.Fatalf("expected 4 merged messages (user, assistant, user, assistant), got %d: %s", len(hist.Messages), histRes.Body)
+	}
+
+	turn1Reply := hist.Messages[1]
+	if turn1Reply.Role != "assistant" || turn1Reply.Content != "There are no pending approvals." {
+		t.Fatalf("unexpected turn1 reply: %#v", turn1Reply)
+	}
+	if len(turn1Reply.ToolCalls) != 1 || turn1Reply.ToolCalls[0].ID != "call_approvals" || !turn1Reply.ToolCalls[0].Answered || !turn1Reply.ToolCalls[0].Successful {
+		t.Fatalf("expected answered successful ListPendingApprovalsTool badge, got %#v", turn1Reply.ToolCalls)
+	}
+
+	turn2Reply := hist.Messages[3]
+	if turn2Reply.Role != "assistant" || turn2Reply.Content != "Please complete the form below." {
+		t.Fatalf("unexpected turn2 reply: %#v", turn2Reply)
+	}
+	if len(turn2Reply.ToolCalls) != 0 {
+		t.Fatalf("expected AskUserInputTool hidden from visible tool_calls, got %#v", turn2Reply.ToolCalls)
+	}
+	if turn2Reply.InputForm == nil || turn2Reply.InputForm["ui_type"] != "input_form" {
+		t.Fatalf("expected hydrated input_form from separate tool row, got %#v", turn2Reply.InputForm)
+	}
+	if len(hist.FollowUpSuggestions) != 0 {
+		t.Fatalf("expected empty followUpSuggestions when input form is active, got %#v", hist.FollowUpSuggestions)
+	}
+
+	// Suggestions endpoint must also return [] when trailing RoleTool row holds an active input form.
+	sugRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	var sugBody struct {
+		Suggestions []string `json:"suggestions"`
+	}
+	if err := json.Unmarshal([]byte(sugRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 0 {
+		t.Fatalf("expected 0 suggestions when AskUserInputTool form is active in RoleTool row, got %#v", sugBody.Suggestions)
+	}
+}
