@@ -87,12 +87,8 @@ func Index(r *web.Request) *web.Response {
 			return web.Fail(err)
 		}
 
-		var latestInputForm any
-		var latestMeta map[string]any
-		var latestRole string
-
+		resultsByCall := map[string]ai.ToolResult{}
 		for _, msg := range records {
-			resultsByCall := map[string]ai.ToolResult{}
 			if msg.ToolResults != nil && strings.TrimSpace(*msg.ToolResults) != "" {
 				var results []ai.ToolResult
 				if json.Unmarshal([]byte(*msg.ToolResults), &results) == nil {
@@ -101,6 +97,22 @@ func Index(r *web.Request) *web.Response {
 					}
 				}
 			}
+		}
+
+		var latestInputForm any
+		var latestMeta map[string]any
+		var latestRole string
+		var sawToolSincePrevAssistant bool
+
+		for _, msg := range records {
+			if msg.Role == ai.RoleTool {
+				sawToolSincePrevAssistant = true
+				continue
+			}
+
+			hasEmbeddedResults := msg.ToolResults != nil &&
+				strings.TrimSpace(*msg.ToolResults) != "" &&
+				strings.TrimSpace(*msg.ToolResults) != "[]"
 
 			var inputForm any
 			visibleCalls := []map[string]any{}
@@ -138,6 +150,13 @@ func Index(r *web.Request) *web.Response {
 				}
 			}
 
+			attachments := presentAttachments(team.Slug, team.ID, msg.ID, msg.Attachments)
+			if msg.Role == ai.RoleAssistant {
+				if strings.TrimSpace(msg.Content) == "" && len(visibleCalls) == 0 && inputForm == nil && len(attachments) == 0 {
+					continue
+				}
+			}
+
 			meta := decodeMeta(msg.Meta)
 			var reaction *string
 			if msg.Role == ai.RoleUser {
@@ -146,11 +165,44 @@ func Index(r *web.Request) *web.Response {
 				}
 			}
 
+			if msg.Role == ai.RoleAssistant && !hasEmbeddedResults && len(messagesPayload) > 0 && messagesPayload[len(messagesPayload)-1]["role"] == string(ai.RoleAssistant) {
+				prev := messagesPayload[len(messagesPayload)-1]
+				prevContent, _ := prev["content"].(string)
+				if sawToolSincePrevAssistant || strings.TrimSpace(prevContent) == "" {
+					prev["id"] = msg.ID
+					if strings.TrimSpace(msg.Content) != "" {
+						if strings.TrimSpace(prevContent) != "" {
+							prev["content"] = prevContent + "\n\n" + msg.Content
+						} else {
+							prev["content"] = msg.Content
+						}
+					}
+					if prevCalls, ok := prev["tool_calls"].([]map[string]any); ok {
+						prev["tool_calls"] = append(prevCalls, visibleCalls...)
+					} else {
+						prev["tool_calls"] = visibleCalls
+					}
+					if prevAtts, ok := prev["attachments"].([]map[string]any); ok {
+						prev["attachments"] = append(prevAtts, attachments...)
+					} else {
+						prev["attachments"] = attachments
+					}
+					if inputForm != nil {
+						prev["input_form"] = inputForm
+					}
+					latestInputForm = prev["input_form"]
+					latestMeta = meta
+					latestRole = string(ai.RoleAssistant)
+					sawToolSincePrevAssistant = false
+					continue
+				}
+			}
+
 			messagesPayload = append(messagesPayload, map[string]any{
 				"id":          msg.ID,
 				"role":        string(msg.Role),
 				"content":     msg.Content,
-				"attachments": presentAttachments(team.Slug, team.ID, msg.ID, msg.Attachments),
+				"attachments": attachments,
 				"tool_calls":  visibleCalls,
 				"input_form":  inputForm,
 				"reaction":    reaction,
@@ -159,6 +211,7 @@ func Index(r *web.Request) *web.Response {
 			latestInputForm = inputForm
 			latestMeta = meta
 			latestRole = string(msg.Role)
+			sawToolSincePrevAssistant = false
 		}
 
 		rawPending, err := PendingApprovalsFor(r, activeID, owner)
@@ -510,9 +563,24 @@ func Suggestions(r *web.Request) *web.Response {
 		return web.JSON(map[string]any{"suggestions": []string{}})
 	}
 
-	latest := recent[0]
-	if latest.Role != ai.RoleAssistant || strings.TrimSpace(latest.Content) == "" || hasActiveInputForm(latest.ToolResults) {
+	latestIdx := -1
+	for i := range recent {
+		if recent[i].Role != ai.RoleTool {
+			latestIdx = i
+			break
+		}
+	}
+	if latestIdx == -1 {
 		return web.JSON(map[string]any{"suggestions": []string{}})
+	}
+	latest := recent[latestIdx]
+	if latest.Role != ai.RoleAssistant || strings.TrimSpace(latest.Content) == "" {
+		return web.JSON(map[string]any{"suggestions": []string{}})
+	}
+	for i := 0; i < len(recent) && recent[i].Role != ai.RoleUser; i++ {
+		if hasActiveInputForm(recent[i].ToolResults) {
+			return web.JSON(map[string]any{"suggestions": []string{}})
+		}
 	}
 
 	meta := decodeMeta(latest.Meta)
@@ -529,6 +597,9 @@ func Suggestions(r *web.Request) *web.Response {
 	var lines []string
 	for i := len(recent) - 1; i >= 0; i-- {
 		item := recent[i]
+		if item.Role == ai.RoleTool || strings.TrimSpace(item.Content) == "" {
+			continue
+		}
 		roleLabel := "Assistant"
 		if item.Role == ai.RoleUser {
 			roleLabel = "User"
@@ -741,6 +812,9 @@ func streamAgent(
 
 			hasVisibleOutput := false
 			var convID ai.ConversationID
+			var finishReason string
+			var lastModel string
+			var stepCount int
 
 			for ev, err := range stream.Events() {
 				if err != nil {
@@ -828,14 +902,42 @@ func streamAgent(
 						"approvals": PresentPendingApprovals(ctx, team, user, ev.PendingApprovals),
 					})
 
+				case ai.StreamEventStepFinish:
+					stepCount++
+					if ev.Step != nil {
+						finishReason = string(ev.Step.FinishReason)
+						if ev.Step.Model != "" {
+							lastModel = ev.Step.Model
+						}
+					}
+
 				case ai.StreamEventFinish:
-					if ev.Response != nil && ev.Response.ConversationID != "" {
-						convID = ev.Response.ConversationID
+					if ev.Response != nil {
+						if ev.Response.ConversationID != "" {
+							convID = ev.Response.ConversationID
+						}
+						if ev.Response.Model != "" {
+							lastModel = ev.Response.Model
+						}
+						if ev.Response.FinishReason != "" {
+							finishReason = string(ev.Response.FinishReason)
+						}
+						if len(ev.Response.Steps) > stepCount {
+							stepCount = len(ev.Response.Steps)
+						}
 					}
 				}
 			}
 
 			if !hasVisibleOutput {
+				slog.WarnContext(ctx, "assistant stream completed without visible output",
+					"conversation_id", string(convID),
+					"team_id", team.ID,
+					"user_id", user.ID,
+					"finish_reason", finishReason,
+					"steps", stepCount,
+					"model", lastModel,
+				)
 				_ = emit(map[string]any{
 					"type":    "error",
 					"message": "The assistant did not return a response. Please try again.",
