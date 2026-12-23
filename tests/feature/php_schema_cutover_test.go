@@ -362,6 +362,23 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 	if err := model.Create(ctx, &auditEv); err != nil {
 		t.Fatalf("create audit_event: %v", err)
 	}
+	if _, err := db.Table("audit_events").WhereEq("id", auditEv.ID).Update(ctx, db.Values{
+		"metadata": "[]",
+	}); err != nil {
+		t.Fatalf("set legacy audit_event metadata array: %v", err)
+	}
+	if err := db.Table("workspace_notifications").Insert(ctx, db.Values{
+		"team_id":    team.ID,
+		"user_id":    user.ID,
+		"kind":       "approval.requested",
+		"event_key":  fmt.Sprintf("approval.requested:%d", approval.ID),
+		"subject_id": approval.ID,
+		"context":    "[]",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert legacy workspace_notification: %v", err)
+	}
 
 	// Seed whatsapp_assistant_sessions row to confirm survival.
 	waConvID := "11111111-2222-3333-4444-555555555555"
@@ -619,7 +636,7 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	if dryRes.PermissionsMigrated != 2 || dryRes.RolesMigrated != 1 || dryRes.RolePermissionsMigrated != 1 ||
 		dryRes.ModelRolesMigrated != 1 || dryRes.ModelPermissionsMigrated != 1 ||
 		dryRes.MediaMigrated != 1 || dryRes.ConversationsMigrated != 1 || dryRes.ConversationMessagesMigrated != 3 ||
-		dryRes.MorphTypesNormalized != 3 || dryRes.TwoFactorReencrypted != 1 || dryRes.LegacyPasskeysRemoved != 1 {
+		dryRes.MorphTypesNormalized != 3 || dryRes.JSONObjectsNormalized != 2 || dryRes.TwoFactorReencrypted != 1 || dryRes.LegacyPasskeysRemoved != 1 {
 		t.Fatalf("unexpected dry-run counts: %+v", dryRes)
 	}
 	if err := commands.CheckNativeSchema(ctx); err == nil {
@@ -632,7 +649,7 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 		t.Fatalf("upgrade failed: %v", err)
 	}
 	if res.MediaMigrated != 1 || res.ConversationsMigrated != 1 || res.ConversationMessagesMigrated != 3 ||
-		res.MorphTypesNormalized != 3 || res.TwoFactorReencrypted != 1 || res.LegacyPasskeysRemoved != 1 {
+		res.MorphTypesNormalized != 3 || res.JSONObjectsNormalized != 2 || res.TwoFactorReencrypted != 1 || res.LegacyPasskeysRemoved != 1 {
 		t.Fatalf("unexpected upgrade result: %+v", res)
 	}
 
@@ -807,6 +824,13 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	if err != nil || ae.SubjectType == nil || *ae.SubjectType != "membership" {
 		t.Fatalf("expected audit_event subject_type=membership, got %+v err=%v", ae.SubjectType, err)
 	}
+	if ae.Metadata == nil || len(ae.Metadata.V) != 0 {
+		t.Fatalf("expected normalized empty metadata map on audit_event, got %+v", ae.Metadata)
+	}
+	notices, err := model.Query[models.WorkspaceNotification]().WhereEq("team_id", team.ID).Get(ctx)
+	if err != nil || len(notices) != 1 || notices[0].Context.V == nil || len(notices[0].Context.V) != 0 {
+		t.Fatalf("expected 1 workspace_notification with normalized empty context map, got %+v err=%v", notices, err)
+	}
 
 	// 10. Incompatible legacy passkey removed; native Go passkey preserved.
 	passkeys, err := model.Query[models.Passkey]().WhereEq("user_id", user.ID).Get(ctx)
@@ -911,4 +935,8 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	if msg3.ToolCalls[1].Name != "RecordExpenseTool" || msg3.ToolCalls[1].Denied || msg3.ToolCalls[1].Successful || !msg3.ToolCalls[1].Answered {
 		t.Fatalf("unexpected failed tool_call summary: %+v", msg3.ToolCalls[1])
 	}
+
+	// Verify notification inbox pagination and recent feed deserialize the migrated approval notification.
+	client.WithHeader("Accept", "application/json").Get("/legacy-farm-co/notifications/recent").AssertOK()
+	client.Get("/legacy-farm-co/notifications").AssertOK()
 }

@@ -42,6 +42,30 @@ var morphSubjectTables = []string{
 	"audit_events",
 }
 
+var domainJSONObjectColumns = []struct {
+	table  string
+	column string
+}{
+	{table: "workspace_notifications", column: "context"},
+	{table: "team_settings", column: "value"},
+	{table: "users", column: "notification_preferences"},
+	{table: "ai_usage_events", column: "metadata"},
+	{table: "whatsapp_assistant_sessions", column: "workspace_conversations"},
+	{table: "whatsapp_intakes", column: "ai_triage"},
+	{table: "approval_requests", column: "ai_risk_assessment"},
+	{table: "health_events", column: "ai_assessment"},
+	{table: "production_logs", column: "metrics"},
+	{table: "audit_events", column: "old_values"},
+	{table: "audit_events", column: "new_values"},
+	{table: "audit_events", column: "metadata"},
+	{table: "ai_summaries", column: "source_records"},
+	{table: "ai_summaries", column: "generation_context"},
+	{table: "ai_summaries", column: "guardrail_report"},
+	{table: "production_plan_changes", column: "old_values"},
+	{table: "production_plan_changes", column: "new_values"},
+	{table: "report_artifacts", column: "filters"},
+}
+
 var rlsTables = []struct {
 	name         string
 	revokePublic bool
@@ -73,6 +97,7 @@ type UpgradePHPSchemaResult struct {
 	ConversationsMigrated        int  `json:"conversations_migrated"`
 	ConversationMessagesMigrated int  `json:"conversation_messages_migrated"`
 	MorphTypesNormalized         int  `json:"morph_types_normalized"`
+	JSONObjectsNormalized        int  `json:"json_objects_normalized"`
 	TwoFactorReencrypted         int  `json:"two_factor_reencrypted"`
 	LegacyPasskeysRemoved        int  `json:"legacy_passkeys_removed"`
 	NativeMigrationsRecorded     int  `json:"native_migrations_recorded"`
@@ -122,7 +147,7 @@ func (cmd *OpsUpgradePHPSchema) Run(ctx context.Context, c *console.Console) err
 		mode = "Dry-run verified"
 	}
 	c.Successf(
-		"%s schema cutover: permissions=%d roles=%d role_permissions=%d model_roles=%d model_permissions=%d media=%d conversations=%d messages=%d morphs=%d 2fa=%d legacy_passkeys_removed=%d native_migrations=%d.",
+		"%s schema cutover: permissions=%d roles=%d role_permissions=%d model_roles=%d model_permissions=%d media=%d conversations=%d messages=%d morphs=%d json_objects=%d 2fa=%d legacy_passkeys_removed=%d native_migrations=%d.",
 		mode,
 		res.PermissionsMigrated,
 		res.RolesMigrated,
@@ -133,6 +158,7 @@ func (cmd *OpsUpgradePHPSchema) Run(ctx context.Context, c *console.Console) err
 		res.ConversationsMigrated,
 		res.ConversationMessagesMigrated,
 		res.MorphTypesNormalized,
+		res.JSONObjectsNormalized,
 		res.TwoFactorReencrypted,
 		res.LegacyPasskeysRemoved,
 		res.NativeMigrationsRecorded,
@@ -252,6 +278,12 @@ func inspectLegacySchema(ctx context.Context) (UpgradePHPSchemaResult, error) {
 	}
 	res.MorphTypesNormalized = morphUpdates
 
+	jsonObjUpdates, err := countLegacyEmptyJSONArrays(ctx)
+	if err != nil {
+		return res, err
+	}
+	res.JSONObjectsNormalized = jsonObjUpdates
+
 	twoFactorUpdates, err := readTwoFactorReencryptions(ctx)
 	if err != nil {
 		return res, err
@@ -334,6 +366,13 @@ func executeLegacyUpgrade(ctx context.Context) (UpgradePHPSchemaResult, error) {
 		return res, err
 	}
 	res.MorphTypesNormalized = morphCount
+
+	// 3b. Normalize PHP empty JSON arrays ("[]") in map-backed JSON columns to "{}".
+	jsonObjCount, err := normalizeDomainJSONObjects(ctx)
+	if err != nil {
+		return res, err
+	}
+	res.JSONObjectsNormalized = jsonObjCount
 
 	// 4. Unwrap PHP Fortify serialized strings inside encrypted 2FA columns.
 	for _, upd := range twoFactorUpdates {
@@ -1176,6 +1215,93 @@ func normalizeDomainMorphTypes(ctx context.Context) (int, error) {
 			}
 			if _, err := db.Table(tbl).WhereEq("id", r.ID).Update(ctx, db.Values{"subject_type": next}); err != nil {
 				return 0, fmt.Errorf("ops:upgrade-php-schema: normalize %s.%d subject_type: %w", tbl, r.ID, err)
+			}
+			total++
+		}
+	}
+	return total, nil
+}
+
+func isEmptyJSONArray(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	var arr []any
+	return json.Unmarshal([]byte(trimmed), &arr) == nil && arr != nil && len(arr) == 0
+}
+
+func countLegacyEmptyJSONArrays(ctx context.Context) (int, error) {
+	total := 0
+	for _, entry := range domainJSONObjectColumns {
+		exists, err := schema.HasTable(ctx, entry.table)
+		if err != nil {
+			return 0, err
+		}
+		if !exists {
+			continue
+		}
+		hasCol, err := schema.HasColumn(ctx, entry.table, entry.column)
+		if err != nil {
+			return 0, err
+		}
+		if !hasCol {
+			continue
+		}
+		type row struct {
+			ID     int64   `db:"id"`
+			RawVal *string `db:"raw_val"`
+		}
+		rows, err := db.Table(entry.table).
+			SelectRaw(fmt.Sprintf("id, CAST(%s AS TEXT) AS raw_val", entry.column)).
+			WhereNotNull(entry.column).
+			Get[row](ctx)
+		if err != nil {
+			return 0, fmt.Errorf("ops:upgrade-php-schema: inspect %s.%s: %w", entry.table, entry.column, err)
+		}
+		for _, r := range rows {
+			if isEmptyJSONArray(derefStr(r.RawVal)) {
+				total++
+			}
+		}
+	}
+	return total, nil
+}
+
+func normalizeDomainJSONObjects(ctx context.Context) (int, error) {
+	total := 0
+	for _, entry := range domainJSONObjectColumns {
+		exists, err := schema.HasTable(ctx, entry.table)
+		if err != nil {
+			return 0, err
+		}
+		if !exists {
+			continue
+		}
+		hasCol, err := schema.HasColumn(ctx, entry.table, entry.column)
+		if err != nil {
+			return 0, err
+		}
+		if !hasCol {
+			continue
+		}
+		type row struct {
+			ID     int64   `db:"id"`
+			RawVal *string `db:"raw_val"`
+		}
+		rows, err := db.Table(entry.table).
+			SelectRaw(fmt.Sprintf("id, CAST(%s AS TEXT) AS raw_val", entry.column)).
+			WhereNotNull(entry.column).
+			Get[row](ctx)
+		if err != nil {
+			return 0, fmt.Errorf("ops:upgrade-php-schema: read %s.%s: %w", entry.table, entry.column, err)
+		}
+		for _, r := range rows {
+			if !isEmptyJSONArray(derefStr(r.RawVal)) {
+				continue
+			}
+			if _, err := db.Table(entry.table).WhereEq("id", r.ID).Update(ctx, db.Values{entry.column: "{}"}); err != nil {
+				return 0, fmt.Errorf("ops:upgrade-php-schema: normalize %s.%d %s: %w", entry.table, r.ID, entry.column, err)
 			}
 			total++
 		}
