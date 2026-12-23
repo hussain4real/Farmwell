@@ -1,6 +1,6 @@
 import { Form } from '@inertiajs/react';
 import { Check, Copy, ScanLine } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertError } from '@/components/common/AlertError';
 import { InputError } from '@/components/common/InputError';
 import { Button } from '@/components/ui/button';
@@ -47,14 +47,22 @@ export function TwoFactorSetupModal({
     const [showVerificationStep, setShowVerificationStep] = useState(false);
     const [code, setCode] = useState('');
     const [copied, setCopied] = useState(false);
+    const hasFetchedForOpenRef = useRef(false);
 
     const { qrCodeSvg, manualSetupKey, errors, fetchSetupData } = twoFactor;
 
     useEffect(() => {
-        if (isOpen && !qrCodeSvg) {
+        if (!isOpen) {
+            hasFetchedForOpenRef.current = false;
+
+            return;
+        }
+
+        if ((!qrCodeSvg || !manualSetupKey) && !hasFetchedForOpenRef.current) {
+            hasFetchedForOpenRef.current = true;
             void fetchSetupData();
         }
-    }, [isOpen, qrCodeSvg, fetchSetupData]);
+    }, [isOpen, qrCodeSvg, manualSetupKey, fetchSetupData]);
 
     const handleOpenChange = (nextOpen: boolean) => {
         if (!nextOpen) {

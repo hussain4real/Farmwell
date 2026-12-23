@@ -103,13 +103,15 @@ func ShareInertia(r *web.Request) (inertia.Props, error) {
 		currentTeamPermissions = &perms
 	}
 
-	var currentTeamFeatures map[string]any
+	var currentTeamFeatures any
 	if activeTeam != nil {
 		features, err := resolveTeamFeatures(ctx, activeTeam)
 		if err != nil {
 			return nil, err
 		}
-		currentTeamFeatures = features
+		if features != nil {
+			currentTeamFeatures = features
+		}
 	}
 
 	teams := []support.UserTeam{}
