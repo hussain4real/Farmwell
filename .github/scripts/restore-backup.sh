@@ -21,7 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/recovered"
-php .github/scripts/extract-backup.php "$archive" "$work/recovered" "$source"
+node .github/scripts/extract-backup.mjs "$archive" "$work/recovered" "$source"
 initdb -D "$work/cluster" -U drill -A trust >/dev/null
 pg_ctl -D "$work/cluster" -l "$work/postgres.log" -o "-k '$work' -c listen_addresses='' -p 5432" -w start >/dev/null
 createdb "$PGDATABASE"
@@ -51,7 +51,7 @@ restore_database > "$work/restore.log" 2>&1 || {
 psql -XqAt -v ON_ERROR_STOP=1 > "$work/media.jsonl" <<'SQL'
 SELECT json_build_array(id, file_name, size) FROM public.media WHERE disk = 'farmwell_private';
 SQL
-php .github/scripts/verify-backup-source.php "$work/recovered/media" "$work/media.jsonl"
+node .github/scripts/verify-backup-source.mjs "$work/recovered/media" "$work/media.jsonl"
 if [[ -n "${FARMWELL_RESTORE_TEAM:-}" ]]; then
     psql -XqAt -v ON_ERROR_STOP=1 -v team="$FARMWELL_RESTORE_TEAM" <<'SQL'
 SELECT EXISTS(SELECT 1 FROM teams WHERE slug = :'team' AND deleted_at IS NULL) AS team_exists \gset

@@ -3,15 +3,15 @@ set -euo pipefail
 umask 077
 
 : "${PGHOST:?}" "${PGDATABASE:?}" "${PGUSER:?}" "${BACKUP_ARCHIVE_PASSWORD:?}"
+FARMWELL_BIN="${FARMWELL_BIN:-./farmwell}"
 case "${FARMWELL_BACKUP_DATABASE_PROFILE:-postgres}" in
     postgres) export FARMWELL_DUMP_SCHEMA='' FARMWELL_DUMP_RLS=''; check_rls=false ;;
     supabase) export FARMWELL_DUMP_SCHEMA='--schema=public' FARMWELL_DUMP_RLS='--enable-row-security'; check_rls=true ;;
     *) echo 'Unknown backup database profile.' >&2; exit 1 ;;
 esac
-php -r 'exit(ZipArchive::isEncryptionMethodSupported(ZipArchive::EM_AES_256) ? 0 : 1);'
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export FARMWELL_BACKUP_SOURCE="$work/source" FARMWELL_BACKUP_TEMP="$work/spatie"
+export FARMWELL_BACKUP_SOURCE="$work/source" FARMWELL_BACKUP_TEMP="$work/backup-temp"
 mkdir -p "$FARMWELL_BACKUP_SOURCE/media"
 
 # Export the media inventory and database dump from the same PostgreSQL snapshot.
@@ -59,10 +59,10 @@ case "${FARMWELL_BACKUP_DISK:?}" in
     *) echo 'Expected local or r2 backup disk.' >&2; exit 1 ;;
 esac
 
-php .github/scripts/verify-backup-source.php "$FARMWELL_BACKUP_SOURCE/media" "$work/media.jsonl"
+node .github/scripts/verify-backup-source.mjs "$FARMWELL_BACKUP_SOURCE/media" "$work/media.jsonl"
 archive="$(date -u +%Y-%m-%d-%H-%M-%S).zip"
-php artisan backup:run --no-interaction --filename="$archive"
-php artisan backup:monitor --no-interaction
+"$FARMWELL_BIN" backup:run --no-interaction --filename="$archive"
+"$FARMWELL_BIN" backup:monitor --no-interaction
 if [[ "${FARMWELL_BACKUP_RESTORE_DRILL:-false}" == true ]]; then
     if [[ "$FARMWELL_BACKUP_DISK" == r2 ]]; then
         AWS_ACCESS_KEY_ID="$BACKUP_R2_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$BACKUP_R2_SECRET_ACCESS_KEY" \
@@ -73,4 +73,4 @@ if [[ "${FARMWELL_BACKUP_RESTORE_DRILL:-false}" == true ]]; then
     fi
     bash .github/scripts/restore-backup.sh "$work/downloaded.zip" "$FARMWELL_BACKUP_SOURCE"
 fi
-php artisan backup:clean --no-interaction
+"$FARMWELL_BIN" backup:clean --no-interaction

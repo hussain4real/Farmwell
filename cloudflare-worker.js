@@ -34,8 +34,8 @@ function containerEnvironment(env) {
         APP_TRUSTED_PROXIES: '*',
         APP_KEY: env.APP_KEY,
         APP_URL: env.APP_URL,
-        DB_CONNECTION: 'pgsql',
         DB_URL: databaseUrl(env),
+        DATABASE_URL: databaseUrl(env),
         SESSION_DRIVER: 'database',
         SESSION_SECURE_COOKIE: 'true',
         ...(env.SESSION_COOKIE ? { SESSION_COOKIE: env.SESSION_COOKIE } : {}),
@@ -53,9 +53,10 @@ function containerEnvironment(env) {
         AWS_DEFAULT_REGION: 'auto',
         AWS_ENDPOINT: env.AWS_ENDPOINT,
         AWS_BUCKET: env.AWS_BUCKET,
-        MAIL_MAILER: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? 'array' : 'cloudflare',
+        MAIL_MAILER: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? 'log' : 'cloudflare',
         CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
         CLOUDFLARE_KEY: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? '' : env.CLOUDFLARE_KEY,
+        CLOUDFLARE_API_TOKEN: env.REHEARSAL_MODE === 'true' && !verificationActive(env) ? '' : env.CLOUDFLARE_KEY,
         MAIL_FROM_ADDRESS: env.MAIL_FROM_ADDRESS ?? 'noreply@staging-mail.farmwell.app',
         MAIL_FROM_NAME: env.APP_NAME ?? 'Farmwell Staging',
         OPENAI_API_KEY: env.REHEARSAL_MODE === 'true' ? '' : env.OPENAI_API_KEY,
@@ -188,7 +189,7 @@ export class FarmwellWeb extends DurableObject {
                     KUDISMS_OTP_APP_CODE: this.env.KUDISMS_OTP_APP_CODE ?? '',
                     KUDISMS_OTP_TEMPLATE_CODE: this.env.KUDISMS_OTP_TEMPLATE_CODE ?? '',
                 },
-                entrypoint: ['sh', '-c', 'exec apache2-foreground >>/tmp/farmwell-apache.log 2>&1'],
+                entrypoint: ['sh', '-c', 'exec /var/www/html/farmwell serve --host 0.0.0.0 --port 80 >>/tmp/farmwell-web.log 2>&1'],
             });
         }
 
@@ -239,7 +240,7 @@ export class FarmwellWeb extends DurableObject {
                     return timings;
                 }
             } catch {
-                /* Wait for Apache to start. */
+                /* Wait for Farmwell server to start. */
             }
 
             await scheduler.wait(200);
@@ -342,10 +343,10 @@ export class FarmwellQueue extends DurableObject {
         // The monitor uses a dedicated object and shares no container with job processing.
         try {
             const process = await container.exec(
-                ['timeout', '--kill-after=2', '15', 'php', 'artisan', 'ops:failed-job-watermark', '--no-interaction'],
+                ['timeout', '--kill-after=2', '15', '/var/www/html/farmwell', 'ops:failed-job-watermark', '--no-interaction'],
                 {
                     cwd: '/var/www/html',
-                    env: { APP_ENV: 'production', APP_DEBUG: 'false', DB_CONNECTION: 'pgsql', DB_URL: url },
+                    env: { APP_ENV: 'production', APP_DEBUG: 'false', DB_URL: url, DATABASE_URL: url },
                     stderr: 'ignore',
                 },
             );
@@ -393,11 +394,11 @@ export class FarmwellQueue extends DurableObject {
                 const command = [
                     'set -e',
                     'exec 2>/proc/1/fd/2',
-                    'if [ "$2" = 7 ] && [ "$(date -u +%H:%M)" != 07:00 ]; then php artisan farmwell:send-daily-reminders --no-interaction >&2; fi',
-                    'if [ "$2" = 2 ] && [ "$(date -u +%H:%M)" != 02:00 ]; then php artisan ai:sync-model-prices --no-interaction >&2; fi',
-                    'php artisan schedule:run --no-interaction >&2',
-                    'php artisan queue:work database "$1" --max-time=300 --timeout=110 --tries=3 --no-interaction >&2',
-                    'exec php artisan ops:next-queue-wake --no-interaction',
+                    'if [ "$2" = 7 ] && [ "$(date -u +%H:%M)" != 07:00 ]; then /var/www/html/farmwell farmwell:send-daily-reminders --no-interaction >&2; fi',
+                    'if [ "$2" = 2 ] && [ "$(date -u +%H:%M)" != 02:00 ]; then /var/www/html/farmwell ai:sync-model-prices --no-interaction >&2; fi',
+                    '/var/www/html/farmwell schedule:run --no-interaction >&2',
+                    '/var/www/html/farmwell queue:work database "$1" --max-time=300 --no-interaction >&2',
+                    'exec /var/www/html/farmwell ops:next-queue-wake --no-interaction',
                 ].join('\n');
                 const process = await container.exec([
                     'sh', '-c', command, 'farmwell-queue',
@@ -523,7 +524,7 @@ export default {
             if (url.hostname !== new URL(env.APP_URL).hostname) {
                 const publicPage = /^\/(?:|login(?:\/phone(?:\/(?:code|verify))?)?|logout|two-factor-challenge|favicon\.(?:ico|svg)|apple-touch-icon\.png|manifest\.webmanifest|sw\.js|offline\.html|farmwell-(?:192|512)\.png)$/;
                 const asset = /^\/build\/(?:assets|fonts)\/[a-zA-Z0-9_.-]+$/;
-                const farmPage = /^\/[a-zA-Z0-9_-]+\/(?:dashboard|onboarding|assistant|field-diary|farm-activities|farm-tasks|evidence|farms|inventory|health|finance|harvests|investors|investor-portal|investor-evidence|investor-agreements|ai-summaries|whatsapp-intakes|commodities)(?:\/[a-zA-Z0-9_-]+)*$/;
+                const farmPage = /^\/[a-zA-Z0-9_-]+\/(?:dashboard|onboarding|assistant|field-diary|farm-activities|farm-tasks|evidence|farms|inventory|health|finance|harvests|investors|investor-portal|investor-evidence|investor-agreements|ai-summaries|whatsapp-intakes|commodities|notifications)(?:\/[a-zA-Z0-9_-]+)*$/;
 
                 if (url.hostname !== env.PHONE_PILOT_HOST || !(publicPage.test(url.pathname) || asset.test(url.pathname) || farmPage.test(url.pathname))) {
                     return new Response('Not found', {status: 404});

@@ -1,17 +1,99 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createInertiaApp } from '@inertiajs/vue3';
-import vue from '@vitejs/plugin-vue';
-import { renderToString } from '@vue/server-renderer';
+import { createInertiaApp } from '@inertiajs/react';
+import react from '@vitejs/plugin-react';
+import React, { createElement as h } from 'react';
+import { renderToString } from 'react-dom/server';
 import { createServer } from 'vite';
-import { createSSRApp, h, ref } from 'vue';
 
-import { useAssistantApprovalDecisions } from '../resources/js/composables/useAssistantApprovalDecisions.ts';
+import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
+
+function renderedHtml(body) {
+    const start = body.indexOf('<div data-server-rendered=');
+    const markup = start === -1 ? body : body.slice(start);
+
+    return markup.replaceAll('<!-- -->', '');
+}
+
+function depsEqual(prev, next) {
+    if (!prev || !next || prev.length !== next.length) {
+        return false;
+    }
+
+    return prev.every((item, index) => Object.is(item, next[index]));
+}
+
+function createHookRunner(hookFn) {
+    const internals =
+        React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    const states = [];
+    const refs = [];
+    const memos = [];
+
+    return function render(...args) {
+        let stateIndex = 0;
+        let refIndex = 0;
+        let memoIndex = 0;
+        const prevDispatcher = internals.H;
+        internals.H = {
+            useState(initial) {
+                const idx = stateIndex++;
+
+                if (!(idx in states)) {
+                    states[idx] =
+                        typeof initial === 'function' ? initial() : initial;
+                }
+
+                const setState = (next) => {
+                    states[idx] =
+                        typeof next === 'function' ? next(states[idx]) : next;
+                };
+
+                return [states[idx], setState];
+            },
+            useRef(initial) {
+                const idx = refIndex++;
+
+                if (!(idx in refs)) {
+                    refs[idx] = { current: initial };
+                }
+
+                return refs[idx];
+            },
+            useMemo(factory, deps) {
+                const idx = memoIndex++;
+                const previous = memos[idx];
+
+                if (!previous || !depsEqual(previous.deps, deps)) {
+                    memos[idx] = { value: factory(), deps };
+                }
+
+                return memos[idx].value;
+            },
+            useCallback(fn, deps) {
+                const idx = memoIndex++;
+                const previous = memos[idx];
+
+                if (!previous || !depsEqual(previous.deps, deps)) {
+                    memos[idx] = { value: fn, deps };
+                }
+
+                return memos[idx].value;
+            },
+        };
+
+        try {
+            return hookFn(...args);
+        } finally {
+            internals.H = prevDispatcher;
+        }
+    };
+}
 
 const server = await createServer({
     configFile: false,
-    plugins: [vue()],
+    plugins: [react()],
     resolve: {
         alias: {
             '@': fileURLToPath(new URL('../resources/js', import.meta.url)),
@@ -23,25 +105,25 @@ const server = await createServer({
 });
 after(() => server.close());
 const { default: Portal } = await server.ssrLoadModule(
-    '/resources/js/pages/investor-portal/Index.vue',
+    '/resources/js/pages/investor-portal/Index.tsx',
 );
-const { default: Terms } = await server.ssrLoadModule(
-    '/resources/js/components/InvestorAgreementTerms.vue',
+const { InvestorAgreementTerms: Terms } = await server.ssrLoadModule(
+    '/resources/js/components/investors/InvestorAgreementTerms.tsx',
 );
-const { default: Decisions } = await server.ssrLoadModule(
-    '/resources/js/components/InvestorPortalDecisions.vue',
+const { InvestorPortalDecisions: Decisions } = await server.ssrLoadModule(
+    '/resources/js/components/investor-portal/InvestorPortalDecisions.tsx',
 );
-const { default: Updates } = await server.ssrLoadModule(
-    '/resources/js/components/InvestorPortalUpdates.vue',
+const { InvestorPortalUpdates: Updates } = await server.ssrLoadModule(
+    '/resources/js/components/investor-portal/InvestorPortalUpdates.tsx',
 );
-const { default: CycleHealth } = await server.ssrLoadModule(
-    '/resources/js/components/InvestorCycleHealthCard.vue',
+const { InvestorCycleHealthCard: CycleHealth } = await server.ssrLoadModule(
+    '/resources/js/components/investor-portal/InvestorCycleHealthCard.tsx',
 );
 const { default: Portfolio } = await server.ssrLoadModule(
-    '/resources/js/pages/investor-portal/Portfolio.vue',
+    '/resources/js/pages/investor-portal/Portfolio.tsx',
 );
 const { usePhotoZoom } = await server.ssrLoadModule(
-    '/resources/js/composables/usePhotoZoom.ts',
+    '/resources/js/hooks/usePhotoZoom.ts',
 );
 
 function agreement(overrides = {}) {
@@ -108,12 +190,11 @@ async function renderPortal(item) {
             encryptHistory: false,
         },
         resolve: () => Portal,
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
 
-    return result.body.slice(result.body.indexOf('<div data-server-rendered='));
+    return renderedHtml(result.body);
 }
 
 test('portal renders combined commitment, separate crop allocations and profit shares without exposing internal notes', async () => {
@@ -179,9 +260,7 @@ test('the decision queue puts pending requests first and only shows a decision f
         requesterComment: 'Tank preparation is complete.',
     };
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(Decisions, {
+        h(Decisions, {
                     requests: [
                         {
                             ...request,
@@ -196,7 +275,6 @@ test('the decision queue puts pending requests first and only shows a decision f
                     currentTeamSlug: 'test-farm',
                     agreementId: 1,
                 }),
-        }),
     );
 
     assert.ok(
@@ -210,9 +288,7 @@ test('the decision queue puts pending requests first and only shows a decision f
 
 test('farm updates show photo viewer buttons and document downloads in the activity trail', async () => {
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(Updates, {
+        h(Updates, {
                     agreement: agreement({
                         activities: [
                             {
@@ -258,10 +334,9 @@ test('farm updates show photo viewer buttons and document downloads in the activ
                         ],
                     }),
                 }),
-        }),
     );
 
-    assert.match(html, /datetime="2026-11-15"[^>]*>15 Nov 2026/);
+    assert.match(renderedHtml(html), /datetime="2026-11-15"[^>]*>Nov 15, 2026/i);
     assert.match(html, /href="\/test-farm\/investor-evidence\/4"/);
     assert.doesNotMatch(html, /href="\/test-farm\/investor-evidence\/3"/);
     assert.match(
@@ -281,23 +356,29 @@ test('farm updates show photo viewer buttons and document downloads in the activ
 });
 
 test('photo zoom keeps the fitted image within reach and restores the swipable view at normal size', () => {
-    const zoom = usePhotoZoom(() => ({
-        clientWidth: 390,
-        clientHeight: 600,
-        naturalWidth: 3000,
-        naturalHeight: 4000,
-    }));
+    const render = createHookRunner(() =>
+        usePhotoZoom(() => ({
+            clientWidth: 390,
+            clientHeight: 600,
+            naturalWidth: 3000,
+            naturalHeight: 4000,
+        })),
+    );
+    let zoom = render();
 
     zoom.zoomBy(2);
+    zoom = render();
     zoom.panBy(600, -600);
+    zoom = render();
 
-    assert.equal(zoom.zoomed.value, true);
-    assert.equal(zoom.transform.value, 'translate(195px, -220px) scale(2)');
+    assert.equal(zoom.zoomed, true);
+    assert.equal(zoom.transform, 'translate(195px, -220px) scale(2)');
 
     zoom.zoomBy(0.5);
+    zoom = render();
 
-    assert.equal(zoom.zoomed.value, false);
-    assert.equal(zoom.transform.value, undefined);
+    assert.equal(zoom.zoomed, false);
+    assert.equal(zoom.transform, undefined);
 });
 
 test('fish commitment stays distinct from the full cycle estimate and shows its own terms', async () => {
@@ -339,7 +420,7 @@ test('fish commitment stays distinct from the full cycle estimate and shows its 
 test('missing scope is explicit, zero shares remain visible and notes are escaped', async () => {
     const render = (item) =>
         renderToString(
-            createSSRApp({ render: () => h(Terms, { agreement: item }) }),
+            h(Terms, { agreement: item }),
         );
     const empty = await render(
         agreement({
@@ -351,8 +432,9 @@ test('missing scope is explicit, zero shares remain visible and notes are escape
         }),
     );
     assert.match(empty, /No crop or season breakdown has been recorded/);
-    assert.match(empty, />0%\s*</);
-    assert.match(empty, />100%\s*</);
+    const cleanEmpty = renderedHtml(empty);
+    assert.match(cleanEmpty, />0%\s*</);
+    assert.match(cleanEmpty, />100%\s*</);
     assert.doesNotMatch(
         empty,
         /Agreement period|Production cycle|PRIVATE BANKING INSTRUCTIONS/,
@@ -370,9 +452,7 @@ test('missing scope is explicit, zero shares remain visible and notes are escape
 
 test('clarification requested decisions allow approve or reject without request clarification', async () => {
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(Decisions, {
+        h(Decisions, {
                     requests: [
                         {
                             id: 11,
@@ -401,7 +481,6 @@ test('clarification requested decisions allow approve or reject without request 
                     currentTeamSlug: 'test-farm',
                     agreementId: 1,
                 }),
-        }),
     );
 
     assert.equal((html.match(/<form\b/g) ?? []).length, 1);
@@ -412,9 +491,7 @@ test('clarification requested decisions allow approve or reject without request 
 
 test('cycle health snapshot card renders domain telemetry cleanly without private fields', async () => {
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(CycleHealth, {
+        h(CycleHealth, {
                     snapshot: {
                         cycleId: 5,
                         cycleName: 'Catfish Batch 3',
@@ -474,7 +551,6 @@ test('cycle health snapshot card renders domain telemetry cleanly without privat
                         },
                     },
                 }),
-        }),
     );
 
     for (const expected of [
@@ -552,14 +628,11 @@ test('portfolio renders consolidated summary totals and farm type badges without
             encryptHistory: false,
         },
         resolve: () => Portfolio,
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
 
-    const html = result.body.slice(
-        result.body.indexOf('<div data-server-rendered='),
-    );
+    const html = renderedHtml(result.body);
     assert.ok(html.includes('Sanni Fish Farm'));
     assert.ok(html.includes('Aquaculture'));
     assert.ok(html.includes('50% of commitment'));
@@ -568,9 +641,7 @@ test('portfolio renders consolidated summary totals and farm type badges without
 
 test('updates prefer thumbnailUrl on grid images while preserving previewUrl for lightbox and render distinct sidebar labels', async () => {
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(Updates, {
+        h(Updates, {
                     agreement: agreement({
                         activities: [
                             {
@@ -595,16 +666,15 @@ test('updates prefer thumbnailUrl on grid images while preserving previewUrl for
                         ],
                     }),
                 }),
-        }),
     );
 
     assert.match(html, /src="\/farm\/investor-evidence\/7\?thumb=1"/);
 
     const { default: AppSidebar } = await server.ssrLoadModule(
-        '/resources/js/components/AppSidebar.vue',
+        '/resources/js/components/shell/AppSidebar.tsx',
     );
-    const { default: SidebarProvider } = await server.ssrLoadModule(
-        '/resources/js/components/ui/sidebar/SidebarProvider.vue',
+    const { SidebarProvider } = await server.ssrLoadModule(
+        '/resources/js/components/ui/sidebar/index.tsx',
     );
     const sidebarPage = await createInertiaApp({
         page: {
@@ -638,12 +708,8 @@ test('updates prefer thumbnailUrl on grid images while preserving previewUrl for
             clearHistory: false,
             encryptHistory: false,
         },
-        resolve: () => ({
-            render: () =>
-                h(SidebarProvider, null, { default: () => h(AppSidebar) }),
-        }),
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        resolve: () => () => h(SidebarProvider, null, h(AppSidebar)),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
 
@@ -653,13 +719,11 @@ test('updates prefer thumbnailUrl on grid images while preserving previewUrl for
 });
 
 test('EvidenceGallery renders compact photo buttons and paperclip document fallback', async () => {
-    const { default: EvidenceGallery } = await server.ssrLoadModule(
-        '/resources/js/components/farm/EvidenceGallery.vue',
+    const { EvidenceGallery } = await server.ssrLoadModule(
+        '/resources/js/components/common/EvidenceGallery.tsx',
     );
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(EvidenceGallery, {
+        h(EvidenceGallery, {
                     compact: true,
                     dialogTitle: 'Field diary photos',
                     items: [
@@ -681,7 +745,6 @@ test('EvidenceGallery renders compact photo buttons and paperclip document fallb
                         },
                     ],
                 }),
-        }),
     );
 
     assert.match(html, /src="\/team\/evidence\/1\?thumb=1"/);
@@ -717,24 +780,19 @@ test('portal renders workspace empty state, equal commitment subtitle, and forma
             encryptHistory: false,
         },
         resolve: () => Portal,
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
-    const emptyHtml = emptyPortalResult.body.slice(
-        emptyPortalResult.body.indexOf('<div data-server-rendered='),
-    );
+    const emptyHtml = renderedHtml(emptyPortalResult.body);
     assert.match(emptyHtml, /Awaiting agreement setup in Muhammed Sanni/);
     assert.ok(emptyHtml.includes('Back to all investments'));
     assert.match(emptyHtml, /href="\/my-investments"/);
 
-    const { default: Questions } = await server.ssrLoadModule(
-        '/resources/js/components/InvestorPortalQuestions.vue',
+    const { InvestorPortalQuestions: Questions } = await server.ssrLoadModule(
+        '/resources/js/components/investor-portal/InvestorPortalQuestions.tsx',
     );
     const questionsHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(Questions, {
+        h(Questions, {
                     currentTeamSlug: 'test-farm',
                     agreement: agreement({
                         fundingTimeline: [],
@@ -768,7 +826,6 @@ test('portal renders workspace empty state, equal commitment subtitle, and forma
                         ],
                     }),
                 }),
-        }),
     );
 
     assert.ok(questionsHtml.includes('Expense: Fish feed (22 Nov 2026)'));
@@ -783,7 +840,7 @@ test('portal renders workspace empty state, equal commitment subtitle, and forma
 
 test('phone login shows Create an account link on full-workspace hosts only when not invited', async () => {
     const { default: PhoneLogin } = await server.ssrLoadModule(
-        '/resources/js/pages/auth/PhoneLogin.vue',
+        '/resources/js/pages/auth/PhoneLogin.tsx',
     );
     const renderPhoneLogin = async (overrides = {}) => {
         const result = await createInertiaApp({
@@ -807,14 +864,11 @@ test('phone login shows Create an account link on full-workspace hosts only when
                 encryptHistory: false,
             },
             resolve: () => PhoneLogin,
-            setup: ({ App, props, plugin }) =>
-                createSSRApp({ render: () => h(App, props) }).use(plugin),
+            setup: ({ App, props }) => h(App, props),
             render: renderToString,
         });
 
-        return result.body.slice(
-            result.body.indexOf('<div data-server-rendered='),
-        );
+        return renderedHtml(result.body);
     };
 
     const standardHtml = await renderPhoneLogin({
@@ -844,10 +898,10 @@ test('phone login shows Create an account link on full-workspace hosts only when
 
 test('AppSidebar hides AI Summaries and Onboard Farm when workspace plan restricts them', async () => {
     const { default: AppSidebar } = await server.ssrLoadModule(
-        '/resources/js/components/AppSidebar.vue',
+        '/resources/js/components/shell/AppSidebar.tsx',
     );
-    const { default: SidebarProvider } = await server.ssrLoadModule(
-        '/resources/js/components/ui/sidebar/SidebarProvider.vue',
+    const { SidebarProvider } = await server.ssrLoadModule(
+        '/resources/js/components/ui/sidebar/index.tsx',
     );
 
     const starterSidebar = await createInertiaApp({
@@ -899,12 +953,8 @@ test('AppSidebar hides AI Summaries and Onboard Farm when workspace plan restric
             clearHistory: false,
             encryptHistory: false,
         },
-        resolve: () => ({
-            render: () =>
-                h(SidebarProvider, null, { default: () => h(AppSidebar) }),
-        }),
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        resolve: () => () => h(SidebarProvider, null, h(AppSidebar)),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
 
@@ -936,12 +986,8 @@ test('AppSidebar hides AI Summaries and Onboard Farm when workspace plan restric
             clearHistory: false,
             encryptHistory: false,
         },
-        resolve: () => ({
-            render: () =>
-                h(SidebarProvider, null, { default: () => h(AppSidebar) }),
-        }),
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        resolve: () => () => h(SidebarProvider, null, h(AppSidebar)),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
 
@@ -951,11 +997,11 @@ test('AppSidebar hides AI Summaries and Onboard Farm when workspace plan restric
 });
 
 test('FarmwellAssistantDrawer renders trigger only on enabled plans without platform access', async () => {
-    const { default: FarmwellAssistantDrawer } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/FarmwellAssistantDrawer.vue',
+    const { AssistantLauncher: FarmwellAssistantDrawer } = await server.ssrLoadModule(
+        '/resources/js/components/shell/AssistantLauncher.tsx',
     );
-    const { default: AssistantApprovalCard } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    const { AssistantApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.tsx',
     );
 
     const renderDrawer = async ({
@@ -1006,11 +1052,8 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
                 clearHistory: false,
                 encryptHistory: false,
             },
-            resolve: () => ({
-                render: () => h(FarmwellAssistantDrawer),
-            }),
-            setup: ({ App, props, plugin }) =>
-                createSSRApp({ render: () => h(App, props) }).use(plugin),
+            resolve: () => () => h(FarmwellAssistantDrawer),
+            setup: ({ App, props }) => h(App, props),
             render: renderToString,
         });
 
@@ -1047,9 +1090,7 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
     assert.match(impersonatedPage.body, /Ask Farmwell/);
 
     const cardHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantApprovalCard, {
+        h(AssistantApprovalCard, {
                     workspaceName: "Muhammed Sanni's Fish Farm",
                     approval: {
                         id: 'call_1',
@@ -1064,11 +1105,10 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
                         },
                     },
                 }),
-        }),
     );
 
     assert.match(cardHtml, /Record Expense/);
-    assert.match(cardHtml, /Muhammed Sanni&#39;s Fish Farm/);
+    assert.match(cardHtml, /Muhammed Sanni&#x27;s Fish Farm/);
     assert.match(cardHtml, /Approval required/);
     assert.match(cardHtml, /Layer feed/);
     assert.match(cardHtml, /Yes/);
@@ -1077,17 +1117,15 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
     assert.match(cardHtml, /Decline/);
     assert.match(cardHtml, /Edit/);
 
-    const { default: AssistantWorkspaceCard } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantWorkspaceCard.vue',
+    const { AssistantWorkspaceCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantWorkspaceCard.tsx',
     );
-    const { default: AssistantComposer } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantComposer.vue',
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
     );
 
     const clarifyHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantWorkspaceCard, {
+        h(AssistantWorkspaceCard, {
                     action: {
                         type: 'clarification',
                         reference: "Sani's farm",
@@ -1110,19 +1148,16 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
                         ],
                     },
                 }),
-        }),
     );
 
     assert.match(clarifyHtml, /Choose workspace/);
     assert.match(clarifyHtml, /2 matches/);
-    assert.match(clarifyHtml, /Sani&#39;s Fish Farm/);
+    assert.match(clarifyHtml, /Sani&#x27;s Fish Farm/);
     assert.match(clarifyHtml, /Kano Pond A/);
     assert.match(clarifyHtml, /Zaria Pen 1/);
 
     const unmatchedHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantWorkspaceCard, {
+        h(AssistantWorkspaceCard, {
                     action: {
                         type: 'unmatched',
                         reference: 'Secret Valley Farm',
@@ -1145,18 +1180,15 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
                         ],
                     },
                 }),
-        }),
     );
 
     assert.match(unmatchedHtml, /Not found/);
     assert.match(unmatchedHtml, /Farmwell Notification Test/);
     assert.match(unmatchedHtml, /Switch to another workspace/);
-    assert.match(unmatchedHtml, /Muhammed Sanni&#39;s Fish Farm/);
+    assert.match(unmatchedHtml, /Muhammed Sanni&#x27;s Fish Farm/);
 
     const allWorkspacesHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantWorkspaceCard, {
+        h(AssistantWorkspaceCard, {
                     action: {
                         type: 'all_workspaces',
                         reference: 'all workspaces',
@@ -1179,24 +1211,20 @@ test('FarmwellAssistantDrawer renders trigger only on enabled plans without plat
                         ],
                     },
                 }),
-        }),
     );
 
     assert.match(allWorkspacesHtml, /All authorized workspaces/);
     assert.match(allWorkspacesHtml, /2 workspaces/);
-    assert.match(allWorkspacesHtml, /Muhammed Sanni&#39;s Fish Farm/);
+    assert.match(allWorkspacesHtml, /Muhammed Sanni&#x27;s Fish Farm/);
 
     const composerMultiPendingHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantComposer, {
+        h(AssistantComposer, {
                     modelValue: '',
                     pendingAttachments: [],
                     pendingApprovalsCount: 2,
                     streaming: false,
                     canSend: false,
                 }),
-        }),
     );
 
     assert.match(
@@ -1209,8 +1237,8 @@ test('AssistantMessageContent renders formatted markdown tables safely without X
     const { parseAssistantMarkdown } = await server.ssrLoadModule(
         '/resources/js/lib/assistantMarkdown.ts',
     );
-    const { default: AssistantMessageContent } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantMessageContent.vue',
+    const { AssistantMessageContent } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageContent.tsx',
     );
 
     const sampleMarkdown = [
@@ -1225,7 +1253,7 @@ test('AssistantMessageContent renders formatted markdown tables safely without X
         '- Status is `active`',
         '> Verify bank alert before confirming release.',
         '',
-        'Unsafe <script>alert(1)<\/script> [bad](javascript:alert(1)) [Portal](/mdsxclusive-farms/investor-portal)',
+        'Unsafe <script>alert(1)</script> [bad](javascript:alert(1)) [Portal](/mdsxclusive-farms/investor-portal)',
     ].join('\n');
 
     const blocks = parseAssistantMarkdown(sampleMarkdown);
@@ -1235,10 +1263,7 @@ test('AssistantMessageContent renders formatted markdown tables safely without X
     assert.equal(blocks[2].rows[1].highlighted, true);
 
     const rendered = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantMessageContent, { content: sampleMarkdown }),
-        }),
+        h(AssistantMessageContent, { content: sampleMarkdown }),
     );
 
     assert.match(rendered, /<h3[^>]*>(?:<!--.*?-->)*Investment summary/);
@@ -1265,8 +1290,8 @@ test('AssistantMessageContent renders formatted markdown tables safely without X
 });
 
 test('AssistantInputCard renders rich controls, accessible fieldsets, optional section, and submitted state', async () => {
-    const { default: AssistantInputCard } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantInputCard.vue',
+    const { AssistantInputCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantInputCard.tsx',
     );
 
     const sampleForm = {
@@ -1329,38 +1354,50 @@ test('AssistantInputCard renders rich controls, accessible fieldsets, optional s
     };
 
     const activeHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantInputCard, {
+        h(AssistantInputCard, {
                     formId: 'msg-1',
                     form: sampleForm,
                     submitted: false,
                 }),
-        }),
     );
 
-    assert.match(activeHtml, /Funding Release Request/);
-    assert.match(activeHtml, /Input needed/);
-    assert.match(activeHtml, /<form[^>]*novalidate/);
-    assert.match(activeHtml, /<fieldset/);
-    assert.match(activeHtml, /<legend[^>]*>Priority/);
-    assert.match(activeHtml, /inputmode="decimal"/);
-    assert.match(activeHtml, /₦/);
-    assert.match(activeHtml, /aria-expanded="false"/);
-    assert.match(activeHtml, /Optional details \(3\)/);
-    assert.match(activeHtml, /<select/);
-    assert.match(activeHtml, /type="date"/);
-    assert.match(activeHtml, /Prepare funding request/);
+    const cleanActiveHtml = renderedHtml(activeHtml);
+    assert.match(cleanActiveHtml, /Funding Release Request/);
+    assert.match(cleanActiveHtml, /Input needed/);
+    assert.match(cleanActiveHtml, /<form[^>]*noValidate/i);
+    assert.match(cleanActiveHtml, /<fieldset/);
+    assert.match(cleanActiveHtml, /<legend[^>]*>Priority/);
+    assert.match(cleanActiveHtml, /inputMode="decimal"/i);
+    assert.match(cleanActiveHtml, /₦/);
+    assert.match(cleanActiveHtml, /aria-expanded="false"/);
+    assert.match(cleanActiveHtml, /Optional details \(3\)/);
+    assert.doesNotMatch(cleanActiveHtml, /<select/);
+    assert.match(cleanActiveHtml, /Prepare funding request/);
+
+    const expandedControlsHtml = renderedHtml(
+        await renderToString(
+            h(AssistantInputCard, {
+                formId: 'msg-2',
+                form: {
+                    ...sampleForm,
+                    fields: sampleForm.fields.map((field) => ({
+                        ...field,
+                        required: true,
+                    })),
+                },
+                submitted: false,
+            }),
+        ),
+    );
+    assert.match(expandedControlsHtml, /<select/);
+    assert.match(expandedControlsHtml, /type="date"/);
 
     const submittedHtml = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(AssistantInputCard, {
+        h(AssistantInputCard, {
                     formId: 'msg-1',
                     form: sampleForm,
                     submitted: true,
                 }),
-        }),
     );
 
     assert.match(submittedHtml, /Funding Release Request/);
@@ -1375,11 +1412,11 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
         formatDurationMs,
         formatRatePerMillion,
     } = await server.ssrLoadModule('/resources/js/lib/aiUsageFormat.ts');
-    const { default: AiDailyUsageChart } = await server.ssrLoadModule(
-        '/resources/js/components/platform/AiDailyUsageChart.vue',
+    const { AiDailyUsageChart } = await server.ssrLoadModule(
+        '/resources/js/components/platform/AiDailyUsageChart.tsx',
     );
     const { default: AiUsagePage } = await server.ssrLoadModule(
-        '/resources/js/pages/platform/AiUsage.vue',
+        '/resources/js/pages/platform/AiUsage.tsx',
     );
 
     assert.equal(formatUsdFromMicrodollars(0), '$0.00');
@@ -1401,9 +1438,7 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
     assert.equal(formatRatePerMillion(10), '$10.00/1M');
 
     const emptyChartHtml = await renderToString(
-        createSSRApp({
-            render: () => h(AiDailyUsageChart, { days: [] }),
-        }),
+        h(AiDailyUsageChart, { days: [] }),
     );
     assert.match(emptyChartHtml, /No AI calls recorded in this date window/);
 
@@ -1576,6 +1611,7 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
                     total: 1,
                     prev_page_url: null,
                     next_page_url: null,
+                    links: [],
                 },
                 filterOptions: {
                     workspaces: [
@@ -1608,19 +1644,19 @@ test('AI usage formatters, daily chart, and Platform AiUsage page render cleanly
             encryptHistory: false,
         },
         resolve: () => AiUsagePage,
-        setup: ({ App, props, plugin }) =>
-            createSSRApp({ render: () => h(App, props) }).use(plugin),
+        setup: ({ App, props }) => h(App, props),
         render: renderToString,
     });
 
-    assert.match(populatedPage.body, /AI Usage Analytics/);
-    assert.match(populatedPage.body, /gpt-6\.2-sol/);
-    assert.match(populatedPage.body, /\$0\.0560/);
-    assert.match(populatedPage.body, /unpriced-experimental/);
-    assert.match(populatedPage.body, /Musa D Suleiman/);
-    assert.match(populatedPage.body, /via Aminu Hussain/);
-    assert.match(populatedPage.body, /role="region"/);
-    assert.match(populatedPage.body, /scope="col"/);
+    const populatedHtml = renderedHtml(populatedPage.body);
+    assert.match(populatedHtml, /AI Usage &amp; Costs/);
+    assert.match(populatedHtml, /gpt-6\.2-sol/);
+    assert.match(populatedHtml, /\$0\.0560/);
+    assert.match(populatedHtml, /unpriced-experimental/);
+    assert.match(populatedHtml, /Musa D Suleiman/);
+    assert.match(populatedHtml, /via Aminu Hussain/);
+    assert.match(populatedHtml, /role="region"/);
+    assert.match(populatedHtml, /scope="col"/);
 });
 
 test('the assistant submits approval choices only after every current card has a decision', () => {
@@ -1640,38 +1676,44 @@ test('the assistant submits approval choices only after every current card has a
         action: 'edit',
         arguments: { approval_request_id: 1, approved_amount: '245000.00' },
     };
-    const pending = ref([first, second]);
-    const { choices, select } = useAssistantApprovalDecisions(pending);
+    const render = createHookRunner((items) =>
+        useAssistantApprovalDecisions(items),
+    );
+    let pending = [first, second];
+    let state = render(pending);
 
-    assert.equal(select(first.id, approve), null);
-    assert.deepEqual(choices.get(first.id), approve);
-    assert.equal(select('stale_id', approve), null);
-    assert.equal(select(first.id, edit), null);
-    assert.deepEqual(select(second.id, decline), {
+    assert.equal(state.select(first.id, approve), null);
+    state = render(pending);
+    assert.deepEqual(state.choices.get(first.id), approve);
+    assert.equal(state.select('stale_id', approve), null);
+    assert.equal(state.select(first.id, edit), null);
+    state = render(pending);
+    assert.deepEqual(state.select(second.id, decline), {
         call_funding: edit,
         call_plan: decline,
     });
 
-    pending.value = [first, second];
-    assert.equal(choices.size, 0);
-    assert.equal(select(second.id, approve), null);
-    assert.deepEqual(select(first.id, approve), {
+    pending = [first, second];
+    state = render(pending);
+    assert.equal(state.choices.size, 0);
+    assert.equal(state.select(second.id, approve), null);
+    state = render(pending);
+    assert.deepEqual(state.select(first.id, approve), {
         call_plan: approve,
         call_funding: approve,
     });
 
-    pending.value = [second];
-    assert.deepEqual(select(second.id, approve), { call_plan: approve });
+    pending = [second];
+    state = render(pending);
+    assert.deepEqual(state.select(second.id, approve), { call_plan: approve });
 });
 
 test('the assistant keeps a selected card visible with its edited amount and change control', async () => {
-    const { default: ApprovalCard } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    const { AssistantApprovalCard: ApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.tsx',
     );
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(ApprovalCard, {
+        h(ApprovalCard, {
                     approval: {
                         id: 'call_funding',
                         tool: 'DecideApprovalRequestTool',
@@ -1688,7 +1730,6 @@ test('the assistant keeps a selected card visible with its edited amount and cha
                         },
                     },
                 }),
-        }),
     );
 
     assert.match(html, /Selected to approve with edits/);
@@ -1698,13 +1739,11 @@ test('the assistant keeps a selected card visible with its edited amount and cha
 });
 
 test('the amount-only budget confirmation names the saved budget and line', async () => {
-    const { default: ApprovalCard } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    const { AssistantApprovalCard: ApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.tsx',
     );
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(ApprovalCard, {
+        h(ApprovalCard, {
                     approval: {
                         id: 'call_line',
                         tool: 'UpdateBudgetLineTool',
@@ -1723,7 +1762,6 @@ test('the amount-only budget confirmation names the saved budget and line', asyn
                         },
                     },
                 }),
-        }),
     );
 
     assert.match(
@@ -1739,13 +1777,11 @@ test('the amount-only budget confirmation names the saved budget and line', asyn
 });
 
 test('confirmation cards render record names for lists, nested rows and invitation codes', async () => {
-    const { default: ApprovalCard } = await server.ssrLoadModule(
-        '/resources/js/components/assistant/AssistantApprovalCard.vue',
+    const { AssistantApprovalCard: ApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.tsx',
     );
     const html = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(ApprovalCard, {
+        h(ApprovalCard, {
                     approval: {
                         id: 'call_cycle',
                         tool: 'CreateProductionCycleTool',
@@ -1769,7 +1805,6 @@ test('confirmation cards render record names for lists, nested rows and invitati
                         },
                     },
                 }),
-        }),
     );
 
     for (const label of [
@@ -1787,9 +1822,7 @@ test('confirmation cards render record names for lists, nested rows and invitati
     assert.doesNotMatch(html, />4[1-5]<\/dd>|review-token-local-fixture/);
 
     const invitation = await renderToString(
-        createSSRApp({
-            render: () =>
-                h(ApprovalCard, {
+        h(ApprovalCard, {
                     approval: {
                         id: 'call_invitation',
                         tool: 'CancelWorkspaceInvitationTool',
@@ -1804,7 +1837,6 @@ test('confirmation cards render record names for lists, nested rows and invitati
                         },
                     },
                 }),
-        }),
     );
 
     assert.match(invitation, />grower@example\.test<\/dd>/);

@@ -124,10 +124,12 @@ async function startWeb(image, running = true, envOverrides = {}) {
             events.push('destroy');
             container.running = false;
         },
-        start: ({ image: nextImage, instance, env }) => {
+        start: ({ image: nextImage, instance, env, entrypoint }) => {
             events.push(`start:${nextImage}`);
             events.push(`instance:${instance}`);
             events.push(`database:${env.DB_URL}`);
+            assert.equal(env.DATABASE_URL, env.DB_URL);
+            assert.match(entrypoint[2], /\/var\/www\/html\/farmwell serve --host 0\.0\.0\.0 --port 80/);
             events.push(`mail:${env.MAIL_MAILER}:${env.CLOUDFLARE_ACCOUNT_ID}`);
             container.running = true;
         },
@@ -341,7 +343,7 @@ test('a warmed preview switches to enabled verification settings only within its
                 env,
             )
         ).json();
-    const disabled = { phone: 'false', mail: 'array', sms: '' };
+    const disabled = { phone: 'false', mail: 'log', sms: '' };
     assert.deepEqual(await read(), disabled);
     time = 2000;
     const enabled = { phone: 'true', mail: 'cloudflare', sms: 'test-sms-key' };
@@ -968,6 +970,7 @@ test('the pilot hostname only forwards SMS, assets and farm paths', async () => 
         '/my-team/field-diary',
         '/my-team/inventory',
         '/my-team/health',
+        '/my-team/notifications',
     ]) {
         assert.equal(
             await (
@@ -1051,7 +1054,11 @@ test('the queue container runs scheduled tasks before draining queued jobs', asy
     assert.equal(started.length, 1);
     assert.equal(started[0][0], 'sh');
     assert.equal(started[0][1], '-c');
-    assert.match(started[0][2], /schedule:run.*\n.*queue:work.*\n.*ops:next-queue-wake/);
+    assert.match(
+        started[0][2],
+        /\/var\/www\/html\/farmwell schedule:run.*\n\/var\/www\/html\/farmwell queue:work database "\$1" --max-time=300 --no-interaction >&2\nexec \/var\/www\/html\/farmwell ops:next-queue-wake --no-interaction/,
+    );
+    assert.doesNotMatch(started[0][2], /php artisan|--timeout=110|--tries=3/);
 });
 
 test('production rehearsal denies public access and mutations and strips its private credential', async () => {
@@ -1158,7 +1165,7 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
         SESSION_COOKIE: 'production-cookie',
         MAIL_FROM_ADDRESS: 'noreply@mail.example.test',
     });
-    assert.equal(result.MAIL_MAILER, 'array');
+    assert.equal(result.MAIL_MAILER, 'log');
     assert.equal(result.OPENAI_API_KEY, '');
     assert.equal(result.GEMINI_API_KEY, '');
     assert.equal(result.AI_CLASSIFICATION_ENABLED, 'false');
@@ -1168,6 +1175,8 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
     assert.equal(result.WHATSAPP_CLOUD_VERIFY_TOKEN, '');
     assert.equal(result.WHATSAPP_CLOUD_APP_SECRET, '');
     assert.equal(result.CLOUDFLARE_KEY, '');
+    assert.equal(result.CLOUDFLARE_API_TOKEN, '');
+    assert.equal(result.DATABASE_URL, 'postgres://db.example/test');
     assert.equal(result.SESSION_COOKIE, 'production-cookie');
     assert.equal(result.MAIL_FROM_ADDRESS, 'noreply@mail.example.test');
 });
@@ -1467,11 +1476,13 @@ test('verification enables mail only during its bounded window and keeps AI disa
     };
     assert.equal(environment(env).MAIL_MAILER, 'cloudflare');
     assert.equal(environment(env).CLOUDFLARE_KEY, 'test-key');
+    assert.equal(environment(env).CLOUDFLARE_API_TOKEN, 'test-key');
     assert.equal(environment(env).OPENAI_API_KEY, '');
     assert.equal(environment(env).GEMINI_API_KEY, '');
     time += 60000;
-    assert.equal(environment(env).MAIL_MAILER, 'array');
+    assert.equal(environment(env).MAIL_MAILER, 'log');
     assert.equal(environment(env).CLOUDFLARE_KEY, '');
+    assert.equal(environment(env).CLOUDFLARE_API_TOKEN, '');
 });
 
 test('cutover freezes only the selected farm and never replays writes on the destination', async () => {

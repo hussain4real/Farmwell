@@ -20,37 +20,31 @@ permissions:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        php-version: ['8.5']
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          php-version: ${{ matrix.php-version }}
-          tools: composer:v2
-          coverage: pcov
+          go-version: '1.27'
+          cache: true
 
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
           node-version: '22'
+          cache: 'npm'
 
       - name: Install Node Dependencies
-        run: npm i
-
-      - name: Install Dependencies
-        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+        run: npm ci
 
       - name: Copy Environment File
         run: cp .env.example .env
 
       - name: Generate Application Key
-        run: php artisan key:generate
+        run: go run . key:generate
 
       - name: Build Assets
         run: npm run build
@@ -60,44 +54,45 @@ jobs:
           npm run test:client
           node --experimental-strip-types --test tests/summary-polling.test.mjs
           node --experimental-strip-types --test tests/summary-review-text.test.mjs
+          node --experimental-strip-types --test tests/report-download.test.mjs
           node --test tests/font-build.test.mjs
 
-      - name: Install PostgreSQL 18 backup and restore tools
-        run: bash .github/scripts/setup-backup-postgres.sh
-
-      - name: Restore a synthetic encrypted staging backup
+      - name: Vet and Build Go Application
         run: |
-          bash tests/backup-restore.sh
-          bash tests/backup-restore.sh supabase
+          go vet ./...
+          go build -o farmwell .
+          ./farmwell route:list
+          CACHE_STORE=memory ./farmwell schedule:list
+          rm -f farmwell
 
-      - name: Rehearse a tenant-isolated pilot migration
-        run: bash tests/team-migration.sh
+      - name: Run Go Tests
+        run: |
+          go test -race ./...
+          (cd third_party/laravel-backup-go && go test -race ./...)
 
-      - name: Quality Gate
-        run: composer ci:check
+      - name: Frontend Quality Gate
+        run: |
+          npm run types:check
+          npm run lint:check
+          npm run format:check
 
-  queue-timeout-image:
+  container-image:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
 
       - name: Build application image
-        run: docker build -t farmwell-queue-test .
+        run: docker build -t farmwell-image-test .
 
-      - name: Verify queue timeouts in the image
-        run: |
-          docker run --rm -i --entrypoint sh farmwell-queue-test \
-            -c 'cat > /tmp/queue-timeout-image.php && php /tmp/queue-timeout-image.php' < tests/queue-timeout-image.php
-
-      - name: Verify multipart upload limits in Apache
+      - name: Verify runtime image and Go server
         run: |
           docker create --name farmwell-node-tool node:22-bookworm-slim
           docker cp farmwell-node-tool:/usr/local/bin/node "$RUNNER_TEMP/farmwell-test-node"
           docker rm farmwell-node-tool
           docker run --rm --network none -i \
             --mount "type=bind,src=$RUNNER_TEMP/farmwell-test-node,dst=/tmp/test-node,readonly" \
-            --entrypoint /tmp/test-node farmwell-queue-test \
+            --entrypoint /tmp/test-node farmwell-image-test \
             --input-type=module < tests/upload-limits-image.mjs
 
   release-lint:

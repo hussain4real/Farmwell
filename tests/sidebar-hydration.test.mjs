@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import React, { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 
-// Supply a mobile media query before loading VueUse, as a browser would.
+// Supply a mobile media query before mounting, as a browser would.
 let mediaListener;
 const media = {
     matches: true,
@@ -10,9 +12,7 @@ const media = {
     },
     removeEventListener() {},
 };
-globalThis.document = { createElement: () => ({}) };
 globalThis.window = {
-    document: globalThis.document,
     matchMedia: (query) => {
         assert.equal(query, '(max-width: 767px)');
 
@@ -20,59 +20,123 @@ globalThis.window = {
     },
 };
 
-const { createRenderer, createSSRApp, defineComponent, h, nextTick } =
-    await import('vue');
-const { renderToString } = await import('@vue/server-renderer');
 const { useHydratedMediaQuery } =
-    await import('../resources/js/composables/useHydratedMediaQuery.ts');
+    await import('../resources/js/hooks/useHydratedMediaQuery.ts');
 
-const renders = [];
-const Sidebar = defineComponent({
-    setup() {
-        const isMobile = useHydratedMediaQuery('(max-width: 767px)');
+function depsEqual(prev, next) {
+    if (!prev || !next || prev.length !== next.length) {
+        return false;
+    }
 
-        return () => {
-            renders.push(isMobile.value);
+    return prev.every((item, index) => Object.is(item, next[index]));
+}
 
-            return h('div', isMobile.value ? 'mobile' : 'desktop');
+function mountHook(hookFn) {
+    const internals =
+        React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    const states = [];
+    const effects = [];
+    let cleanups = [];
+    let dirty = false;
+    const renders = [];
+
+    function render() {
+        dirty = false;
+        let stateIndex = 0;
+        let effectIndex = 0;
+        const pendingEffects = [];
+        const prevDispatcher = internals.H;
+        internals.H = {
+            useState(initial) {
+                const idx = stateIndex++;
+
+                if (!(idx in states)) {
+                    states[idx] =
+                        typeof initial === 'function' ? initial() : initial;
+                }
+
+                const setState = (next) => {
+                    const value =
+                        typeof next === 'function' ? next(states[idx]) : next;
+
+                    if (!Object.is(value, states[idx])) {
+                        states[idx] = value;
+                        dirty = true;
+                    }
+                };
+
+                return [states[idx], setState];
+            },
+            useEffect(create, deps) {
+                const idx = effectIndex++;
+                const previous = effects[idx];
+
+                if (!previous || !depsEqual(previous.deps, deps)) {
+                    effects[idx] = { create, deps };
+                    pendingEffects.push({ idx, create });
+                }
+            },
         };
-    },
-});
+        let value;
 
-const renderer = createRenderer({
-    createElement: () => ({ children: [] }),
-    createText: (text) => ({ text }),
-    createComment: (text) => ({ text }),
-    setText: (node, text) => {
-        node.text = text;
-    },
-    setElementText: (node, text) => {
-        node.text = text;
-    },
-    insert: (node, parent) => {
-        parent.children.push(node);
-    },
-    remove: () => {},
-    parentNode: () => null,
-    nextSibling: () => null,
-    patchProp: () => {},
-});
+        try {
+            value = hookFn();
+            renders.push(value);
+        } finally {
+            internals.H = prevDispatcher;
+        }
 
-test('sidebar uses the server layout for hydration and follows viewport changes after mount', async () => {
-    assert.match(
-        await renderToString(createSSRApp(Sidebar)),
-        />desktop<\/div>/,
-    );
-    renders.length = 0;
-    const root = { children: [] };
-    const app = renderer.createApp(Sidebar);
-    app.mount(root);
-    await nextTick();
+        for (const effect of pendingEffects) {
+            cleanups[effect.idx]?.();
+            const cleanup = effect.create();
+            cleanups[effect.idx] =
+                typeof cleanup === 'function' ? cleanup : undefined;
+        }
 
-    assert.deepEqual(renders, [false, true]);
-    assert.equal(root.children[0].text, 'mobile');
+        if (dirty) {
+            return render();
+        }
+
+        return value;
+    }
+
+    return {
+        renders,
+        render,
+        flush() {
+            if (dirty) {
+                render();
+            }
+        },
+        unmount() {
+            for (const cleanup of cleanups) {
+                cleanup?.();
+            }
+
+            cleanups = [];
+        },
+    };
+}
+
+function Sidebar() {
+    const isMobile = useHydratedMediaQuery('(max-width: 767px)');
+
+    return createElement('div', null, isMobile ? 'mobile' : 'desktop');
+}
+
+test('sidebar uses the server layout for hydration and follows viewport changes after mount', () => {
+    assert.match(renderToString(createElement(Sidebar)), />desktop<\/div>/);
+
+    const mounted = mountHook(() => useHydratedMediaQuery('(max-width: 767px)'));
+    const initial = mounted.render();
+
+    assert.equal(initial, true);
+    assert.deepEqual(mounted.renders, [false, true]);
+
+    media.matches = false;
     mediaListener({ matches: false });
-    await nextTick();
-    assert.equal(root.children[0].text, 'desktop');
-    app.unmount();
+    mounted.flush();
+    assert.deepEqual(mounted.renders, [false, true, false]);
+
+    mounted.unmount();
 });

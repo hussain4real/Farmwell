@@ -3,54 +3,57 @@
     "private": true,
     "type": "module",
     "scripts": {
+        "dev": "concurrently --kill-others --names server,queue,vite --prefix-colors blue,green,magenta \"npm run dev:server\" \"npm run dev:queue\" \"npm run dev:vite\"",
+        "dev:server": "go run github.com/air-verse/air@v1.67.4",
+        "dev:queue": "go run github.com/air-verse/air@v1.67.4 -tmp_dir storage/framework/air-queue -build.args_bin queue:work",
+        "dev:vite": "vite",
         "build": "vite build",
-        "build:homepage": "php artisan wayfinder:generate --with-form --no-interaction && node .github/scripts/build-homepage.mjs",
+        "build:homepage": "node .github/scripts/build-homepage.mjs",
         "build:ssr": "vite build && vite build --ssr",
-        "dev": "vite",
+        "ssr": "node bootstrap/ssr/app.js",
         "format": "prettier --write resources/",
         "format:check": "prettier --check resources/",
         "lint": "eslint . --fix",
         "lint:check": "eslint .",
-        "test:client": "npm run build:homepage && node --experimental-strip-types --test tests/sidebar-hydration.test.mjs tests/navigation-branding.test.mjs tests/investor-agreement-terms.test.mjs tests/cloudflare-worker.test.mjs tests/currency.test.mjs tests/phone-number.test.mjs tests/staging-alerts.test.mjs tests/install-app.test.mjs tests/production-warmup.test.mjs tests/offline-log-queue.test.mjs tests/notification-worker.test.mjs tests/notification-center.test.mjs tests/app-updates.test.mjs",
-        "types:check": "vue-tsc --noEmit"
+        "test:client": "npm run build:homepage && node --experimental-strip-types --test tests/sidebar-hydration.test.mjs tests/navigation-branding.test.mjs tests/investor-agreement-terms.test.mjs tests/cloudflare-worker.test.mjs tests/currency.test.mjs tests/phone-number.test.mjs tests/staging-alerts.test.mjs tests/install-app.test.mjs tests/production-warmup.test.mjs tests/offline-log-queue.test.mjs tests/notification-worker.test.mjs tests/notification-center.test.mjs tests/app-updates.test.mjs tests/two-factor-auth.test.mjs",
+        "types:check": "tsc --noEmit"
+    },
+    "dependencies": {
+        "@inertiajs/react": "^3.8.0",
+        "@inertiajs/vite": "^3.8.0",
+        "@laravel/passkeys": "^0.2.0",
+        "@tailwindcss/vite": "^4.3.3",
+        "class-variance-authority": "^0.7.1",
+        "clsx": "^2.1.1",
+        "input-otp": "^1.5.0",
+        "laravel-vite-plugin": "^3.2.0",
+        "lucide-react": "^1.95.0",
+        "radix-ui": "^1.9.1",
+        "react": "^19.3.0",
+        "react-dom": "^19.3.0",
+        "sonner": "^2.0.8",
+        "tailwind-merge": "^3.2.0",
+        "tailwindcss": "^4.3.3",
+        "tw-animate-css": "^1.2.5"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.0",
         "@stylistic/eslint-plugin": "^5.10.0",
-        "@laravel/vite-plugin-wayfinder": "^0.1.3",
-        "@tailwindcss/vite": "^4.1.11",
         "@types/node": "^22.13.5",
-        "@vitejs/plugin-vue": "^6.0.0",
-        "@vue/eslint-config-typescript": "^14.9.0",
-        "concurrently": "^9.0.1",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "@vitejs/plugin-react": "^6.1.1",
+        "concurrently": "^10.0.6",
         "eslint": "^10.14.0",
         "eslint-config-prettier": "^10.0.1",
         "eslint-import-resolver-typescript": "^4.4.4",
         "eslint-plugin-import-x": "^4.17.1",
-        "eslint-plugin-vue": "^10.12.0",
+        "eslint-plugin-react-hooks": "^7.0.0",
         "prettier": "^3.4.2",
         "prettier-plugin-tailwindcss": "^0.6.11",
-        "typescript": "^5.2.2",
+        "typescript": "^5.9.3",
         "typescript-eslint": "^8.23.0",
-        "vite": "^8.0.0",
-        "vue-tsc": "^2.2.4"
-    },
-    "dependencies": {
-        "@laravel/passkeys": "^0.2.0",
-        "@inertiajs/vite": "^3.0.0",
-        "@inertiajs/vue3": "^3.0.0",
-        "@vueuse/core": "^12.8.2",
-        "class-variance-authority": "^0.7.1",
-        "clsx": "^2.1.1",
-        "laravel-vite-plugin": "^3.0.0",
-        "lucide-vue-next": "^0.468.0",
-        "reka-ui": "^2.6.1",
-        "tailwind-merge": "^3.2.0",
-        "tailwindcss": "^4.1.1",
-        "tw-animate-css": "^1.2.5",
-        "vue": "^3.5.13",
-        "vue-sonner": "^2.0.0",
-        "vue-input-otp": "^0.3.2"
+        "vite": "^8.0.0"
     },
     "optionalDependencies": {
         "@rollup/rollup-linux-x64-gnu": "4.9.5",
@@ -62,5 +65,8 @@
     },
     "overrides": {
         "minimatch@9 || 10": "^11.0.4"
+    },
+    "engines": {
+        "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
     }
 }

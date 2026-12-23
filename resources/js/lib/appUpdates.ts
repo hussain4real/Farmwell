@@ -294,7 +294,7 @@ function getBrowserManager(): AppUpdateManager {
             window.location.reload();
         },
         promptUpdate: ({ onUpdate, onDismiss }) => {
-            void import('vue-sonner').then(({ toast }) => {
+            void import('sonner').then(({ toast }) => {
                 toast('A new version of Farmwell is available', {
                     id: APP_UPDATE_TOAST_ID,
                     description: 'Update now to load the latest changes.',
