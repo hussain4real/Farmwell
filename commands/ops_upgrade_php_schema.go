@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"flag"
 	"fmt"
 	"slices"
@@ -909,7 +910,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 			"CAST(meta AS TEXT) AS meta",
 		}
 		hasCreatedAt := false
-		for _, opt := range []string{"participant_type", "participant_id", "user_id", "status", "created_at", "updated_at"} {
+		for _, opt := range []string{"participant_type", "participant_id", "user_id", "status", "steps", "created_at", "updated_at"} {
 			hasCol, colErr := schema.HasColumn(ctx, "agent_conversation_messages", opt)
 			if colErr != nil {
 				return nil, nil, colErr
@@ -918,7 +919,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 				continue
 			}
 			switch opt {
-			case "participant_id", "user_id":
+			case "participant_id", "user_id", "steps":
 				selectExprs = append(selectExprs, "CAST("+opt+" AS TEXT) AS "+opt)
 			case "created_at":
 				hasCreatedAt = true
@@ -941,6 +942,7 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 			Attachments     *string    `db:"attachments"`
 			ToolCalls       *string    `db:"tool_calls"`
 			ToolResults     *string    `db:"tool_results"`
+			Steps           *string    `db:"steps"`
 			Usage           *string    `db:"usage"`
 			Meta            *string    `db:"meta"`
 			CreatedAt       *time.Time `db:"created_at"`
@@ -959,9 +961,9 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 		msgs = make([]nativeConversationMessageRow, 0, len(rawRows))
 		for _, r := range rawRows {
 			content := derefStr(r.Content)
-			partsBytes, err := json.Marshal([]ai.ContentPart{ai.TextPart(content)})
+			partsJSON, callsOut, resultsOut, err := translateLegacyMessageToolHistory(content, r.ToolCalls, r.ToolResults, r.Steps)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, fmt.Errorf("ops:upgrade-php-schema: translate message %s tool history: %w", r.ID, err)
 			}
 			agentName := normalizeLegacyAgentName(derefStr(r.Agent))
 			if convAgents[r.ConversationID] == "" {
@@ -983,10 +985,10 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 				Role:           r.Role,
 				Status:         cmp.Or(strings.TrimSpace(derefStr(r.Status)), string(ai.MessageStatusCompleted)),
 				Content:        content,
-				Parts:          string(partsBytes),
+				Parts:          partsJSON,
 				Attachments:    r.Attachments,
-				ToolCalls:      r.ToolCalls,
-				ToolResults:    r.ToolResults,
+				ToolCalls:      callsOut,
+				ToolResults:    resultsOut,
 				Usage:          r.Usage,
 				Meta:           r.Meta,
 				CreatedAt:      createdAt,
@@ -1407,4 +1409,296 @@ func nullableStr(ptr *string) any {
 		return nil
 	}
 	return *ptr
+}
+
+type legacyConversationStep struct {
+	Content     string           `json:"content"`
+	Text        string           `json:"text"`
+	Reasoning   string           `json:"reasoning"`
+	ToolCalls   []map[string]any `json:"tool_calls"`
+	ToolResults []map[string]any `json:"tool_results"`
+}
+
+func translateLegacyMessageToolHistory(content string, toolCallsRaw, toolResultsRaw, stepsRaw *string) (string, *string, *string, error) {
+	var callsOut, resultsOut *string
+
+	existingCalls, err := decodeLegacyToolCalls(toolCallsRaw)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	existingResults, err := decodeLegacyToolResults(toolResultsRaw)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	var stepCalls []ai.ToolCall
+	var stepResults []ai.ToolResult
+	var reasonings []string
+	var stepTexts []string
+
+	rawSteps := strings.TrimSpace(derefStr(stepsRaw))
+	if rawSteps != "" && rawSteps != "null" && rawSteps != "[]" {
+		var steps []legacyConversationStep
+		if err := json.Unmarshal([]byte(rawSteps), &steps); err != nil {
+			return "", nil, nil, fmt.Errorf("decode steps: %w", err)
+		}
+		for _, step := range steps {
+			if r := strings.TrimSpace(step.Reasoning); r != "" {
+				reasonings = append(reasonings, r)
+			}
+			stepText := step.Content
+			if stepText == "" {
+				stepText = step.Text
+			}
+			if stepText != "" {
+				stepTexts = append(stepTexts, stepText)
+			}
+			for _, rawCall := range step.ToolCalls {
+				call, res, hasRes, convErr := convertLegacyToolCallEntry(rawCall)
+				if convErr != nil {
+					return "", nil, nil, convErr
+				}
+				stepCalls = append(stepCalls, call)
+				if hasRes {
+					stepResults = append(stepResults, res)
+				}
+			}
+			for _, rawRes := range step.ToolResults {
+				res, convErr := convertLegacyToolResultEntry(rawRes)
+				if convErr != nil {
+					return "", nil, nil, convErr
+				}
+				stepResults = append(stepResults, res)
+			}
+		}
+	}
+
+	// Prefer existing non-empty tool_calls/tool_results if present; otherwise populate from steps.
+	finalCalls := existingCalls
+	if len(finalCalls) == 0 && len(stepCalls) > 0 {
+		finalCalls = stepCalls
+	}
+	finalResults := existingResults
+	if len(finalResults) == 0 && len(stepResults) > 0 {
+		finalResults = stepResults
+	}
+
+	// Keep parts replay-safe: go.laravel.com/ai replays parts directly to
+	// Gemini/OpenAI/Anthropic, which reject unpaired PartToolCall or
+	// PartToolResult on RoleAssistant. UI history reads tool_calls/tool_results
+	// columns from the assistant row directly.
+	var parts []ai.ContentPart
+	for _, r := range reasonings {
+		parts = append(parts, ai.ReasoningPart(r))
+	}
+	text := content
+	if text == "" && len(stepTexts) > 0 {
+		text = strings.Join(stepTexts, "\n")
+	}
+	if text != "" || len(parts) == 0 {
+		parts = append(parts, ai.TextPart(text))
+	}
+
+	if len(finalCalls) > 0 {
+		b, err := json.Marshal(finalCalls)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		s := string(b)
+		callsOut = &s
+	}
+	if len(finalResults) > 0 {
+		b, err := json.Marshal(finalResults)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		s := string(b)
+		resultsOut = &s
+	}
+
+	partsBytes, err := json.Marshal(parts)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return string(partsBytes), callsOut, resultsOut, nil
+}
+
+func decodeLegacyToolCalls(rawPtr *string) ([]ai.ToolCall, error) {
+	raw := strings.TrimSpace(derefStr(rawPtr))
+	if raw == "" || raw == "null" || raw == "[]" {
+		return nil, nil
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("decode tool_calls: %w", err)
+	}
+	out := make([]ai.ToolCall, 0, len(entries))
+	for _, entry := range entries {
+		call, _, _, err := convertLegacyToolCallEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, call)
+	}
+	return out, nil
+}
+
+func decodeLegacyToolResults(rawPtr *string) ([]ai.ToolResult, error) {
+	raw := strings.TrimSpace(derefStr(rawPtr))
+	if raw == "" || raw == "null" || raw == "[]" {
+		return nil, nil
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("decode tool_results: %w", err)
+	}
+	out := make([]ai.ToolResult, 0, len(entries))
+	for _, entry := range entries {
+		res, err := convertLegacyToolResultEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+func convertLegacyToolResultEntry(entry map[string]any) (ai.ToolResult, error) {
+	callID, _ := entry["call_id"].(string)
+	if callID == "" {
+		callID, _ = entry["id"].(string)
+	}
+	name, _ := entry["name"].(string)
+	denied, _ := entry["denied"].(bool)
+	failed, _ := entry["failed"].(bool)
+	isErr, _ := entry["is_error"].(bool)
+
+	var rawOutput any
+	if v, ok := entry["output"]; ok {
+		rawOutput = v
+	} else {
+		rawOutput = entry["result"]
+	}
+	output, err := normalizeToolResultOutput(rawOutput, denied, failed)
+	if err != nil {
+		return ai.ToolResult{}, err
+	}
+	return ai.ToolResult{
+		CallID:  callID,
+		Name:    name,
+		Output:  output,
+		IsError: isErr || denied || failed,
+	}, nil
+}
+
+func convertLegacyToolCallEntry(entry map[string]any) (ai.ToolCall, ai.ToolResult, bool, error) {
+	id, _ := entry["id"].(string)
+	name, _ := entry["name"].(string)
+
+	argsBytes := []byte("{}")
+	if rawArgs, ok := entry["arguments"]; ok && rawArgs != nil {
+		if strArgs, isStr := rawArgs.(string); isStr {
+			trimmed := strings.TrimSpace(strArgs)
+			if trimmed != "" && json.Valid([]byte(trimmed)) {
+				argsBytes = []byte(trimmed)
+			}
+		} else {
+			b, err := json.Marshal(rawArgs)
+			if err != nil {
+				return ai.ToolCall{}, ai.ToolResult{}, false, fmt.Errorf("marshal tool arguments for %s: %w", name, err)
+			}
+			argsBytes = b
+		}
+	}
+
+	call := ai.ToolCall{
+		ID:        id,
+		Name:      name,
+		Arguments: jsontext.Value(argsBytes),
+	}
+
+	rawRes, hasRes := entry["result"]
+	if !hasRes {
+		return call, ai.ToolResult{}, false, nil
+	}
+	denied, _ := entry["denied"].(bool)
+	failed, _ := entry["failed"].(bool)
+	output, err := normalizeToolResultOutput(rawRes, denied, failed)
+	if err != nil {
+		return ai.ToolCall{}, ai.ToolResult{}, false, fmt.Errorf("marshal tool result for %s: %w", name, err)
+	}
+	return call, ai.ToolResult{
+		CallID:  id,
+		Name:    name,
+		Output:  output,
+		IsError: denied || failed,
+	}, true, nil
+}
+
+func normalizeToolResultOutput(raw any, denied, failed bool) (jsontext.Value, error) {
+	var payload []byte
+	switch v := raw.(type) {
+	case nil:
+		payload = []byte("null")
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" && json.Valid([]byte(trimmed)) {
+			payload = []byte(trimmed)
+		} else {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return nil, err
+			}
+			payload = b
+		}
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		payload = b
+	}
+
+	if denied || failed {
+		var obj map[string]any
+		if json.Unmarshal(payload, &obj) == nil && obj != nil {
+			if denied {
+				obj["denied"] = true
+			}
+			if failed {
+				if _, exists := obj["error"]; !exists {
+					obj["error"] = "Tool execution failed."
+				}
+			}
+			b, err := json.Marshal(obj)
+			if err != nil {
+				return nil, err
+			}
+			payload = b
+		} else {
+			var wrapped any
+			_ = json.Unmarshal(payload, &wrapped)
+			obj = map[string]any{}
+			if wrapped != nil {
+				obj["result"] = wrapped
+			}
+			if denied {
+				obj["denied"] = true
+			}
+			if failed {
+				if s, ok := wrapped.(string); ok && strings.TrimSpace(s) != "" {
+					obj["error"] = s
+				} else {
+					obj["error"] = "Tool execution failed."
+				}
+			}
+			b, err := json.Marshal(obj)
+			if err != nil {
+				return nil, err
+			}
+			payload = b
+		}
+	}
+
+	return jsontext.Value(payload), nil
 }

@@ -20,6 +20,7 @@ import (
 	"go.laravel.com/model"
 	"go.laravel.com/schema"
 
+	teamactions "app/actions/teams"
 	"app/agents/tools"
 	"app/commands"
 	"app/database/migrations"
@@ -514,8 +515,9 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 		"role":             "assistant",
 		"content":          "You spent 5,000 NGN on starter mash bags.",
 		"attachments":      "[]",
-		"tool_calls":       "[]",
-		"tool_results":     "[]",
+		"tool_calls":       `[{"id":"call_legacy_1","name":"GetWorkspaceOverviewTool","arguments":{"scope":"farms"}}]`,
+		"tool_results":     `[{"id":"call_legacy_1","name":"GetWorkspaceOverviewTool","result":{"farms":1}}]`,
+		"steps":            nil,
 		"usage":            `{"prompt_tokens":100,"completion_tokens":20}`,
 		"meta":             "{}",
 		"status":           "completed",
@@ -523,6 +525,59 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 		"updated_at":       now.Add(time.Second),
 	}); err != nil {
 		t.Fatalf("insert assistant message: %v", err)
+	}
+	// Seed a post-2026_10_01 steps-only assistant message where tool_calls and tool_results are NULL.
+	askInputResult := `{"ui_type":"input_form","title":"Funding Release Details","fields":[{"name":"amount","label":"Amount","type":"number","required":true}]}`
+	stepsPayload, err := json.Marshal([]map[string]any{
+		{
+			"text":      "Fill out the details below to continue.",
+			"reasoning": "Need missing amount before releasing funds.",
+			"tool_calls": []map[string]any{
+				{
+					"id":        "call_input_1",
+					"name":      "AskUserInputTool",
+					"arguments": map[string]any{"title": "Funding Release Details"},
+					"result":    askInputResult,
+				},
+				{
+					"id":        "call_read_1",
+					"name":      "GetFinanceSummaryTool",
+					"arguments": map[string]any{},
+					"result":    "Declined by owner.",
+					"denied":    true,
+				},
+				{
+					"id":        "call_fail_1",
+					"name":      "RecordExpenseTool",
+					"arguments": map[string]any{"amount": 99999999},
+					"result":    "Budget exceeded",
+					"failed":    true,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal steps payload: %v", err)
+	}
+	if err := db.Table("agent_conversation_messages").Insert(ctx, db.Values{
+		"id":               "cccccccc-1111-2222-3333-444444444444",
+		"conversation_id":  convID,
+		"participant_type": `App\Models\TeamMember`,
+		"participant_id":   membership.ID,
+		"agent":            `App\Ai\Agents\FarmwellAssistant`,
+		"role":             "assistant",
+		"content":          "Fill out the details below to continue.",
+		"attachments":      "[]",
+		"tool_calls":       nil,
+		"tool_results":     nil,
+		"steps":            string(stepsPayload),
+		"usage":            `{}`,
+		"meta":             "{}",
+		"status":           "completed",
+		"created_at":       now.Add(2 * time.Second),
+		"updated_at":       now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("insert steps-only assistant message: %v", err)
 	}
 
 	// Replace migrations table entries with legacy PHP migration history.
@@ -563,7 +618,7 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	}
 	if dryRes.PermissionsMigrated != 2 || dryRes.RolesMigrated != 1 || dryRes.RolePermissionsMigrated != 1 ||
 		dryRes.ModelRolesMigrated != 1 || dryRes.ModelPermissionsMigrated != 1 ||
-		dryRes.MediaMigrated != 1 || dryRes.ConversationsMigrated != 1 || dryRes.ConversationMessagesMigrated != 2 ||
+		dryRes.MediaMigrated != 1 || dryRes.ConversationsMigrated != 1 || dryRes.ConversationMessagesMigrated != 3 ||
 		dryRes.MorphTypesNormalized != 3 || dryRes.TwoFactorReencrypted != 1 || dryRes.LegacyPasskeysRemoved != 1 {
 		t.Fatalf("unexpected dry-run counts: %+v", dryRes)
 	}
@@ -576,7 +631,7 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upgrade failed: %v", err)
 	}
-	if res.MediaMigrated != 1 || res.ConversationsMigrated != 1 || res.ConversationMessagesMigrated != 2 ||
+	if res.MediaMigrated != 1 || res.ConversationsMigrated != 1 || res.ConversationMessagesMigrated != 3 ||
 		res.MorphTypesNormalized != 3 || res.TwoFactorReencrypted != 1 || res.LegacyPasskeysRemoved != 1 {
 		t.Fatalf("unexpected upgrade result: %+v", res)
 	}
@@ -637,14 +692,84 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected migrated conversation: %+v", conv)
 	}
 	msgs, err := ai.Conversations().Messages(ctx, ai.ConversationID(convID), convOwner)
-	if err != nil || len(msgs) != 2 {
-		t.Fatalf("expected 2 migrated messages, got %d err=%v", len(msgs), err)
+	if err != nil || len(msgs) != 3 {
+		t.Fatalf("expected 3 migrated messages, got %d err=%v", len(msgs), err)
 	}
 	if msgs[0].Role != ai.RoleUser || msgs[0].Text() != "How much did we spend on feed?" {
 		t.Fatalf("unexpected first message: %+v", msgs[0])
 	}
 	if msgs[1].Role != ai.RoleAssistant || msgs[1].Text() != "You spent 5,000 NGN on starter mash bags." {
 		t.Fatalf("unexpected second message: %+v", msgs[1])
+	}
+	if len(msgs[1].ToolCalls()) != 0 || len(msgs[1].ToolResults()) != 0 {
+		t.Fatalf("expected replay-safe parts with zero tool parts on message 2, got calls=%+v results=%+v", msgs[1].ToolCalls(), msgs[1].ToolResults())
+	}
+	var rawMsg2 ai.ConversationMessage
+	if err := db.Table("agent_conversation_messages").WhereEq("id", "bbbbbbbb-1111-2222-3333-444444444444").FirstInto(ctx, &rawMsg2); err != nil {
+		t.Fatalf("load migrated message 2: %v", err)
+	}
+	if rawMsg2.ToolCalls == nil || rawMsg2.ToolResults == nil {
+		t.Fatalf("expected migrated tool_calls and tool_results on message 2, got calls=%v results=%v", rawMsg2.ToolCalls, rawMsg2.ToolResults)
+	}
+	var msg2Results []ai.ToolResult
+	if err := json.Unmarshal([]byte(*rawMsg2.ToolResults), &msg2Results); err != nil || len(msg2Results) != 1 {
+		t.Fatalf("expected 1 migrated tool result on message 2, got %+v err=%v", msg2Results, err)
+	}
+	if msg2Results[0].CallID != "call_legacy_1" || msg2Results[0].Name != "GetWorkspaceOverviewTool" || string(msg2Results[0].Output) != `{"farms":1}` {
+		t.Fatalf("unexpected migrated tool result on message 2: %+v (output=%s)", msg2Results[0], string(msg2Results[0].Output))
+	}
+
+	if msgs[2].Role != ai.RoleAssistant || msgs[2].Text() != "Fill out the details below to continue." {
+		t.Fatalf("unexpected third message: %+v", msgs[2])
+	}
+	if len(msgs[2].ToolCalls()) != 0 || len(msgs[2].ToolResults()) != 0 {
+		t.Fatalf("expected replay-safe parts with zero tool parts on message 3, got calls=%+v results=%+v", msgs[2].ToolCalls(), msgs[2].ToolResults())
+	}
+	var rawStepMsg ai.ConversationMessage
+	if err := db.Table("agent_conversation_messages").WhereEq("id", "cccccccc-1111-2222-3333-444444444444").FirstInto(ctx, &rawStepMsg); err != nil {
+		t.Fatalf("load migrated steps-only message: %v", err)
+	}
+	if rawStepMsg.ToolCalls == nil || rawStepMsg.ToolResults == nil {
+		t.Fatalf("expected migrated tool_calls and tool_results from steps, got calls=%v results=%v", rawStepMsg.ToolCalls, rawStepMsg.ToolResults)
+	}
+	var migratedCalls []ai.ToolCall
+	if err := json.Unmarshal([]byte(*rawStepMsg.ToolCalls), &migratedCalls); err != nil || len(migratedCalls) != 3 {
+		t.Fatalf("expected 3 migrated tool calls, got %+v err=%v", migratedCalls, err)
+	}
+	if migratedCalls[0].ID != "call_input_1" || migratedCalls[0].Name != "AskUserInputTool" ||
+		migratedCalls[1].ID != "call_read_1" || migratedCalls[1].Name != "GetFinanceSummaryTool" ||
+		migratedCalls[2].ID != "call_fail_1" || migratedCalls[2].Name != "RecordExpenseTool" {
+		t.Fatalf("unexpected migrated tool calls: %+v", migratedCalls)
+	}
+	var migratedResults []ai.ToolResult
+	if err := json.Unmarshal([]byte(*rawStepMsg.ToolResults), &migratedResults); err != nil || len(migratedResults) != 3 {
+		t.Fatalf("expected 3 migrated tool results, got %+v err=%v", migratedResults, err)
+	}
+	var inputForm map[string]any
+	if err := json.Unmarshal([]byte(migratedResults[0].Output), &inputForm); err != nil || inputForm["ui_type"] != "input_form" || migratedResults[0].CallID != "call_input_1" {
+		t.Fatalf("expected AskUserInputTool input_form output preserved, got %+v (output=%s) err=%v", migratedResults[0], string(migratedResults[0].Output), err)
+	}
+	var deniedOut map[string]any
+	if err := json.Unmarshal([]byte(migratedResults[1].Output), &deniedOut); err != nil || deniedOut["denied"] != true || deniedOut["result"] != "Declined by owner." || !migratedResults[1].IsError || migratedResults[1].CallID != "call_read_1" {
+		t.Fatalf("expected wrapped denied flag, result, and IsError preserved, got %+v (output=%s) err=%v", migratedResults[1], string(migratedResults[1].Output), err)
+	}
+	var failedOut map[string]any
+	if err := json.Unmarshal([]byte(migratedResults[2].Output), &failedOut); err != nil || failedOut["error"] != "Budget exceeded" || failedOut["result"] != "Budget exceeded" || !migratedResults[2].IsError || migratedResults[2].CallID != "call_fail_1" {
+		t.Fatalf("expected wrapped error, result, and IsError preserved, got %+v (output=%s) err=%v", migratedResults[2], string(migratedResults[2].Output), err)
+	}
+	var hasReasoningPart, hasTextPart bool
+	for _, p := range msgs[2].Parts {
+		switch p.Kind {
+		case ai.PartReasoning:
+			hasReasoningPart = true
+		case ai.PartText:
+			hasTextPart = true
+		case ai.PartToolCall, ai.PartToolResult:
+			t.Fatalf("unexpected tool part %q in replay-safe RoleAssistant parts: %+v", p.Kind, msgs[2].Parts)
+		}
+	}
+	if !hasReasoningPart || !hasTextPart {
+		t.Fatalf("expected reasoning and text parts on steps-only message, got %+v", msgs[2].Parts)
 	}
 
 	// 8. 2FA secrets unwrapped to raw Base32 and raw JSON array (TOTP validation passes).
@@ -746,4 +871,44 @@ func TestPHPSchemaCutoverEndToEnd(t *testing.T) {
 	}
 	client.Post("/two-factor-challenge", url.Values{"code": {tfaCode}}).AssertRedirect("/legacy-farm-co/dashboard")
 	client.Get("/legacy-farm-co/dashboard").AssertOK()
+
+	// Grant an assistant-enabled plan and verify the migrated conversation history renders via HTTP JSON.
+	if err := teamactions.SetWorkspacePlan(ctx, &team, enums.WorkspacePlanPro, &user); err != nil {
+		t.Fatalf("set workspace plan: %v", err)
+	}
+	histRes := client.WithHeader("Accept", "application/json").Get("/legacy-farm-co/assistant?conversation_id=" + convID)
+	histRes.AssertOK()
+	var hist struct {
+		ActiveConversationID string `json:"activeConversationId"`
+		Messages             []struct {
+			ID        string `json:"id"`
+			ToolCalls []struct {
+				ID         string `json:"id"`
+				Name       string `json:"name"`
+				Successful bool   `json:"successful"`
+				Denied     bool   `json:"denied"`
+				Answered   bool   `json:"answered"`
+			} `json:"tool_calls"`
+			InputForm map[string]any `json:"input_form"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &hist); err != nil {
+		t.Fatalf("decode assistant history JSON: %v (body=%s)", err, histRes.Body)
+	}
+	if hist.ActiveConversationID != convID || len(hist.Messages) != 3 {
+		t.Fatalf("unexpected assistant history header: active=%q len=%d body=%s", hist.ActiveConversationID, len(hist.Messages), histRes.Body)
+	}
+	msg3 := hist.Messages[2]
+	if msg3.InputForm == nil || msg3.InputForm["ui_type"] != "input_form" || msg3.InputForm["title"] != "Funding Release Details" {
+		t.Fatalf("expected input_form reconstructed on message 3, got %+v", msg3.InputForm)
+	}
+	if len(msg3.ToolCalls) != 2 {
+		t.Fatalf("expected 2 visible tool_calls on message 3, got %+v", msg3.ToolCalls)
+	}
+	if msg3.ToolCalls[0].Name != "GetFinanceSummaryTool" || !msg3.ToolCalls[0].Denied || msg3.ToolCalls[0].Successful || !msg3.ToolCalls[0].Answered {
+		t.Fatalf("unexpected denied tool_call summary: %+v", msg3.ToolCalls[0])
+	}
+	if msg3.ToolCalls[1].Name != "RecordExpenseTool" || msg3.ToolCalls[1].Denied || msg3.ToolCalls[1].Successful || !msg3.ToolCalls[1].Answered {
+		t.Fatalf("unexpected failed tool_call summary: %+v", msg3.ToolCalls[1])
+	}
 }
