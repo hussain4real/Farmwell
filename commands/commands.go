@@ -13,4 +13,5 @@ var All = []laravel.Command{
 	&OpsFailedJobWatermark{},
 	&OpsNextQueueWake{},
 	&OpsCheckNativeSchema{},
+	&OpsUpgradePHPSchema{},
 }

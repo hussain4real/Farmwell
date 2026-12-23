@@ -235,7 +235,7 @@ func createPushSubscriptionsTable(ctx context.Context) error {
 		return err
 	}
 
-	return applyPostgresRLSAndGrants(ctx, "push_subscriptions", true)
+	return ApplyPostgresRLSAndGrants(ctx, "push_subscriptions", true)
 }
 
 func createWorkspaceNotificationsTable(ctx context.Context) error {
@@ -259,7 +259,7 @@ func createWorkspaceNotificationsTable(ctx context.Context) error {
 		return err
 	}
 
-	return applyPostgresRLSAndGrants(ctx, "workspace_notifications", true)
+	return ApplyPostgresRLSAndGrants(ctx, "workspace_notifications", true)
 }
 
 func createNotificationDeliveriesTable(ctx context.Context) error {
@@ -279,7 +279,7 @@ func createNotificationDeliveriesTable(ctx context.Context) error {
 		return err
 	}
 
-	return applyPostgresRLSAndGrants(ctx, "notification_deliveries", true)
+	return ApplyPostgresRLSAndGrants(ctx, "notification_deliveries", true)
 }
 
 func createWhatsappAssistantSessionsTable(ctx context.Context) error {
@@ -299,7 +299,7 @@ func createWhatsappAssistantSessionsTable(ctx context.Context) error {
 		return err
 	}
 
-	return applyPostgresRLSAndGrants(ctx, "whatsapp_assistant_sessions", false)
+	return ApplyPostgresRLSAndGrants(ctx, "whatsapp_assistant_sessions", false)
 }
 
 func createWhatsappInboundEventsTable(ctx context.Context) error {
@@ -316,7 +316,7 @@ func createWhatsappInboundEventsTable(ctx context.Context) error {
 		return err
 	}
 
-	return applyPostgresRLSAndGrants(ctx, "whatsapp_inbound_events", false)
+	return ApplyPostgresRLSAndGrants(ctx, "whatsapp_inbound_events", false)
 }
 
 func createWhatsappAssistantLinkCodesTable(ctx context.Context) error {
@@ -334,10 +334,12 @@ func createWhatsappAssistantLinkCodesTable(ctx context.Context) error {
 		return err
 	}
 
-	return applyPostgresRLSAndGrants(ctx, "whatsapp_assistant_link_codes", false)
+	return ApplyPostgresRLSAndGrants(ctx, "whatsapp_assistant_link_codes", false)
 }
 
-func applyPostgresRLSAndGrants(ctx context.Context, tableName string, revokePublic bool) error {
+// ApplyPostgresRLSAndGrants applies Supabase row-level security and optional privilege revocations
+// idempotently on PostgreSQL when the Supabase anon role is present.
+func ApplyPostgresRLSAndGrants(ctx context.Context, tableName string, revokePublic bool) error {
 	if db.From(ctx).Dialect() != db.Postgres {
 		return nil
 	}
@@ -381,10 +383,20 @@ func applyPostgresRLSAndGrants(ctx context.Context, tableName string, revokePubl
 
 			EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', '` + tableName + `');
 			FOR role_name IN SELECT rolname FROM pg_roles WHERE rolname IN ('farmwell_production_app', 'farmwell_staging_app') LOOP
-				EXECUTE format('CREATE POLICY %I ON public.%I FOR ALL USING (CURRENT_USER = %L::name) WITH CHECK (CURRENT_USER = %L::name)', role_name, '` + tableName + `', role_name, role_name);
+				IF NOT EXISTS (
+					SELECT 1 FROM pg_policies
+					WHERE schemaname = 'public' AND tablename = '` + tableName + `' AND policyname = role_name
+				) THEN
+					EXECUTE format('CREATE POLICY %I ON public.%I FOR ALL USING (CURRENT_USER = %L::name) WITH CHECK (CURRENT_USER = %L::name)', role_name, '` + tableName + `', role_name, role_name);
+				END IF;
 			END LOOP;
 			FOR role_name IN SELECT rolname FROM pg_roles WHERE rolname IN ('farmwell_production_backup', 'farmwell_staging_backup') LOOP
-				EXECUTE format('CREATE POLICY %I ON public.%I FOR SELECT USING (CURRENT_USER = %L::name)', role_name, '` + tableName + `', role_name);
+				IF NOT EXISTS (
+					SELECT 1 FROM pg_policies
+					WHERE schemaname = 'public' AND tablename = '` + tableName + `' AND policyname = role_name
+				) THEN
+					EXECUTE format('CREATE POLICY %I ON public.%I FOR SELECT USING (CURRENT_USER = %L::name)', role_name, '` + tableName + `', role_name);
+				END IF;
 			END LOOP;
 		END $policies$;
 	`
