@@ -3,6 +3,8 @@ import {
     Activity,
     AlertTriangle,
     ArrowLeft,
+    ChevronsDownUp,
+    ChevronsUpDown,
     Coins,
     Cpu,
     Download,
@@ -18,6 +20,7 @@ import { Pagination } from '@/components/common/Pagination';
 import type { AiDailyUsagePoint } from '@/components/platform/AiDailyUsageChart';
 import { AiDailyUsageChart } from '@/components/platform/AiDailyUsageChart';
 import { AiProviderSettingsCard } from '@/components/platform/AiProviderSettingsCard';
+import { CollapsibleSection } from '@/components/platform/CollapsibleSection';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -221,6 +224,31 @@ function statusBadgeVariant(
     return 'outline';
 }
 
+type AiUsageSectionKey =
+    | 'providerSettings'
+    | 'filters'
+    | 'overview'
+    | 'dailyUsage'
+    | 'modelRouting'
+    | 'byFeature'
+    | 'byModel'
+    | 'byUser'
+    | 'byWorkspace'
+    | 'recentCalls';
+
+const DEFAULT_SECTIONS_OPEN: Record<AiUsageSectionKey, boolean> = {
+    providerSettings: true,
+    filters: true,
+    overview: true,
+    dailyUsage: true,
+    modelRouting: true,
+    byFeature: true,
+    byModel: true,
+    byUser: true,
+    byWorkspace: true,
+    recentCalls: true,
+};
+
 export default function PlatformAiUsage({
     filters,
     summary,
@@ -237,6 +265,59 @@ export default function PlatformAiUsage({
 }: AiUsageProps) {
     const [syncing, setSyncing] = useState(false);
     const [backfilling, setBackfilling] = useState(false);
+    const [sectionsOpen, setSectionsOpen] = useState<
+        Record<AiUsageSectionKey, boolean>
+    >(DEFAULT_SECTIONS_OPEN);
+
+    const visibleSectionKeys = useMemo<AiUsageSectionKey[]>(() => {
+        const keys: AiUsageSectionKey[] = [
+            'providerSettings',
+            'filters',
+            'overview',
+            'dailyUsage',
+        ];
+
+        if (modelRouting) {
+            keys.push('modelRouting');
+        }
+
+        keys.push(
+            'byFeature',
+            'byModel',
+            'byUser',
+            'byWorkspace',
+            'recentCalls',
+        );
+
+        return keys;
+    }, [modelRouting]);
+
+    const allCollapsed = visibleSectionKeys.every((key) => !sectionsOpen[key]);
+
+    const toggleSection = (key: AiUsageSectionKey, open: boolean) => {
+        setSectionsOpen((prev) => ({ ...prev, [key]: open }));
+    };
+
+    const toggleAllSections = () => {
+        const nextOpen = allCollapsed;
+        setSectionsOpen((prev) => {
+            const updated = { ...prev };
+
+            for (const key of visibleSectionKeys) {
+                updated[key] = nextOpen;
+            }
+
+            return updated;
+        });
+    };
+
+    const activeFilterCount = [
+        filters.team_id,
+        filters.user_id,
+        filters.feature,
+        filters.model,
+        filters.status,
+    ].filter(Boolean).length;
 
     useEffect(() => {
         setLayoutProps({
@@ -401,14 +482,48 @@ export default function PlatformAiUsage({
                     </div>
 
                     <div className="flex flex-wrap gap-2">
-                        <Button asChild variant="secondary" size="sm">
-                            <a href="#ai-provider-settings">
-                                <SlidersHorizontal
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            data-testid="toggle-all-ai-sections"
+                            onClick={toggleAllSections}
+                        >
+                            {allCollapsed ? (
+                                <ChevronsUpDown
                                     className="mr-1.5 size-3.5"
                                     aria-hidden="true"
                                 />
-                                Configure Models
-                            </a>
+                            ) : (
+                                <ChevronsDownUp
+                                    className="mr-1.5 size-3.5"
+                                    aria-hidden="true"
+                                />
+                            )}
+                            {allCollapsed ? 'Expand all' : 'Collapse all'}
+                        </Button>
+
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                                toggleSection('providerSettings', true);
+                                requestAnimationFrame(() => {
+                                    document
+                                        .getElementById('ai-provider-settings')
+                                        ?.scrollIntoView({
+                                            behavior: 'smooth',
+                                            block: 'start',
+                                        });
+                                });
+                            }}
+                        >
+                            <SlidersHorizontal
+                                className="mr-1.5 size-3.5"
+                                aria-hidden="true"
+                            />
+                            Configure Models
                         </Button>
 
                         <Button
@@ -488,11 +603,37 @@ export default function PlatformAiUsage({
                 </Alert>
             )}
 
-            <AiProviderSettingsCard aiSettings={aiSettings} />
+            <AiProviderSettingsCard
+                aiSettings={aiSettings}
+                open={sectionsOpen.providerSettings}
+                onOpenChange={(open) => toggleSection('providerSettings', open)}
+            />
 
-            <section
-                aria-label="Analytics filters"
-                className="flex flex-wrap items-end gap-3 rounded-xl border bg-card p-4"
+            <CollapsibleSection
+                sectionKey="filters"
+                ariaLabel="Analytics filters"
+                title="Filters"
+                collapsedSummary={`Window: ${filters.range.toUpperCase()}${
+                    activeFilterCount > 0
+                        ? ` · ${activeFilterCount} active filter${activeFilterCount === 1 ? '' : 's'}`
+                        : ' · All data'
+                }`}
+                open={sectionsOpen.filters}
+                onOpenChange={(open) => toggleSection('filters', open)}
+                contentClassName="flex flex-wrap items-end gap-3"
+                headerActions={
+                    hasSecondaryFilters ? (
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-8 text-xs"
+                            onClick={resetFilters}
+                        >
+                            Reset
+                        </Button>
+                    ) : undefined
+                }
             >
                 <div className="flex flex-col gap-1.5">
                     <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
@@ -617,21 +758,18 @@ export default function PlatformAiUsage({
                         ))}
                     </select>
                 </div>
+            </CollapsibleSection>
 
-                {hasSecondaryFilters && (
-                    <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-9 text-xs"
-                        onClick={resetFilters}
-                    >
-                        Reset
-                    </Button>
-                )}
-            </section>
-
-            <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <CollapsibleSection
+                sectionKey="overview"
+                ariaLabel="AI usage overview"
+                title="Overview"
+                description="Aggregate spend, call volume, token efficiency, and average latency."
+                collapsedSummary={`${formatUsdFromMicrodollars(summary.totalCostMicrodollars)} spend · ${summary.totalCalls} calls · ${formatTokenCount(summary.totalTokens)} tokens · ${formatDurationMs(summary.avgDurationMs)} avg latency`}
+                open={sectionsOpen.overview}
+                onOpenChange={(open) => toggleSection('overview', open)}
+                contentClassName="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"
+            >
                 <article className="rounded-xl border bg-card p-5">
                     <div className="flex items-center justify-between text-xs text-muted-foreground">
                         <span>Total spend</span>
@@ -700,48 +838,36 @@ export default function PlatformAiUsage({
                         {summary.avgStepsPerCall} steps/call
                     </p>
                 </article>
-            </section>
+            </CollapsibleSection>
 
-            <section className="rounded-xl border bg-card p-5">
-                <div className="mb-4">
-                    <h2 className="text-base font-semibold">Daily AI Usage</h2>
-                    <p className="text-xs text-muted-foreground">
-                        Toggle between USD spend, token consumption, and call
-                        volume.
-                    </p>
-                </div>
+            <CollapsibleSection
+                sectionKey="daily-usage"
+                ariaLabel="Daily AI usage"
+                title="Daily AI Usage"
+                description="Toggle between USD spend, token consumption, and call volume."
+                collapsedSummary={`${daily.length} day(s) in window · ${summary.totalCalls} total calls`}
+                open={sectionsOpen.dailyUsage}
+                onOpenChange={(open) => toggleSection('dailyUsage', open)}
+            >
                 <AiDailyUsageChart days={daily} />
-            </section>
+            </CollapsibleSection>
 
             {modelRouting && (
-                <section className="rounded-xl border bg-card p-5">
-                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                            <h2 className="flex items-center gap-1.5 text-base font-semibold">
-                                <Zap
-                                    className="size-4 text-primary"
-                                    aria-hidden="true"
-                                />
-                                Dynamic Model Routing
-                            </h2>
-                            <p className="text-xs text-muted-foreground">
-                                {modelRouting.routedCalls} routed turn(s) ·{' '}
-                                {modelRouting.readOnlyScopedCalls} read-only
-                                scoped · {modelRouting.domainScopedCalls}{' '}
-                                domain-scoped · {modelRouting.routerCalls}{' '}
-                                classifier call(s) (
-                                {formatDurationMs(
-                                    modelRouting.routerAvgDurationMs,
-                                )}
-                                ,{' '}
-                                {formatUsdFromMicrodollars(
-                                    modelRouting.routerCostMicrodollars,
-                                )}
-                                )
-                            </p>
-                        </div>
-                    </div>
-
+                <CollapsibleSection
+                    sectionKey="model-routing"
+                    ariaLabel="Dynamic model routing"
+                    icon={
+                        <Zap
+                            className="size-4 shrink-0 text-primary"
+                            aria-hidden="true"
+                        />
+                    }
+                    title="Dynamic Model Routing"
+                    description={`${modelRouting.routedCalls} routed turn(s) · ${modelRouting.readOnlyScopedCalls} read-only scoped · ${modelRouting.domainScopedCalls} domain-scoped · ${modelRouting.routerCalls} classifier call(s) (${formatDurationMs(modelRouting.routerAvgDurationMs)}, ${formatUsdFromMicrodollars(modelRouting.routerCostMicrodollars)})`}
+                    collapsedSummary={`${modelRouting.fastCalls} fast (${modelRouting.fastSharePercent}%) · ${modelRouting.flagshipCalls} flagship (${modelRouting.flagshipSharePercent}%)`}
+                    open={sectionsOpen.modelRouting}
+                    onOpenChange={(open) => toggleSection('modelRouting', open)}
+                >
                     <div className="grid gap-3 md:grid-cols-2">
                         <div className="rounded-lg border p-3.5 text-xs">
                             <div className="flex items-center justify-between gap-2">
@@ -795,16 +921,19 @@ export default function PlatformAiUsage({
                             </p>
                         </div>
                     </div>
-                </section>
+                </CollapsibleSection>
             )}
 
-            <section className="grid gap-6 lg:grid-cols-2">
-                <article className="rounded-xl border bg-card p-5">
-                    <h2 className="text-base font-semibold">Cost by Feature</h2>
-                    <p className="mb-4 text-xs text-muted-foreground">
-                        Click a feature to filter the dashboard to that AI
-                        workflow.
-                    </p>
+            <div className="grid items-start gap-6 lg:grid-cols-2">
+                <CollapsibleSection
+                    sectionKey="cost-by-feature"
+                    ariaLabel="Cost by feature"
+                    title="Cost by Feature"
+                    description="Click a feature to filter the dashboard to that AI workflow."
+                    collapsedSummary={`${byFeature.length} feature(s)`}
+                    open={sectionsOpen.byFeature}
+                    onOpenChange={(open) => toggleSection('byFeature', open)}
+                >
                     {byFeature.length === 0 ? (
                         <p className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
                             No feature usage recorded in this window.
@@ -862,14 +991,22 @@ export default function PlatformAiUsage({
                             ))}
                         </div>
                     )}
-                </article>
+                </CollapsibleSection>
 
-                <article className="rounded-xl border bg-card p-5">
-                    <h2 className="text-base font-semibold">Cost by Model</h2>
-                    <p className="mb-4 text-xs text-muted-foreground">
-                        Per-model token volume and <code>models.dev</code> unit
-                        rates (USD per 1M tokens).
-                    </p>
+                <CollapsibleSection
+                    sectionKey="cost-by-model"
+                    ariaLabel="Cost by model"
+                    title="Cost by Model"
+                    description={
+                        <>
+                            Per-model token volume and <code>models.dev</code>{' '}
+                            unit rates (USD per 1M tokens).
+                        </>
+                    }
+                    collapsedSummary={`${byModel.length} model(s)`}
+                    open={sectionsOpen.byModel}
+                    onOpenChange={(open) => toggleSection('byModel', open)}
+                >
                     {byModel.length === 0 ? (
                         <p className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
                             No model calls recorded in this window.
@@ -949,15 +1086,19 @@ export default function PlatformAiUsage({
                             </table>
                         </div>
                     )}
-                </article>
-            </section>
+                </CollapsibleSection>
+            </div>
 
-            <section className="grid gap-6 lg:grid-cols-2">
-                <article className="rounded-xl border bg-card p-5">
-                    <h2 className="text-base font-semibold">Cost by User</h2>
-                    <p className="mb-4 text-xs text-muted-foreground">
-                        Click a user to filter invocations by account.
-                    </p>
+            <div className="grid items-start gap-6 lg:grid-cols-2">
+                <CollapsibleSection
+                    sectionKey="cost-by-user"
+                    ariaLabel="Cost by user"
+                    title="Cost by User"
+                    description="Click a user to filter invocations by account."
+                    collapsedSummary={`${byUser.length} user(s)`}
+                    open={sectionsOpen.byUser}
+                    onOpenChange={(open) => toggleSection('byUser', open)}
+                >
                     {byUser.length === 0 ? (
                         <p className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
                             No user calls recorded in this window.
@@ -1045,15 +1186,17 @@ export default function PlatformAiUsage({
                             </table>
                         </div>
                     )}
-                </article>
+                </CollapsibleSection>
 
-                <article className="rounded-xl border bg-card p-5">
-                    <h2 className="text-base font-semibold">
-                        Cost by Workspace
-                    </h2>
-                    <p className="mb-4 text-xs text-muted-foreground">
-                        Spend and active users grouped by farm workspace.
-                    </p>
+                <CollapsibleSection
+                    sectionKey="cost-by-workspace"
+                    ariaLabel="Cost by workspace"
+                    title="Cost by Workspace"
+                    description="Spend and active users grouped by farm workspace."
+                    collapsedSummary={`${byWorkspace.length} workspace(s)`}
+                    open={sectionsOpen.byWorkspace}
+                    onOpenChange={(open) => toggleSection('byWorkspace', open)}
+                >
                     {byWorkspace.length === 0 ? (
                         <p className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
                             No workspace calls recorded in this window.
@@ -1140,18 +1283,19 @@ export default function PlatformAiUsage({
                             </table>
                         </div>
                     )}
-                </article>
-            </section>
+                </CollapsibleSection>
+            </div>
 
-            <section className="space-y-4 rounded-xl border bg-card p-5">
-                <div>
-                    <h2 className="text-base font-semibold">Recent AI Calls</h2>
-                    <p className="text-xs text-muted-foreground">
-                        {recentCalls.total} invocation(s) matching current
-                        filters.
-                    </p>
-                </div>
-
+            <CollapsibleSection
+                sectionKey="recent-calls"
+                ariaLabel="Recent AI calls"
+                title="Recent AI Calls"
+                description={`${recentCalls.total} invocation(s) matching current filters.`}
+                collapsedSummary={`${recentCalls.total} invocation(s) matching current filters`}
+                open={sectionsOpen.recentCalls}
+                onOpenChange={(open) => toggleSection('recentCalls', open)}
+                contentClassName="space-y-4"
+            >
                 {recentCalls.data.length === 0 ? (
                     <p className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
                         No AI calls match the selected filters.
@@ -1287,7 +1431,7 @@ export default function PlatformAiUsage({
                 )}
 
                 <Pagination paginator={recentCalls} />
-            </section>
+            </CollapsibleSection>
         </div>
     );
 }
