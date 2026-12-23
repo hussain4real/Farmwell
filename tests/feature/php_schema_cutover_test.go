@@ -535,6 +535,7 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 		"attachments":      "[]",
 		"tool_calls":       `[{"id":"call_legacy_1","name":"GetWorkspaceOverviewTool","arguments":{"scope":"farms"}}]`,
 		"tool_results":     `[{"id":"call_legacy_1","name":"GetWorkspaceOverviewTool","result":{"farms":1}}]`,
+		"approval_state":   `{"pending":[]}`,
 		"steps":            nil,
 		"usage":            `{"prompt_tokens":100,"completion_tokens":20}`,
 		"meta":             "{}",
@@ -992,5 +993,24 @@ func TestPHPSchemaCutoverRejectsPendingApprovals(t *testing.T) {
 	}
 	if err := commands.CheckNativeSchema(ctx); err == nil {
 		t.Fatalf("expected database to remain untouched after approval_state rejection")
+	}
+
+	// Case C: Malformed approval_state also rejects both dry-run and force.
+	if _, err := db.Table("agent_conversation_messages").
+		WhereEq("id", "cccccccc-1111-2222-3333-444444444444").
+		Update(ctx, db.Values{
+			"status":         "completed",
+			"approval_state": `{"pending":true}`,
+		}); err != nil {
+		t.Fatalf("set malformed approval_state: %v", err)
+	}
+	for _, opts := range []commands.UpgradePHPSchemaOptions{{DryRun: true}, {Force: true}} {
+		_, err := commands.UpgradePHPSchemaToNative(ctx, opts)
+		if err == nil || !strings.Contains(err.Error(), "malformed approval_state") {
+			t.Fatalf("expected malformed approval_state error (opts=%+v), got: %v", opts, err)
+		}
+	}
+	if err := commands.CheckNativeSchema(ctx); err == nil {
+		t.Fatalf("expected database to remain untouched after malformed approval_state rejection")
 	}
 }

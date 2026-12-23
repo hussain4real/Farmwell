@@ -1005,8 +1005,10 @@ func readLegacyConversations(ctx context.Context) ([]nativeConversationRow, []na
 		for _, r := range rawRows {
 			st := strings.ToLower(strings.TrimSpace(derefStr(r.Status)))
 			isPendingStatus := st != "" && st != string(ai.MessageStatusCompleted) && st != string(ai.MessageStatusFailed)
-			rawApproval := strings.TrimSpace(derefStr(r.ApprovalState))
-			hasApprovalState := rawApproval != "" && rawApproval != "null" && rawApproval != "{}" && rawApproval != "[]"
+			hasApprovalState, stateErr := hasPendingLegacyApprovalState(r.ApprovalState)
+			if stateErr != nil {
+				return nil, nil, fmt.Errorf("ops:upgrade-php-schema: message %s (conversation %s) has malformed approval_state: %w", r.ID, r.ConversationID, stateErr)
+			}
 			if isPendingStatus || hasApprovalState {
 				pendingConvSet[r.ConversationID] = struct{}{}
 			}
@@ -1932,4 +1934,24 @@ func translateLegacyAttachments(rawPtr *string) (*string, error) {
 func strField(m map[string]any, key string) string {
 	s, _ := m[key].(string)
 	return strings.TrimSpace(s)
+}
+
+func hasPendingLegacyApprovalState(rawPtr *string) (bool, error) {
+	raw := strings.TrimSpace(derefStr(rawPtr))
+	if raw == "" || raw == "null" {
+		return false, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
+		return false, fmt.Errorf("expected JSON object with pending array")
+	}
+	rawPending, ok := obj["pending"]
+	if !ok {
+		return false, fmt.Errorf("missing pending array")
+	}
+	pending, ok := rawPending.([]any)
+	if !ok {
+		return false, fmt.Errorf("pending field must be an array")
+	}
+	return len(pending) > 0, nil
 }
