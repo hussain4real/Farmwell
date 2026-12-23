@@ -67,7 +67,7 @@ func CheckNativeSchema(ctx context.Context) error {
 	for _, legacy := range legacyPHPMigrationMarkers {
 		if slices.Contains(seen, legacy) {
 			return fmt.Errorf(
-				"legacy PHP migration history detected (%q); Laravel Go uses fresh native schemas, so provision or reset a clean database before running migrate",
+				"legacy PHP migration history detected (%q); run ops:upgrade-php-schema --force --no-interaction to upgrade in place (preserving data) before running migrate --force --no-interaction",
 				legacy,
 			)
 		}
