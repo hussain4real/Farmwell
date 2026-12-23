@@ -235,22 +235,25 @@ func AiSettingsTest(r *web.Request) *web.Response {
 		resolvedModel = cmp.Or(strings.TrimSpace(resp.Model), modelID)
 	}
 
+	now := date.Now(r).UTC()
 	latencyMs := time.Since(started).Milliseconds()
-	token, err := aiactions.SealModelVerificationToken(r, actor.ID, target, provider, modelID, date.Now(r))
+	token, err := aiactions.SealModelVerificationToken(r, actor.ID, target, provider, modelID, now)
 	if err != nil {
 		return web.Fail(err)
 	}
 
 	return web.JSON(map[string]any{
-		"ok":                true,
-		"target":            target,
-		"provider":          provider,
-		"model":             modelID,
-		"resolvedProvider":  resolvedProvider,
-		"resolvedModel":     resolvedModel,
-		"latencyMs":         latencyMs,
-		"sample":            sample,
-		"verificationToken": token,
+		"ok":                     true,
+		"target":                 target,
+		"provider":               provider,
+		"model":                  modelID,
+		"resolvedProvider":       resolvedProvider,
+		"resolvedModel":          resolvedModel,
+		"latencyMs":              latencyMs,
+		"sample":                 sample,
+		"verificationToken":      token,
+		"verificationExpiresAt":  now.Add(aiactions.ModelVerificationTokenTTL).Format(time.RFC3339),
+		"verificationTtlSeconds": int(aiactions.ModelVerificationTokenTTL / time.Second),
 	})
 }
 

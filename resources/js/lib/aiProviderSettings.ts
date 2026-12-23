@@ -81,6 +81,7 @@ export type SlotVerificationResult = {
     sample?: string;
     error?: string;
     verificationToken?: string;
+    expiresAt?: string;
     resolvedModel?: string;
 };
 
@@ -241,32 +242,98 @@ export function getRequiredVerifications(
     return Array.from(byKey.values());
 }
 
+export const SLOT_SERVER_ERROR_FIELDS: Record<AiSlotKey, string> = {
+    assistant: 'assistant_model',
+    assistantFast: 'assistant_fast_model',
+    summary: 'summary_model',
+    classification: 'classification_model',
+};
+
+export function isVerificationResultExpired(
+    result: SlotVerificationResult | undefined,
+    nowMs = Date.now(),
+): boolean {
+    if (result?.status !== 'passed' || !result.expiresAt) {
+        return false;
+    }
+
+    const expiresMs = Date.parse(result.expiresAt);
+
+    if (Number.isNaN(expiresMs)) {
+        return false;
+    }
+
+    return expiresMs <= nowMs;
+}
+
+export function isVerificationResultValid(
+    result: SlotVerificationResult | undefined,
+    nowMs = Date.now(),
+): boolean {
+    if (result?.status !== 'passed' || !result.verificationToken) {
+        return false;
+    }
+
+    return !isVerificationResultExpired(result, nowMs);
+}
+
 export function areAllRequiredTestsPassed(
     required: RequiredVerification[],
     results: Record<string, SlotVerificationResult | undefined>,
+    nowMs = Date.now(),
 ): boolean {
-    return required.every((item) => {
-        const res = results[item.key];
-
-        return res?.status === 'passed' && Boolean(res.verificationToken);
-    });
+    return required.every((item) =>
+        isVerificationResultValid(results[item.key], nowMs),
+    );
 }
 
 export function buildVerificationTokensPayload(
     required: RequiredVerification[],
     results: Record<string, SlotVerificationResult | undefined>,
+    nowMs = Date.now(),
 ): Record<string, string> {
     const out: Record<string, string> = {};
 
     for (const item of required) {
-        const token = results[item.key]?.verificationToken;
+        const res = results[item.key];
 
-        if (token) {
-            out[item.key] = token;
+        if (isVerificationResultValid(res, nowMs) && res?.verificationToken) {
+            out[item.key] = res.verificationToken;
         }
     }
 
     return out;
+}
+
+export function invalidateResultsForServerErrors(
+    required: RequiredVerification[],
+    results: Record<string, SlotVerificationResult | undefined>,
+    serverErrors: Record<string, string>,
+): Record<string, SlotVerificationResult | undefined> {
+    let changed = false;
+    const next = { ...results };
+
+    for (const item of required) {
+        const matchingField = item.slots.find((slot) =>
+            Boolean(serverErrors[SLOT_SERVER_ERROR_FIELDS[slot]]),
+        );
+
+        if (!matchingField) {
+            continue;
+        }
+
+        const errorMessage =
+            serverErrors[SLOT_SERVER_ERROR_FIELDS[matchingField]];
+        next[item.key] = {
+            status: 'failed',
+            error:
+                errorMessage ||
+                'Verification was rejected; please test this model again.',
+        };
+        changed = true;
+    }
+
+    return changed ? next : results;
 }
 
 export function isProviderConfigured(
@@ -309,6 +376,7 @@ export function canConfirmSave(
     effective: EffectiveAiConfig,
     catalog: AiProviderCatalog,
     results: Record<string, SlotVerificationResult | undefined>,
+    nowMs = Date.now(),
 ): boolean {
     if (!isDraftDirty(draft, effective)) {
         return false;
@@ -335,7 +403,7 @@ export function canConfirmSave(
 
     const required = getRequiredVerifications(draft, effective);
 
-    return areAllRequiredTestsPassed(required, results);
+    return areAllRequiredTestsPassed(required, results, nowMs);
 }
 
 export function applyProviderChange(

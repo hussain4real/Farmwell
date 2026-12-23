@@ -46,8 +46,11 @@ import {
     canConfirmSave,
     draftFromEffective,
     getRequiredVerifications,
+    invalidateResultsForServerErrors,
     isDraftDirty,
     isProviderConfigured,
+    isVerificationResultExpired,
+    isVerificationResultValid,
     verificationKey,
 } from '@/lib/aiProviderSettings';
 import { formatRatePerMillion } from '@/lib/aiUsageFormat';
@@ -64,6 +67,8 @@ type ProbeResponse = {
     sample?: string;
     error?: string;
     verificationToken?: string;
+    verificationExpiresAt?: string;
+    verificationTtlSeconds?: number;
     resolvedModel?: string;
 };
 
@@ -99,9 +104,11 @@ function modelOptionHint(option: {
 function ProbeStatusBadge({
     result,
     changed,
+    nowMs,
 }: {
     result?: SlotVerificationResult;
     changed: boolean;
+    nowMs: number;
 }) {
     if (result?.status === 'testing') {
         return (
@@ -113,6 +120,18 @@ function ProbeStatusBadge({
     }
 
     if (result?.status === 'passed') {
+        if (isVerificationResultExpired(result, nowMs)) {
+            return (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                    <AlertTriangle
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                    />
+                    <span>Verification expired — test again</span>
+                </span>
+            );
+        }
+
         return (
             <span className="inline-flex flex-wrap items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2
@@ -194,6 +213,7 @@ export function AiProviderSettingsCard({
     const [serverErrors, setServerErrors] = useState<Record<string, string>>(
         {},
     );
+    const [nowMs, setNowMs] = useState(() => Date.now());
 
     useEffect(() => {
         setDraft(draftFromEffective(effective));
@@ -202,6 +222,35 @@ export function AiProviderSettingsCard({
         setReason('');
         setServerErrors({});
     }, [effectiveSignature]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    useEffect(() => {
+        let earliestExpiry = Number.POSITIVE_INFINITY;
+
+        for (const res of Object.values(results)) {
+            if (res?.status !== 'passed' || !res.expiresAt) {
+                continue;
+            }
+
+            const exp = Date.parse(res.expiresAt);
+
+            if (
+                !Number.isNaN(exp) &&
+                exp > Date.now() &&
+                exp < earliestExpiry
+            ) {
+                earliestExpiry = exp;
+            }
+        }
+
+        if (!Number.isFinite(earliestExpiry)) {
+            return;
+        }
+
+        const delay = Math.max(50, earliestExpiry - Date.now() + 50);
+        const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+
+        return () => window.clearTimeout(timer);
+    }, [results, nowMs]);
 
     const dirty = useMemo(
         () => isDraftDirty(draft, effective),
@@ -216,8 +265,8 @@ export function AiProviderSettingsCard({
         [required],
     );
     const canSave = useMemo(
-        () => canConfirmSave(draft, effective, catalog, results),
-        [draft, effective, catalog, results],
+        () => canConfirmSave(draft, effective, catalog, results, nowMs),
+        [draft, effective, catalog, results, nowMs],
     );
 
     const activeTextProvider = findProvider(
@@ -229,11 +278,9 @@ export function AiProviderSettingsCard({
         draft.classificationProvider,
     );
 
-    const unverifiedCount = required.filter((r) => {
-        const res = results[r.key];
-
-        return res?.status !== 'passed' || !res.verificationToken;
-    }).length;
+    const unverifiedCount = required.filter(
+        (r) => !isVerificationResultValid(results[r.key], nowMs),
+    ).length;
 
     const anyTesting = Object.values(results).some(
         (res) => res?.status === 'testing',
@@ -306,6 +353,17 @@ export function AiProviderSettingsCard({
             const data = (await response.json()) as ProbeResponse;
 
             if (data.ok && data.verificationToken) {
+                const now = Date.now();
+                const expiresAt =
+                    typeof data.verificationTtlSeconds === 'number' &&
+                    data.verificationTtlSeconds > 0
+                        ? new Date(
+                              now + data.verificationTtlSeconds * 1000,
+                          ).toISOString()
+                        : (data.verificationExpiresAt ??
+                          new Date(now + 15 * 60 * 1000).toISOString());
+
+                setNowMs(now);
                 setResults((prev) => ({
                     ...prev,
                     [key]: {
@@ -314,6 +372,7 @@ export function AiProviderSettingsCard({
                         sample: data.sample,
                         resolvedModel: data.resolvedModel,
                         verificationToken: data.verificationToken,
+                        expiresAt,
                     },
                 }));
             } else {
@@ -341,11 +400,11 @@ export function AiProviderSettingsCard({
     };
 
     const runPendingTests = async () => {
-        const pending = required.filter((item) => {
-            const res = results[item.key];
-
-            return res?.status !== 'passed' || !res.verificationToken;
-        });
+        const currentNow = Date.now();
+        setNowMs(currentNow);
+        const pending = required.filter(
+            (item) => !isVerificationResultValid(results[item.key], currentNow),
+        );
         await Promise.all(
             pending.map((item) =>
                 runProbe(item.target, item.provider, item.model),
@@ -354,7 +413,13 @@ export function AiProviderSettingsCard({
     };
 
     const handleSave = () => {
-        if (!canSave || saving) {
+        const currentNow = Date.now();
+        setNowMs(currentNow);
+
+        if (
+            !canConfirmSave(draft, effective, catalog, results, currentNow) ||
+            saving
+        ) {
             return;
         }
 
@@ -374,13 +439,22 @@ export function AiProviderSettingsCard({
                 verification_tokens: buildVerificationTokensPayload(
                     required,
                     results,
+                    currentNow,
                 ),
                 reason: reason.trim() || null,
             },
             {
                 preserveScroll: true,
                 onError: (errs) => {
-                    setServerErrors(errs as Record<string, string>);
+                    const normalized = errs as Record<string, string>;
+                    setServerErrors(normalized);
+                    setResults((prev) =>
+                        invalidateResultsForServerErrors(
+                            required,
+                            prev,
+                            normalized,
+                        ),
+                    );
                 },
                 onFinish: () => setSaving(false),
             },
@@ -541,7 +615,11 @@ export function AiProviderSettingsCard({
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                    <ProbeStatusBadge result={result} changed={changed} />
+                    <ProbeStatusBadge
+                        result={result}
+                        changed={changed}
+                        nowMs={nowMs}
+                    />
                 </div>
 
                 {fieldError ? (

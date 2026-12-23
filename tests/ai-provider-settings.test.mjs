@@ -8,8 +8,11 @@ import {
     draftFromEffective,
     getChangedSlots,
     getRequiredVerifications,
+    invalidateResultsForServerErrors,
     isDraftDirty,
     isProviderConfigured,
+    isVerificationResultExpired,
+    isVerificationResultValid,
     verificationKey,
 } from '../resources/js/lib/aiProviderSettings.ts';
 
@@ -225,6 +228,73 @@ test('unconfigured provider blocks confirm even if a passed token exists', () =>
     };
     assert.equal(
         canConfirmSave(draft, baseEffective, sampleCatalog, results),
+        false,
+    );
+});
+
+test('expired verification results block confirm and clear tokens from save payload', () => {
+    const draft = {
+        ...draftFromEffective(baseEffective),
+        assistantModel: 'gemini-4-helium',
+    };
+    const required = getRequiredVerifications(draft, baseEffective);
+    const key = 'text:gemini:gemini-4-helium';
+    const expiresAt = '2026-12-23T12:15:00Z';
+    const results = {
+        [key]: {
+            status: 'passed',
+            verificationToken: 'tok-expiring',
+            expiresAt,
+        },
+    };
+
+    const beforeExpiry = Date.parse('2026-12-23T12:14:59Z');
+    const atExpiry = Date.parse('2026-12-23T12:15:00Z');
+
+    assert.equal(isVerificationResultExpired(results[key], beforeExpiry), false);
+    assert.equal(isVerificationResultValid(results[key], beforeExpiry), true);
+    assert.equal(
+        canConfirmSave(draft, baseEffective, sampleCatalog, results, beforeExpiry),
+        true,
+    );
+
+    assert.equal(isVerificationResultExpired(results[key], atExpiry), true);
+    assert.equal(isVerificationResultValid(results[key], atExpiry), false);
+    assert.equal(areAllRequiredTestsPassed(required, results, atExpiry), false);
+    assert.deepEqual(
+        buildVerificationTokensPayload(required, results, atExpiry),
+        {},
+    );
+    assert.equal(
+        canConfirmSave(draft, baseEffective, sampleCatalog, results, atExpiry),
+        false,
+    );
+});
+
+test('server verification rejection marks affected probe failed so re-testing is enabled', () => {
+    const draft = {
+        ...draftFromEffective(baseEffective),
+        assistantModel: 'gemini-4-helium',
+        summaryModel: 'gemini-4-helium',
+    };
+    const required = getRequiredVerifications(draft, baseEffective);
+    const key = 'text:gemini:gemini-4-helium';
+    const results = {
+        [key]: {
+            status: 'passed',
+            verificationToken: 'tok-stale',
+        },
+    };
+
+    const invalidated = invalidateResultsForServerErrors(required, results, {
+        summary_model: 'verification token expired; please test gemini-4-helium again',
+    });
+
+    assert.equal(invalidated[key]?.status, 'failed');
+    assert.equal(invalidated[key]?.verificationToken, undefined);
+    assert.match(invalidated[key]?.error ?? '', /expired/);
+    assert.equal(
+        canConfirmSave(draft, baseEffective, sampleCatalog, invalidated),
         false,
     );
 });

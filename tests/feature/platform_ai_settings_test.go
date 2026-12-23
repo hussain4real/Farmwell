@@ -99,6 +99,7 @@ func TestPlatformAiSettingsAuthorizationAndNoSecretLeakage(t *testing.T) {
 
 	foundGemini := false
 	foundXai := false
+	foundOllama := false
 	for _, raw := range textProviders {
 		item := raw.(map[string]any)
 		switch item["id"] {
@@ -112,10 +113,15 @@ func TestPlatformAiSettingsAuthorizationAndNoSecretLeakage(t *testing.T) {
 			if item["configured"] != false || item["envKeyName"] != "XAI_API_KEY" {
 				t.Fatalf("unexpected xai status: %#v", item)
 			}
+		case "ollama":
+			foundOllama = true
+			if item["configured"] != true || item["envKeyName"] != "OLLAMA_URL" {
+				t.Fatalf("expected default localhost ollama to be probeable, got %#v", item)
+			}
 		}
 	}
-	if !foundGemini || !foundXai {
-		t.Fatalf("expected gemini and xai in textProviders catalog")
+	if !foundGemini || !foundXai || !foundOllama {
+		t.Fatalf("expected gemini, xai, and ollama in textProviders catalog")
 	}
 }
 
@@ -154,6 +160,12 @@ func TestPlatformAiSettingsTestProbeContractsAndZeroUsageEvents(t *testing.T) {
 	}
 	if tok, _ := textData["verificationToken"].(string); tok == "" {
 		t.Fatalf("expected verificationToken, got %#v", textData)
+	}
+	if exp, _ := textData["verificationExpiresAt"].(string); exp == "" {
+		t.Fatalf("expected verificationExpiresAt, got %#v", textData)
+	}
+	if ttl, _ := textData["verificationTtlSeconds"].(float64); ttl <= 0 {
+		t.Fatalf("expected positive verificationTtlSeconds, got %#v", textData)
 	}
 	if textData["sample"] != "OK" {
 		t.Fatalf("expected sample OK, got %#v", textData["sample"])

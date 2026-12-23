@@ -26,7 +26,9 @@ const (
 	platformAISettingsKey      = "default"
 	platformAISettingsCacheKey = "platform:ai_settings:default:v1"
 	platformAISettingsCacheTTL = 60 * time.Second
-	verificationTokenTTL       = 15 * time.Minute
+
+	// ModelVerificationTokenTTL defines how long a live connectivity probe proof remains valid.
+	ModelVerificationTokenTTL = 15 * time.Minute
 )
 
 var modelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
@@ -305,7 +307,7 @@ func ProviderConfigStatus(ctx context.Context, provider string) (configured bool
 		return strings.TrimSpace(cfg.TypeSafe.APIKey) != "", "TYPESAFE_API_KEY"
 	case "ollama":
 		base := strings.TrimRight(strings.TrimSpace(cfg.Ollama.BaseURL), "/")
-		return strings.TrimSpace(cfg.Ollama.APIKey) != "" || (base != "" && base != "http://localhost:11434/v1"), "OLLAMA_URL"
+		return strings.TrimSpace(cfg.Ollama.APIKey) != "" || base != "", "OLLAMA_URL"
 	default:
 		return false, ""
 	}
@@ -675,7 +677,7 @@ func SealModelVerificationToken(ctx context.Context, actorID int64, target, prov
 		Target:    strings.ToLower(strings.TrimSpace(target)),
 		Provider:  strings.ToLower(strings.TrimSpace(provider)),
 		Model:     strings.TrimSpace(modelID),
-		ExpiresAt: now.UTC().Add(verificationTokenTTL).Unix(),
+		ExpiresAt: now.UTC().Add(ModelVerificationTokenTTL).Unix(),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
