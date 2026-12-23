@@ -16,6 +16,7 @@ import (
 	"go.laravel.com/model"
 	"go.laravel.com/pagination"
 
+	aiactions "app/actions/ai"
 	"app/enums"
 	"app/models"
 	"app/services"
@@ -213,6 +214,7 @@ type aiUsageAnalyticsPayload struct {
 	RecentCalls   *pagination.Paginator[aiRecentCall] `json:"recentCalls"`
 	FilterOptions map[string]any                      `json:"filterOptions"`
 	Catalog       map[string]any                      `json:"catalog"`
+	Prices        []models.AiModelPrice               `json:"-"`
 }
 
 func normalizeAIUsageFilters(raw aiUsageFiltersQuery) aiUsageFilters {
@@ -374,7 +376,7 @@ func buildAIUsageAnalytics(ctx context.Context, page pagination.Page, raw aiUsag
 		return aiUsageAnalyticsPayload{}, err
 	}
 
-	aiCfg := services.From(ctx).AIConfig
+	aiCfg := aiactions.ResolveAIConfig(ctx)
 	assistantModel := cmp.Or(aiCfg.AssistantModel, "gemini-4-hydrogen")
 	assistantFastModel := cmp.Or(aiCfg.AssistantFastModel, "gemini-3.8-flash")
 	classificationModel := cmp.Or(aiCfg.ClassificationModel, "gemini-decision-1")
@@ -417,6 +419,7 @@ func buildAIUsageAnalytics(ctx context.Context, page pagination.Page, raw aiUsag
 				"summary":        summaryModel,
 			},
 		},
+		Prices: prices,
 	}, nil
 }
 

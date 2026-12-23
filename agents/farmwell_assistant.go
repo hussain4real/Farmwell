@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/date"
 	"go.laravel.com/model"
 
+	aiactions "app/actions/ai"
 	"app/actions/finance"
 	"app/actions/teams"
 	"app/agents/tools"
@@ -98,6 +99,10 @@ func FarmwellAssistant(
 		CacheInstructions(true).
 		CacheToolDefinitions(true).
 		RepairUnknownTools(true)
+
+	if p := strings.TrimSpace(aiactions.ResolveAIConfig(ctx).DefaultProvider); p != "" {
+		def = def.Provider(ai.Provider(p))
+	}
 
 	if opts.Routing != nil && opts.Routing.Model != nil && strings.TrimSpace(*opts.Routing.Model) != "" {
 		def = def.Model(ai.ModelID(strings.TrimSpace(*opts.Routing.Model)))

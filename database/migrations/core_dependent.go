@@ -12,6 +12,7 @@ var CoreDependentMigrations = []db.Migration{
 	{Name: "2026_11_01_000001_create_whatsapp_intakes_table", Run: createWhatsappIntakesTable},
 	{Name: "2026_11_01_000002_create_ai_summaries_table", Run: createAiSummariesTable},
 	{Name: "2026_11_01_000003_create_report_artifacts_table", Run: createReportArtifactsTable},
+	{Name: "2026_12_23_000001_create_platform_ai_settings_table", Run: createPlatformAiSettingsTable},
 }
 
 func createWhatsappIntakesTable(ctx context.Context) error {
@@ -95,5 +96,21 @@ func createReportArtifactsTable(ctx context.Context) error {
 
 		table.Index("investor_agreement_id", "generated_by_id", "id")
 		table.Index("team_id", "generated_by_id", "type", "id").Name("report_artifacts_generator_index")
+	})
+}
+
+func createPlatformAiSettingsTable(ctx context.Context) error {
+	return schema.Create(ctx, "platform_ai_settings", func(table *schema.Blueprint) {
+		table.ID()
+		table.String("setting_key").Length(64).Unique()
+		table.String("default_provider").Length(64).Nullable()
+		table.String("assistant_model").Length(128).Nullable()
+		table.String("assistant_fast_model").Length(128).Nullable()
+		table.String("summary_model").Length(128).Nullable()
+		table.Boolean("classification_enabled").Nullable()
+		table.String("classification_provider").Length(64).Nullable()
+		table.String("classification_model").Length(128).Nullable()
+		table.ForeignID("updated_by_id").Nullable().References("users").NullOnDelete()
+		table.Timestamps()
 	})
 }

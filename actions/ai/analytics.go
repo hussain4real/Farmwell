@@ -215,23 +215,22 @@ func BuildAiUsageAnalytics(ctx context.Context, raw UsageFilters, page int) (map
 		return nil, err
 	}
 
+	cfg := ResolveAIConfig(ctx)
 	assistantModel := "gemini-4-hydrogen"
 	assistantFastModel := "gemini-3.8-flash"
 	classificationModel := "gemini-decision-1"
 	summaryModel := "gemini-4-hydrogen"
-	if svc := services.From(ctx); svc != nil {
-		if svc.AIConfig.AssistantModel != "" {
-			assistantModel = svc.AIConfig.AssistantModel
-		}
-		if svc.AIConfig.AssistantFastModel != "" {
-			assistantFastModel = svc.AIConfig.AssistantFastModel
-		}
-		if svc.AIConfig.ClassificationModel != "" {
-			classificationModel = svc.AIConfig.ClassificationModel
-		}
-		if svc.AIConfig.SummaryModel != "" {
-			summaryModel = svc.AIConfig.SummaryModel
-		}
+	if cfg.AssistantModel != "" {
+		assistantModel = cfg.AssistantModel
+	}
+	if cfg.AssistantFastModel != "" {
+		assistantFastModel = cfg.AssistantFastModel
+	}
+	if cfg.ClassificationModel != "" {
+		classificationModel = cfg.ClassificationModel
+	}
+	if cfg.SummaryModel != "" {
+		summaryModel = cfg.SummaryModel
 	}
 
 	var lastSyncedStr *string

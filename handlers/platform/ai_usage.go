@@ -81,6 +81,7 @@ func AiUsageIndex(r *web.Request) *web.Response {
 		"recentCalls":   payload.RecentCalls,
 		"filterOptions": payload.FilterOptions,
 		"catalog":       payload.Catalog,
+		"aiSettings":    buildAISettingsProp(r, payload.Prices),
 	})
 }
 
