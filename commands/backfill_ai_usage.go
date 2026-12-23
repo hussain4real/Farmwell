@@ -13,6 +13,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/model"
 
+	aiactions "app/actions/ai"
 	"app/enums"
 	"app/models"
 	"app/services"
@@ -57,9 +58,9 @@ type storedConversationMessage struct {
 // BackfillAiUsageEvents mirrors App\Actions\Ai\BackfillAiUsageEvents against agent_conversation_messages.
 func BackfillAiUsageEvents(ctx context.Context) (BackfillResult, error) {
 	result := BackfillResult{}
-	svc := services.From(ctx)
-	defaultProvider := cmp.Or(svc.AIConfig.DefaultProvider, "openai")
-	defaultModel := cmp.Or(svc.AIConfig.AssistantModel, "unknown")
+	aiCfg := aiactions.ResolveAIConfig(ctx)
+	defaultProvider := cmp.Or(aiCfg.DefaultProvider, "openai")
+	defaultModel := cmp.Or(aiCfg.AssistantModel, "unknown")
 
 	sessions, err := model.Query[models.WhatsappAssistantSession]().
 		WhereNotNull("conversation_id").

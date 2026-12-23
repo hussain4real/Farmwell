@@ -180,6 +180,11 @@ export const routes = {
             syncPricing: () => '/platform/ai-usage/sync-pricing',
             backfill: () => '/platform/ai-usage/backfill',
         },
+        aiSettings: {
+            test: () => '/platform/ai-settings/test',
+            update: () => '/platform/ai-settings',
+            reset: () => '/platform/ai-settings',
+        },
         access: {
             store: () => '/platform/access',
             destroy: () => '/platform/access',

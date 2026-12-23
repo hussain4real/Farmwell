@@ -8,6 +8,7 @@ import {
     Download,
     History,
     RefreshCw,
+    SlidersHorizontal,
     Sparkles,
     Users,
     Zap,
@@ -16,10 +17,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { Pagination } from '@/components/common/Pagination';
 import type { AiDailyUsagePoint } from '@/components/platform/AiDailyUsageChart';
 import { AiDailyUsageChart } from '@/components/platform/AiDailyUsageChart';
+import { AiProviderSettingsCard } from '@/components/platform/AiProviderSettingsCard';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import type { AiSettingsPayload } from '@/lib/aiProviderSettings';
 import {
     formatDurationMs,
     formatRatePerMillion,
@@ -197,6 +200,7 @@ type AiUsageProps = {
             summary: string;
         };
     };
+    aiSettings: AiSettingsPayload;
 };
 
 function statusBadgeVariant(
@@ -229,6 +233,7 @@ export default function PlatformAiUsage({
     recentCalls,
     filterOptions,
     catalog,
+    aiSettings,
 }: AiUsageProps) {
     const [syncing, setSyncing] = useState(false);
     const [backfilling, setBackfilling] = useState(false);
@@ -388,13 +393,24 @@ export default function PlatformAiUsage({
                             Token volume, spend, latency, and routing across
                             Farmwell Assistant and classifiers. Active model:{' '}
                             <strong className="font-medium text-white">
-                                {catalog.activeModels.assistant}
+                                {aiSettings.effective.defaultProvider} /{' '}
+                                {aiSettings.effective.assistantModel}
                             </strong>{' '}
                             ({lastSyncedText}).
                         </p>
                     </div>
 
                     <div className="flex flex-wrap gap-2">
+                        <Button asChild variant="secondary" size="sm">
+                            <a href="#ai-provider-settings">
+                                <SlidersHorizontal
+                                    className="mr-1.5 size-3.5"
+                                    aria-hidden="true"
+                                />
+                                Configure Models
+                            </a>
+                        </Button>
+
                         <Button
                             type="button"
                             variant="secondary"
@@ -471,6 +487,8 @@ export default function PlatformAiUsage({
                     </AlertDescription>
                 </Alert>
             )}
+
+            <AiProviderSettingsCard aiSettings={aiSettings} />
 
             <section
                 aria-label="Analytics filters"

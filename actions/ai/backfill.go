@@ -66,13 +66,12 @@ func BackfillAiUsageEvents(ctx context.Context) (BackfillResult, error) {
 
 	defaultProvider := "gemini"
 	defaultModel := "unknown"
-	if svc := services.From(ctx); svc != nil {
-		if strings.TrimSpace(svc.AIConfig.DefaultProvider) != "" {
-			defaultProvider = strings.TrimSpace(svc.AIConfig.DefaultProvider)
-		}
-		if strings.TrimSpace(svc.AIConfig.AssistantModel) != "" {
-			defaultModel = strings.TrimSpace(svc.AIConfig.AssistantModel)
-		}
+	cfg := ResolveAIConfig(ctx)
+	if strings.TrimSpace(cfg.DefaultProvider) != "" {
+		defaultProvider = strings.TrimSpace(cfg.DefaultProvider)
+	}
+	if strings.TrimSpace(cfg.AssistantModel) != "" {
+		defaultModel = strings.TrimSpace(cfg.AssistantModel)
 	}
 
 	lastID := ""
