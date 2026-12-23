@@ -776,6 +776,7 @@ func (j ProcessWhatsappAssistantMessage) handleApprovalReply(
 	}
 
 	resp, err := def.Resume(ai.ConversationID(targetCtx.conversationID), targetCtx.decisions, assistant.OwnerForMembership(targetCtx.membership)).
+		Provider(assistant.AssistantProvider(turnCtx)).
 		Model(assistant.AssistantModel(turnCtx)).
 		Timeout(65 * time.Second).
 		Run(turnCtx)
@@ -1056,6 +1057,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	convID := ai.ConversationID(convIDStr)
 
 	pending := def.Prompt(text).
+		Provider(assistant.AssistantProvider(turnCtx)).
 		Model(selectedModel).
 		Timeout(65*time.Second).
 		Conversation(convID, assistant.OwnerForMembership(membership))

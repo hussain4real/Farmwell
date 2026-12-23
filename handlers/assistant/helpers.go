@@ -22,13 +22,13 @@ import (
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
 
+	aiactions "app/actions/ai"
 	"app/actions/teams"
 	"app/agents/tools"
 	"app/enums"
 	"app/middleware"
 	"app/models"
 	"app/policies"
-	"app/services"
 )
 
 const (
@@ -66,12 +66,18 @@ func OwnerForMembership(membership models.Membership) ai.Owner {
 	return tools.ConversationOwnerForMembership(membership.ID)
 }
 
+// AssistantProvider returns the configured default AI provider target, or zero when unset.
+func AssistantProvider(ctx context.Context) ai.ProviderTarget {
+	if p := strings.TrimSpace(aiactions.ResolveAIConfig(ctx).DefaultProvider); p != "" {
+		return ai.Provider(p)
+	}
+	return ai.ProviderTarget{}
+}
+
 // AssistantModel returns the configured primary assistant model ID or ai.Balanced.
 func AssistantModel(ctx context.Context) ai.Model {
-	if svc := services.From(ctx); svc != nil {
-		if m := strings.TrimSpace(svc.AIConfig.AssistantModel); m != "" {
-			return ai.ModelID(m)
-		}
+	if m := strings.TrimSpace(aiactions.ResolveAIConfig(ctx).AssistantModel); m != "" {
+		return ai.ModelID(m)
 	}
 	return ai.Balanced
 }

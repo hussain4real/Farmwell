@@ -7,10 +7,10 @@ import (
 
 	"go.laravel.com/ai"
 
+	aiactions "app/actions/ai"
 	"app/enums"
 	"app/models"
 	"app/policies"
-	"app/services"
 )
 
 // AssistantRoutingDecision holds the routing outcome from RouteAssistantTurn.
@@ -101,13 +101,12 @@ func RouteAssistantTurn(
 
 	var flagshipModel *string
 	fastModel := (*string)(nil)
-	if svc := services.From(ctx); svc != nil {
-		if m := strings.TrimSpace(svc.AIConfig.AssistantModel); m != "" {
-			flagshipModel = &m
-		}
-		if m := strings.TrimSpace(svc.AIConfig.AssistantFastModel); m != "" {
-			fastModel = &m
-		}
+	cfg := aiactions.ResolveAIConfig(ctx)
+	if m := strings.TrimSpace(cfg.AssistantModel); m != "" {
+		flagshipModel = &m
+	}
+	if m := strings.TrimSpace(cfg.AssistantFastModel); m != "" {
+		fastModel = &m
 	}
 	if fastModel == nil {
 		fastModel = flagshipModel
