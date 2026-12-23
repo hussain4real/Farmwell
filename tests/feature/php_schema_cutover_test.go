@@ -599,18 +599,11 @@ func setupLegacyPHPDatabase(t *testing.T, ctx context.Context) (user models.User
 		t.Fatalf("insert steps-only assistant message: %v", err)
 	}
 
-	// Replace migrations table entries with legacy PHP migration history.
+	// Replace migrations table entries with the complete legacy PHP migration history.
 	if _, err := db.Table("migrations").Delete(ctx); err != nil {
 		t.Fatalf("clear migrations: %v", err)
 	}
-	for _, legacyName := range []string{
-		"0001_01_01_000000_create_users_table",
-		"0001_01_01_000001_create_cache_table",
-		"0001_01_01_000002_create_jobs_table",
-		"2026_05_31_033145_create_permission_tables",
-		"2026_05_31_115345_create_media_table",
-		"2026_07_25_075645_create_agent_conversations_table",
-	} {
+	for _, legacyName := range commands.RequiredLegacyPHPMigrations() {
 		if err := db.Table("migrations").Insert(ctx, db.Values{"migration": legacyName, "batch": 1}); err != nil {
 			t.Fatalf("insert legacy migration %s: %v", legacyName, err)
 		}
@@ -1012,5 +1005,45 @@ func TestPHPSchemaCutoverRejectsPendingApprovals(t *testing.T) {
 	}
 	if err := commands.CheckNativeSchema(ctx); err == nil {
 		t.Fatalf("expected database to remain untouched after malformed approval_state rejection")
+	}
+}
+
+func TestPHPSchemaCutoverRejectsIncompleteLegacySchema(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+
+	setupLegacyPHPDatabase(t, ctx)
+
+	const latestMig = "2026_12_19_121833_add_workspace_conversations_to_whatsapp_assistant_sessions_table"
+
+	// Case A: Missing a required legacy PHP migration row rejects both dry-run and force.
+	if _, err := db.Table("migrations").WhereEq("migration", latestMig).Delete(ctx); err != nil {
+		t.Fatalf("delete latest legacy migration: %v", err)
+	}
+	for _, opts := range []commands.UpgradePHPSchemaOptions{{DryRun: true}, {Force: true}} {
+		_, err := commands.UpgradePHPSchemaToNative(ctx, opts)
+		if err == nil || !strings.Contains(err.Error(), "missing required legacy PHP migration") || !strings.Contains(err.Error(), latestMig) {
+			t.Fatalf("expected missing migration error (opts=%+v), got: %v", opts, err)
+		}
+	}
+	if err := commands.CheckNativeSchema(ctx); err == nil {
+		t.Fatalf("expected database to remain untouched after missing migration rejection")
+	}
+
+	// Case B: Re-insert migration row, drop a required domain table, and verify both dry-run and force fail.
+	if err := db.Table("migrations").Insert(ctx, db.Values{"migration": latestMig, "batch": 1}); err != nil {
+		t.Fatalf("restore latest legacy migration: %v", err)
+	}
+	if err := schema.DropIfExists(ctx, "whatsapp_assistant_link_codes"); err != nil {
+		t.Fatalf("drop whatsapp_assistant_link_codes: %v", err)
+	}
+	for _, opts := range []commands.UpgradePHPSchemaOptions{{DryRun: true}, {Force: true}} {
+		_, err := commands.UpgradePHPSchemaToNative(ctx, opts)
+		if err == nil || !strings.Contains(err.Error(), "missing required legacy table") || !strings.Contains(err.Error(), "whatsapp_assistant_link_codes") {
+			t.Fatalf("expected missing table error (opts=%+v), got: %v", opts, err)
+		}
+	}
+	if err := commands.CheckNativeSchema(ctx); err == nil {
+		t.Fatalf("expected database to remain untouched after missing table rejection")
 	}
 }

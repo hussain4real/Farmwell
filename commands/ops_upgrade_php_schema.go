@@ -204,6 +204,10 @@ func UpgradePHPSchemaToNative(ctx context.Context, opts UpgradePHPSchemaOptions)
 		return UpgradePHPSchemaResult{}, fmt.Errorf("ops:upgrade-php-schema: unrecognized migrations history (neither native Go nor legacy PHP markers found)")
 	}
 
+	if err := validateLegacySchemaCompleteness(ctx, seen); err != nil {
+		return UpgradePHPSchemaResult{}, err
+	}
+
 	if opts.DryRun {
 		return inspectLegacySchema(ctx)
 	}
@@ -1954,4 +1958,217 @@ func hasPendingLegacyApprovalState(rawPtr *string) (bool, error) {
 		return false, fmt.Errorf("pending field must be an array")
 	}
 	return len(pending) > 0, nil
+}
+
+// requiredLegacyPHPMigrations lists every migration from the final PHP Laravel 13 release (8ac9cc7).
+// All must be applied before replacing the migrations table with native Laravel Go markers.
+var requiredLegacyPHPMigrations = []string{
+	"0001_01_01_000000_create_users_table",
+	"0001_01_01_000001_create_cache_table",
+	"0001_01_01_000002_create_jobs_table",
+	"2024_01_01_000000_create_passkeys_table",
+	"2025_08_14_170933_add_two_factor_columns_to_users_table",
+	"2026_01_27_000001_create_teams_table",
+	"2026_01_27_000002_add_current_team_id_to_users_table",
+	"2026_05_31_033145_create_permission_tables",
+	"2026_05_31_033335_create_audit_events_table",
+	"2026_05_31_033335_create_team_settings_table",
+	"2026_05_31_034659_add_teams_fields",
+	"2026_05_31_083028_create_commodities_table",
+	"2026_05_31_083031_create_farms_table",
+	"2026_05_31_083034_create_production_units_table",
+	"2026_05_31_083037_create_production_cycles_table",
+	"2026_05_31_083042_create_production_plan_changes_table",
+	"2026_05_31_083046_create_commodity_production_cycle_table",
+	"2026_05_31_083144_create_production_cycle_production_unit_table",
+	"2026_05_31_115345_create_media_table",
+	"2026_05_31_115521_create_farm_activities_table",
+	"2026_05_31_115524_create_farm_tasks_table",
+	"2026_05_31_115529_create_whatsapp_intakes_table",
+	"2026_06_07_112640_create_expense_categories_table",
+	"2026_06_07_112651_create_budgets_table",
+	"2026_06_07_112652_create_budget_lines_table",
+	"2026_06_07_112653_create_funding_phases_table",
+	"2026_06_07_112654_create_expenses_table",
+	"2026_06_07_112655_create_external_transfers_table",
+	"2026_06_07_112700_create_transfer_reconciliations_table",
+	"2026_06_10_114946_create_investor_agreements_table",
+	"2026_06_10_114947_create_approval_rules_table",
+	"2026_06_10_114948_create_approval_requests_table",
+	"2026_06_10_114949_create_investor_comments_table",
+	"2026_06_10_115009_add_phase_five_investor_fields",
+	"2026_06_11_064232_create_harvest_records_table",
+	"2026_06_11_064233_create_sale_records_table",
+	"2026_06_11_064234_create_distribution_records_table",
+	"2026_07_25_075645_create_agent_conversations_table",
+	"2026_10_01_120000_upgrade_ai_conversation_storage",
+	"2026_11_01_070531_create_ai_summaries_table",
+	"2026_11_01_081801_add_summary_types_to_ai_summaries_table",
+	"2026_11_03_071235_create_report_artifacts_table",
+	"2026_11_03_074312_extend_report_artifacts_for_activity_exports",
+	"2026_11_03_083724_add_generation_status_to_report_artifacts",
+	"2026_11_03_183212_sync_operator_field_work_permissions",
+	"2026_11_06_063941_add_phone_identity_to_users_and_team_invitations",
+	"2026_11_14_131750_add_platform_role_to_users_table",
+	"2026_11_25_000001_add_enterprise_fields_to_units_and_cycles_table",
+	"2026_11_25_000002_create_production_logs_table",
+	"2026_11_25_000003_create_inventory_items_table",
+	"2026_11_25_000004_create_inventory_movements_table",
+	"2026_11_25_000005_create_health_events_table",
+	"2026_11_27_210000_create_ai_usage_analytics_tables",
+	"2026_11_28_145734_add_reminder_sent_at_to_farm_tasks_table",
+	"2026_11_28_145739_create_workspace_notification_tables",
+	"2026_11_28_152506_enable_row_security_for_workspace_notifications",
+	"2026_12_03_120000_create_whatsapp_assistant_tables",
+	"2026_12_04_180528_add_notification_center_and_preferences",
+	"2026_12_06_080824_add_ai_classification_columns",
+	"2026_12_18_125349_reclassify_whatsapp_assistant_ai_usage_events",
+	"2026_12_19_121833_add_workspace_conversations_to_whatsapp_assistant_sessions_table",
+}
+
+// RequiredLegacyPHPMigrations returns a copy of the legacy PHP migrations required before cutover.
+func RequiredLegacyPHPMigrations() []string {
+	return slices.Clone(requiredLegacyPHPMigrations)
+}
+
+var requiredLegacyDomainTables = []string{
+	"users",
+	"password_reset_tokens",
+	"passkeys",
+	"teams",
+	"team_members",
+	"team_invitations",
+	"audit_events",
+	"team_settings",
+	"ai_model_prices",
+	"ai_usage_events",
+	"push_subscriptions",
+	"workspace_notifications",
+	"notification_deliveries",
+	"whatsapp_assistant_sessions",
+	"whatsapp_inbound_events",
+	"whatsapp_assistant_link_codes",
+	"whatsapp_intakes",
+	"ai_summaries",
+	"report_artifacts",
+	"commodities",
+	"farms",
+	"production_units",
+	"production_cycles",
+	"commodity_production_cycle",
+	"production_cycle_production_unit",
+	"production_plan_changes",
+	"production_logs",
+	"farm_activities",
+	"farm_tasks",
+	"inventory_items",
+	"inventory_movements",
+	"health_events",
+	"expense_categories",
+	"budgets",
+	"budget_lines",
+	"funding_phases",
+	"expenses",
+	"external_transfers",
+	"transfer_reconciliations",
+	"investor_agreements",
+	"approval_rules",
+	"approval_requests",
+	"investor_comments",
+	"harvest_records",
+	"sale_records",
+	"distribution_records",
+}
+
+var requiredLegacyDomainColumns = []struct {
+	table  string
+	column string
+}{
+	{table: "users", column: "two_factor_secret"},
+	{table: "users", column: "current_team_id"},
+	{table: "users", column: "phone"},
+	{table: "users", column: "phone_verified_at"},
+	{table: "users", column: "platform_role"},
+	{table: "users", column: "notification_preferences"},
+	{table: "users", column: "notifications_paused_until"},
+	{table: "users", column: "notification_timezone"},
+	{table: "team_invitations", column: "phone"},
+	{table: "production_units", column: "water_source"},
+	{table: "production_units", column: "housing_system"},
+	{table: "production_cycles", column: "enterprise_subtype"},
+	{table: "production_cycles", column: "breed_or_variety"},
+	{table: "production_cycles", column: "initial_stock_count"},
+	{table: "production_cycles", column: "current_stock_count"},
+	{table: "production_cycles", column: "current_growth_stage"},
+	{table: "farm_tasks", column: "reminder_sent_at"},
+	{table: "workspace_notifications", column: "archived_at"},
+	{table: "workspace_notifications", column: "snoozed_until"},
+	{table: "whatsapp_assistant_sessions", column: "workspace_conversations"},
+	{table: "whatsapp_intakes", column: "ai_triage"},
+	{table: "ai_summaries", column: "type"},
+	{table: "ai_summaries", column: "source_records"},
+	{table: "ai_summaries", column: "source_snapshot"},
+	{table: "ai_summaries", column: "generation_context"},
+	{table: "ai_summaries", column: "guardrail_report"},
+	{table: "approval_requests", column: "ai_risk_assessment"},
+	{table: "health_events", column: "ai_assessment"},
+	{table: "report_artifacts", column: "filters"},
+	{table: "report_artifacts", column: "status"},
+	{table: "report_artifacts", column: "failure_message"},
+	{table: "report_artifacts", column: "generated_at"},
+}
+
+func validateLegacySchemaCompleteness(ctx context.Context, recordedMigrations []string) error {
+	recordedSet := make(map[string]struct{}, len(recordedMigrations))
+	for _, name := range recordedMigrations {
+		recordedSet[name] = struct{}{}
+	}
+	var missingMigrations []string
+	for _, req := range requiredLegacyPHPMigrations {
+		if _, ok := recordedSet[req]; !ok {
+			missingMigrations = append(missingMigrations, req)
+		}
+	}
+	if len(missingMigrations) > 0 {
+		return fmt.Errorf(
+			"ops:upgrade-php-schema: missing required legacy PHP migration(s) (%s); run `php artisan migrate --force` on the final PHP release before cutover",
+			strings.Join(missingMigrations, ", "),
+		)
+	}
+
+	var missingTables []string
+	for _, tbl := range requiredLegacyDomainTables {
+		exists, err := schema.HasTable(ctx, tbl)
+		if err != nil {
+			return fmt.Errorf("ops:upgrade-php-schema: check table %s: %w", tbl, err)
+		}
+		if !exists {
+			missingTables = append(missingTables, tbl)
+		}
+	}
+	if len(missingTables) > 0 {
+		return fmt.Errorf(
+			"ops:upgrade-php-schema: missing required legacy table(s) (%s); ensure all PHP migrations have completed before cutover",
+			strings.Join(missingTables, ", "),
+		)
+	}
+
+	var missingColumns []string
+	for _, c := range requiredLegacyDomainColumns {
+		exists, err := schema.HasColumn(ctx, c.table, c.column)
+		if err != nil {
+			return fmt.Errorf("ops:upgrade-php-schema: check column %s.%s: %w", c.table, c.column, err)
+		}
+		if !exists {
+			missingColumns = append(missingColumns, c.table+"."+c.column)
+		}
+	}
+	if len(missingColumns) > 0 {
+		return fmt.Errorf(
+			"ops:upgrade-php-schema: missing required legacy column(s) (%s); ensure all PHP migrations have completed before cutover",
+			strings.Join(missingColumns, ", "),
+		)
+	}
+
+	return nil
 }
