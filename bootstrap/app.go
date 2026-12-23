@@ -1,6 +1,8 @@
 package bootstrap
 
 import (
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -198,6 +200,7 @@ func configure(cfg *config.Config, env *config.Env) {
 	if cfg.Database.URL == "" {
 		cfg.Database.URL = env.String("DB_URL")
 	}
+	cfg.Database.URL = applyPostgresSSLConfig(cfg.Database.URL, env)
 	if cfg.Database.Default != "" {
 		if _, exists := cfg.Database.Connections[cfg.Database.Default]; !exists && cfg.Database.URL != "" {
 			switch strings.ToLower(cfg.Database.Default) {
@@ -244,4 +247,57 @@ func configure(cfg *config.Config, env *config.Env) {
 			Root: env.String("FARMWELL_BACKUP_ROOT", "storage/app/backups"),
 		}
 	}
+}
+
+func applyPostgresSSLConfig(rawURL string, env *config.Env) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || env == nil {
+		return rawURL
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") {
+		return rawURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return rawURL
+	}
+
+	q := parsed.Query()
+	changed := false
+
+	if q.Get("sslmode") == "" {
+		if sslMode := strings.TrimSpace(env.String("DB_SSLMODE")); sslMode != "" {
+			q.Set("sslmode", sslMode)
+			changed = true
+		}
+	}
+
+	if q.Get("sslrootcert") == "" {
+		rootCert := strings.TrimSpace(env.String("PGSSLROOTCERT"))
+		if rootCert == "" {
+			rootCert = strings.TrimSpace(env.String("DB_SSLROOTCERT"))
+		}
+		if rootCert == "" {
+			mode := strings.ToLower(q.Get("sslmode"))
+			if mode == "verify-ca" || mode == "verify-full" {
+				for _, candidate := range []string{"/etc/ssl/certs/farmwell-supabase.crt", "certs/supabase-ca.crt"} {
+					if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+						rootCert = candidate
+						break
+					}
+				}
+			}
+		}
+		if rootCert != "" {
+			q.Set("sslrootcert", rootCert)
+			changed = true
+		}
+	}
+
+	if !changed {
+		return rawURL
+	}
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
 }

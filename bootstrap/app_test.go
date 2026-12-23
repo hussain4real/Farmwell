@@ -7,6 +7,7 @@ import (
 	backup "github.com/spatie/laravel-backup-go"
 	pdf "github.com/spatie/laravel-pdf-go"
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 )
 
 func TestConfigurePDF(t *testing.T) {
@@ -110,6 +111,53 @@ func TestDBConnectionNormalization(t *testing.T) {
 		}
 		if err == nil || !strings.Contains(err.Error(), "unknown_conn") {
 			t.Fatalf("expected error naming unknown_conn, got: %v", err)
+		}
+	})
+}
+
+func TestApplyPostgresSSLConfig(t *testing.T) {
+	t.Run("appends DB_SSLMODE without overwriting existing params", func(t *testing.T) {
+		env := config.NewEnv(map[string]string{"DB_SSLMODE": "require"})
+		got := applyPostgresSSLConfig("postgres://user:pass@db.example.com:5432/farmwell?application_name=farmwell", env)
+		if !strings.Contains(got, "sslmode=require") || !strings.Contains(got, "application_name=farmwell") {
+			t.Fatalf("unexpected DSN: %s", got)
+		}
+	})
+
+	t.Run("preserves explicit sslmode in URL", func(t *testing.T) {
+		env := config.NewEnv(map[string]string{"DB_SSLMODE": "disable"})
+		const raw = "postgresql://user:pass@db.example.com:5432/farmwell?sslmode=verify-full&sslrootcert=/custom.crt"
+		got := applyPostgresSSLConfig(raw, env)
+		if got != raw {
+			t.Fatalf("expected existing sslmode and sslrootcert to be preserved verbatim, got: %s", got)
+		}
+	})
+
+	t.Run("applies DB_SSLROOTCERT and PGSSLROOTCERT when sslrootcert is absent", func(t *testing.T) {
+		env := config.NewEnv(map[string]string{
+			"DB_SSLMODE":     "verify-full",
+			"DB_SSLROOTCERT": "/etc/ssl/custom-db.crt",
+		})
+		got := applyPostgresSSLConfig("postgres://user:pass@db.example.com:5432/farmwell", env)
+		if !strings.Contains(got, "sslmode=verify-full") || !strings.Contains(got, "sslrootcert=%2Fetc%2Fssl%2Fcustom-db.crt") {
+			t.Fatalf("unexpected DSN with DB_SSLROOTCERT: %s", got)
+		}
+
+		pgEnv := config.NewEnv(map[string]string{
+			"DB_SSLMODE":    "verify-ca",
+			"PGSSLROOTCERT": "/etc/ssl/pg-root.crt",
+		})
+		gotPG := applyPostgresSSLConfig("postgres://user:pass@db.example.com:5432/farmwell", pgEnv)
+		if !strings.Contains(gotPG, "sslmode=verify-ca") || !strings.Contains(gotPG, "sslrootcert=%2Fetc%2Fssl%2Fpg-root.crt") {
+			t.Fatalf("unexpected DSN with PGSSLROOTCERT: %s", gotPG)
+		}
+	})
+
+	t.Run("leaves sqlite URLs unchanged", func(t *testing.T) {
+		env := config.NewEnv(map[string]string{"DB_SSLMODE": "require"})
+		const raw = "sqlite:storage/database.sqlite"
+		if got := applyPostgresSSLConfig(raw, env); got != raw {
+			t.Fatalf("got %q, want %q", got, raw)
 		}
 	})
 }
