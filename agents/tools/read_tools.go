@@ -32,6 +32,7 @@ func NewGetWorkspaceOverviewTool(tc Context) ai.FunctionTool[GetWorkspaceOvervie
 		func(ctx context.Context, in GetWorkspaceOverviewInput) (string, error) {
 			allowed, err := tc.allows(ctx, "viewFieldWork")
 			if err != nil {
+				tc.logToolError(ctx, "GetWorkspaceOverviewTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -44,6 +45,7 @@ func NewGetWorkspaceOverviewTool(tc Context) ai.FunctionTool[GetWorkspaceOvervie
 			}
 			farms, err := farmQ.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetWorkspaceOverviewTool", "list_farms", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -62,6 +64,7 @@ func NewGetWorkspaceOverviewTool(tc Context) ai.FunctionTool[GetWorkspaceOvervie
 			}
 			cycles, err := cycleQ.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetWorkspaceOverviewTool", "list_cycles", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -74,6 +77,7 @@ func NewGetWorkspaceOverviewTool(tc Context) ai.FunctionTool[GetWorkspaceOvervie
 			}
 			invItems, err := invQ.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetWorkspaceOverviewTool", "list_inventory", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			lowStock := make([]map[string]any, 0)
@@ -108,6 +112,7 @@ func NewGetWorkspaceOverviewTool(tc Context) ai.FunctionTool[GetWorkspaceOvervie
 			}
 			tasks, err := taskQ.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetWorkspaceOverviewTool", "list_tasks", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -186,6 +191,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 		func(ctx context.Context, in GetFinanceSummaryInput) (string, error) {
 			allowed, err := tc.allows(ctx, "viewFinance")
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -197,6 +203,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 
 			currency, err := finance.ResolveTeamFinanceCurrency(ctx, tc.Team)
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "resolve_currency", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -208,6 +215,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 			}
 			allPhases, err := phaseTotalQ.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "list_funding_phase_totals", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			var releasedMinor int64
@@ -224,6 +232,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 			}
 			allExpenses, err := expTotalQ.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "list_expense_totals", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			var spentMinor int64
@@ -236,6 +245,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 				OrderBy("name").
 				Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "list_expense_categories", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -253,6 +263,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 			}
 			recentExpenses, err := recentExpQ.OrderByDesc("incurred_on").OrderByDesc("id").Limit(10).Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "list_recent_expenses", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -269,6 +280,7 @@ func NewGetFinanceSummaryTool(tc Context) ai.FunctionTool[GetFinanceSummaryInput
 			}
 			fundingPhases, err := phaseListQ.OrderByDesc("id").Limit(10).Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetFinanceSummaryTool", "list_funding_phases", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -348,10 +360,12 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 		func(ctx context.Context, in GetInvestorSummaryInput) (string, error) {
 			canManageAll, err := tc.allows(ctx, "viewInvestorAgreements")
 			if err != nil {
+				tc.logToolError(ctx, "GetInvestorSummaryTool", "authorize_agreements", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			isInvestorAllowed, err := tc.allows(ctx, "viewInvestorPortal")
 			if err != nil {
+				tc.logToolError(ctx, "GetInvestorSummaryTool", "authorize_portal", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !canManageAll && !isInvestorAllowed {
@@ -360,6 +374,7 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 
 			role, err := teamRole(ctx, &tc.User, tc.Team.ID)
 			if err != nil {
+				tc.logToolError(ctx, "GetInvestorSummaryTool", "team_role", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			investorOnly := !canManageAll || role == enums.TeamRoleInvestor
@@ -376,6 +391,7 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 			}
 			agreements, err := q.Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "GetInvestorSummaryTool", "list_agreements", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -387,6 +403,7 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 					WhereEq("currency", ag.Currency).
 					Get(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "GetInvestorSummaryTool", "list_funding_phases", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				var releasedMinor int64
@@ -401,6 +418,7 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 					WhereEq("investor_visibility_status", enums.InvestorVisibilityStatusApproved.String()).
 					Get(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "GetInvestorSummaryTool", "list_expenses", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				var spentMinor int64
@@ -413,6 +431,7 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 					WhereEq("investor_agreement_id", ag.ID).
 					Get(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "GetInvestorSummaryTool", "list_distributions", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				var recoveredMinor int64
@@ -426,6 +445,7 @@ func NewGetInvestorSummaryTool(tc Context) ai.FunctionTool[GetInvestorSummaryInp
 					WhereEq("status", enums.ApprovalRequestStatusPending.String()).
 					Count(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "GetInvestorSummaryTool", "count_pending_approvals", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 
@@ -477,10 +497,12 @@ func NewListPendingApprovalsTool(tc Context) ai.FunctionTool[ListPendingApproval
 		func(ctx context.Context, in ListPendingApprovalsInput) (string, error) {
 			canViewWorkspace, err := tc.allows(ctx, "viewApprovalRequests")
 			if err != nil {
+				tc.logToolError(ctx, "ListPendingApprovalsTool", "authorize_workspace", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			canViewPortal, err := tc.allows(ctx, "viewInvestorPortal")
 			if err != nil {
+				tc.logToolError(ctx, "ListPendingApprovalsTool", "authorize_portal", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !canViewWorkspace && !canViewPortal {
@@ -489,6 +511,7 @@ func NewListPendingApprovalsTool(tc Context) ai.FunctionTool[ListPendingApproval
 
 			role, err := teamRole(ctx, &tc.User, tc.Team.ID)
 			if err != nil {
+				tc.logToolError(ctx, "ListPendingApprovalsTool", "team_role", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			investorOnly := !canViewWorkspace || role == enums.TeamRoleInvestor
@@ -507,6 +530,7 @@ func NewListPendingApprovalsTool(tc Context) ai.FunctionTool[ListPendingApproval
 					WhereEq("investor_id", tc.User.ID).
 					Get(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "ListPendingApprovalsTool", "list_agreements", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				if len(ags) == 0 {
@@ -527,6 +551,7 @@ func NewListPendingApprovalsTool(tc Context) ai.FunctionTool[ListPendingApproval
 
 			requests, err := q.OrderByDesc("id").Limit(15).Get(ctx)
 			if err != nil {
+				tc.logToolError(ctx, "ListPendingApprovalsTool", "list_requests", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -547,6 +572,7 @@ func NewListPendingApprovalsTool(tc Context) ai.FunctionTool[ListPendingApproval
 					OrderBy("id").
 					Get(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "ListPendingApprovalsTool", "list_clarification_replies", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				replyRows := make([]map[string]any, 0, len(replies))
