@@ -145,6 +145,9 @@ function createHookRunner(hookFn, options = {}) {
                         effects.push(create);
                     }
                 },
+                useSyncExternalStore(_subscribe, getSnapshot) {
+                    return getSnapshot();
+                },
             };
 
             try {
@@ -297,7 +300,12 @@ test('assistantUi pure helpers compute character counts, scroll proximity, URL s
 
     assert.equal(
         validateApprovalEditField(
-            { path: 'amount', label: 'amount', value: '5000', reference: false },
+            {
+                path: 'amount',
+                label: 'amount',
+                value: '5000',
+                reference: false,
+            },
             '1,250.50',
             false,
         ),
@@ -1149,8 +1157,7 @@ test('useFarmwellAssistant handles pre-conversation abort, awaits mid-stream Tur
         }
 
         if (
-            url ===
-            '/test-farm/assistant/conversations/conv-new-1/suggestions'
+            url === '/test-farm/assistant/conversations/conv-new-1/suggestions'
         ) {
             return new Response(JSON.stringify({ suggestions: [] }), {
                 status: 200,
@@ -1221,7 +1228,10 @@ test('useFarmwellAssistant handles pre-conversation abort, awaits mid-stream Tur
         await Promise.all([staleLoadPromise, followUpPromise]);
 
         hook = runner.render();
-        assert.equal(sentBodies[sentBodies.length - 1].conversation_id, 'conv-new-1');
+        assert.equal(
+            sentBodies[sentBodies.length - 1].conversation_id,
+            'conv-new-1',
+        );
         assert.equal(
             hook.messages.some((m) => m.content === 'STALE OVERWRITE'),
             false,
@@ -1258,7 +1268,8 @@ test('useFarmwellAssistant restores image attachments and preview URLs on pre-co
     let createdCount = 0;
 
     globalThis.document = { cookie: '' };
-    globalThis.URL.createObjectURL = () => `blob:test-preview-${++createdCount}`;
+    globalThis.URL.createObjectURL = () =>
+        `blob:test-preview-${++createdCount}`;
     globalThis.URL.revokeObjectURL = (url) => {
         revokedUrls.push(url);
     };
@@ -1426,7 +1437,8 @@ test('useFarmwellAssistant restores draft and attachments in resolved workspace 
 
     globalThis.window = { sessionStorage: mockSessionStorage };
     globalThis.document = { cookie: '' };
-    globalThis.URL.createObjectURL = () => `blob:resolved-preview-${++createdCount}`;
+    globalThis.URL.createObjectURL = () =>
+        `blob:resolved-preview-${++createdCount}`;
     globalThis.URL.revokeObjectURL = (url) => {
         revokedUrls.push(url);
     };
@@ -1575,7 +1587,10 @@ test('Batch 2 pure helpers group conversations by local date buckets, filter que
         ['2'],
     );
 
-    assert.equal(normalizeConversationTitle('  Hello\n\t  world  '), 'Hello world');
+    assert.equal(
+        normalizeConversationTitle('  Hello\n\t  world  '),
+        'Hello world',
+    );
 
     assert.equal(isImeComposingKeyEvent({ isComposing: true }), true);
     assert.equal(
@@ -1587,7 +1602,10 @@ test('Batch 2 pure helpers group conversations by local date buckets, filter que
         isImeComposingKeyEvent({ nativeEvent: { keyCode: 229 } }),
         true,
     );
-    assert.equal(isImeComposingKeyEvent({ isComposing: false, keyCode: 13 }), false);
+    assert.equal(
+        isImeComposingKeyEvent({ isComposing: false, keyCode: 13 }),
+        false,
+    );
 });
 
 test('AssistantConversationList and AssistantMessageList render Batch 2 sidebar polish and unified branding', async () => {
@@ -1839,8 +1857,7 @@ test('useFarmwellAssistant supports pagination merging, rename responses, local 
                 JSON.stringify({
                     conversations: historyList,
                     hasMoreConversations: historyHasMore,
-                    activeConversationId:
-                        url.includes('c3') ? 'c3' : 'c1',
+                    activeConversationId: url.includes('c3') ? 'c3' : 'c1',
                     messages: [],
                     pendingApprovals: [],
                     followUpSuggestions: [],
@@ -2055,7 +2072,10 @@ test('useFarmwellAssistant supports pagination merging, rename responses, local 
         assert.equal(hook.searchingConversations, false);
 
         // 7. renameConversation updates title on 200, surfaces 422 error, and removes on 404.
-        const okResult = await hook.renameConversation('c1', '  Renamed   Alpha ');
+        const okResult = await hook.renameConversation(
+            'c1',
+            '  Renamed   Alpha ',
+        );
         hook = runner.render();
         assert.equal(okResult.ok, true);
         assert.equal(
@@ -3652,7 +3672,9 @@ test('AssistantMessageContent and AssistantInlineTokens render internal links, t
     assert.match(html, /tabindex="0"/);
 
     // Table column 0 internal link rendered without target="_blank".
-    const cycleLinkMatch = html.match(/<a[^>]*href="\/test-farm\/cycles\/1"[^>]*>/);
+    const cycleLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/cycles\/1"[^>]*>/,
+    );
     assert.ok(cycleLinkMatch, 'expected column-0 internal link to render');
     assert.doesNotMatch(cycleLinkMatch[0], /target="_blank"/);
 
@@ -3833,7 +3855,9 @@ test('AssistantLauncher renders closed quick drawer trigger and respects eligibi
         /data-testid="assistant-quick-drawer"/,
     );
 
-    const assistantPage = await renderLauncher({ component: 'assistant/Index' });
+    const assistantPage = await renderLauncher({
+        component: 'assistant/Index',
+    });
     assert.doesNotMatch(
         assistantPage.body,
         /data-testid="open-farmwell-assistant"/,
@@ -3863,5 +3887,339 @@ test('AssistantLauncher renders closed quick drawer trigger and respects eligibi
     );
 });
 
+test('useVoiceDictation aborts and invalidates active recognition on unmount and when disabled', async () => {
+    const { useVoiceDictation } = await server.ssrLoadModule(
+        '/resources/js/hooks/useVoiceDictation.ts',
+    );
 
+    const instances = [];
 
+    class FakeSpeechRecognition {
+        constructor() {
+            this.lang = '';
+            this.interimResults = false;
+            this.continuous = false;
+            this.onresult = null;
+            this.onerror = null;
+            this.onend = null;
+            this.aborted = false;
+            this.stopped = false;
+            instances.push(this);
+        }
+
+        start() {}
+
+        stop() {
+            this.stopped = true;
+        }
+
+        abort() {
+            this.aborted = true;
+        }
+    }
+
+    const origWindow = globalThis.window;
+    globalThis.window = { SpeechRecognition: FakeSpeechRecognition };
+
+    try {
+        const transcripts = [];
+        const runner = createHookRunner((opts) => useVoiceDictation(opts), {
+            trackEffectDeps: true,
+        });
+
+        let hook = runner.render({
+            value: 'Farm A draft',
+            disabled: false,
+            onTranscript: (next) => transcripts.push(next),
+        });
+        runner.flushEffects();
+        assert.equal(hook.isSupported, true);
+
+        hook.start();
+        hook = runner.render({
+            value: 'Farm A draft',
+            disabled: false,
+            onTranscript: (next) => transcripts.push(next),
+        });
+        runner.flushEffects();
+        assert.equal(hook.isListening, true);
+        assert.equal(instances.length, 1);
+
+        const firstRecognition = instances[0];
+        const savedFirstOnResult = firstRecognition.onresult;
+        assert.equal(typeof savedFirstOnResult, 'function');
+
+        savedFirstOnResult({
+            results: [[{ transcript: 'feed cost' }]],
+        });
+        assert.deepEqual(transcripts, ['Farm A draft feed cost']);
+
+        // Unmount (e.g. composer remounts on workspace switch): detaches handlers and aborts.
+        runner.unmount();
+        assert.equal(firstRecognition.aborted, true);
+        assert.equal(firstRecognition.onresult, null);
+        assert.equal(firstRecognition.onerror, null);
+        assert.equal(firstRecognition.onend, null);
+
+        // Even invoking a retained onresult reference after unmount must not overwrite the draft.
+        savedFirstOnResult({
+            results: [[{ transcript: 'stale farm A text' }]],
+        });
+        assert.deepEqual(transcripts, ['Farm A draft feed cost']);
+
+        // Toggling disabled=true while listening detaches onresult/onerror, aborts, ignores late results, and clears listening on onend.
+        const disabledTranscripts = [];
+        const runner2 = createHookRunner((opts) => useVoiceDictation(opts), {
+            trackEffectDeps: true,
+        });
+        let hook2 = runner2.render({
+            value: 'Current draft',
+            disabled: false,
+            onTranscript: (next) => disabledTranscripts.push(next),
+        });
+        runner2.flushEffects();
+        hook2.start();
+
+        const secondRecognition = instances[1];
+        const savedSecondOnResult = secondRecognition.onresult;
+        assert.equal(typeof savedSecondOnResult, 'function');
+
+        hook2 = runner2.render({
+            value: 'Current draft',
+            disabled: true,
+            onTranscript: (next) => disabledTranscripts.push(next),
+        });
+        runner2.flushEffects();
+
+        assert.equal(secondRecognition.aborted, true);
+        assert.equal(secondRecognition.onresult, null);
+        assert.equal(secondRecognition.onerror, null);
+        assert.equal(typeof secondRecognition.onend, 'function');
+
+        savedSecondOnResult({
+            results: [[{ transcript: 'late result' }]],
+        });
+        assert.deepEqual(disabledTranscripts, []);
+
+        secondRecognition.onend();
+        hook2 = runner2.render({
+            value: 'Current draft',
+            disabled: true,
+            onTranscript: (next) => disabledTranscripts.push(next),
+        });
+        assert.equal(hook2.isListening, false);
+        runner2.unmount();
+    } finally {
+        globalThis.window = origWindow;
+    }
+});
+
+test('AssistantQuickDrawerBody deduplicates composer file drops and keys AssistantComposer by workspace like AssistantIndex', async () => {
+    const { AssistantQuickDrawerBody } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { default: AssistantIndex } = await server.ssrLoadModule(
+        '/resources/js/pages/assistant/Index.tsx',
+    );
+
+    const findElement = (node, predicate) => {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = findElement(item, predicate);
+
+                if (found) {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (predicate(node)) {
+            return node;
+        }
+
+        return findElement(node.props?.children, predicate);
+    };
+
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Farm Owner' } },
+            platformAccess: null,
+            platformImpersonation: null,
+            currentTeam: {
+                id: 1,
+                name: 'Test Farm',
+                slug: 'test-farm',
+            },
+            currentTeamFeatures: {
+                plan: { allowsAssistant: true },
+            },
+        },
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+        new Response(
+            JSON.stringify({
+                conversations: [],
+                messages: [],
+                pending_approvals: [],
+                starter_prompts: [],
+                workspaces: [
+                    { id: 1, name: 'Test Farm', slug: 'test-farm' },
+                    { id: 2, name: 'North Farm', slug: 'north-farm' },
+                ],
+                has_more: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+    try {
+        const drawerRunner = createHookRunner(
+            () => AssistantQuickDrawerBody({ onClose: () => {} }),
+            { pageValue, collectEffects: true },
+        );
+        let drawerTree = drawerRunner.render();
+
+        const outerDropDiv = findElement(
+            drawerTree,
+            (el) => el.type === 'div' && typeof el.props?.onDrop === 'function',
+        );
+        const drawerComposerEl = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+
+        assert.ok(outerDropDiv, 'expected drawer outer drop container');
+        assert.ok(drawerComposerEl, 'expected drawer AssistantComposer');
+        assert.equal(drawerComposerEl.key, 'test-farm');
+
+        const composerRunner = createHookRunner(
+            (props) => AssistantComposer(props),
+            { pageValue },
+        );
+        const composerForm = composerRunner.render(drawerComposerEl.props);
+        assert.equal(composerForm.type, 'form');
+        assert.equal(typeof composerForm.props?.onDrop, 'function');
+
+        const receiptFile = new globalThis.File(
+            ['png-bytes'],
+            'feed-receipt.png',
+            {
+                type: 'image/png',
+            },
+        );
+        const bubbledDropEvent = {
+            defaultPrevented: false,
+            preventDefault() {
+                this.defaultPrevented = true;
+            },
+            dataTransfer: {
+                types: ['Files'],
+                files: [receiptFile],
+            },
+        };
+
+        // Simulate bubbling from composer <form onDrop> to drawer outer <div onDrop>.
+        composerForm.props.onDrop(bubbledDropEvent);
+        assert.equal(bubbledDropEvent.defaultPrevented, true);
+        outerDropDiv.props.onDrop(bubbledDropEvent);
+
+        drawerTree = drawerRunner.render();
+        const afterBubbledComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.equal(afterBubbledComposer.props.pendingAttachments.length, 1);
+
+        // Fresh drop directly on the drawer outside the composer still adds the file once.
+        const directDropEvent = {
+            defaultPrevented: false,
+            preventDefault() {
+                this.defaultPrevented = true;
+            },
+            dataTransfer: {
+                types: ['Files'],
+                files: [
+                    new globalThis.File(['png-bytes-2'], 'second-receipt.png', {
+                        type: 'image/png',
+                    }),
+                ],
+            },
+        };
+        const latestOuterDropDiv = findElement(
+            drawerTree,
+            (el) => el.type === 'div' && typeof el.props?.onDrop === 'function',
+        );
+        latestOuterDropDiv.props.onDrop(directDropEvent);
+        assert.equal(directDropEvent.defaultPrevented, true);
+
+        drawerTree = drawerRunner.render();
+        const afterDirectComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.equal(afterDirectComposer.props.pendingAttachments.length, 2);
+
+        // Verify workspace switch updates the composer key so React remounts AssistantComposer.
+        const selectEl = findElement(
+            drawerTree,
+            (el) => typeof el.props?.onValueChange === 'function',
+        );
+
+        if (selectEl) {
+            selectEl.props.onValueChange('north-farm');
+            drawerTree = drawerRunner.render();
+            const switchedComposer = findElement(
+                drawerTree,
+                (el) => el.type === AssistantComposer,
+            );
+            assert.equal(switchedComposer.key, 'north-farm');
+        } else {
+            // Workspaces populate after loadHistory resolves; verify AssistantComposer key tracks activeTeam via onSelectClarificationWorkspace.
+            const msgList = findElement(
+                drawerTree,
+                (el) => typeof el.props?.onSwitchWorkspace === 'function',
+            );
+            assert.ok(msgList, 'expected AssistantMessageList in drawer');
+            msgList.props.onSwitchWorkspace({
+                id: 2,
+                name: 'North Farm',
+                slug: 'north-farm',
+            });
+            drawerTree = drawerRunner.render();
+            const switchedComposer = findElement(
+                drawerTree,
+                (el) => el.type === AssistantComposer,
+            );
+            assert.equal(switchedComposer.key, 'north-farm');
+        }
+
+        // Verify AssistantIndex also keys AssistantComposer by active workspace slug.
+        const indexRunner = createHookRunner(
+            () => AssistantIndex({ initialConversationId: null }),
+            { pageValue, collectEffects: true },
+        );
+        const indexTree = indexRunner.render();
+        const indexComposer = findElement(
+            indexTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.ok(indexComposer, 'expected AssistantIndex AssistantComposer');
+        assert.equal(indexComposer.key, 'test-farm');
+
+        drawerRunner.unmount();
+        indexRunner.unmount();
+        composerRunner.unmount();
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});

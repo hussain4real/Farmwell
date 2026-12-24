@@ -97,6 +97,7 @@ export function useVoiceDictation({
     const [error, setError] = useState<string | null>(null);
 
     const valueRef = useRef(value);
+    const disabledRef = useRef(disabled);
     const onTranscriptRef = useRef(onTranscript);
     const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
     const baseTextRef = useRef('');
@@ -104,6 +105,10 @@ export function useVoiceDictation({
     useEffect(() => {
         valueRef.current = value;
     }, [value]);
+
+    useEffect(() => {
+        disabledRef.current = disabled;
+    }, [disabled]);
 
     useEffect(() => {
         onTranscriptRef.current = onTranscript;
@@ -158,7 +163,7 @@ export function useVoiceDictation({
         setIsListening(true);
 
         recognition.onresult = (event) => {
-            if (recognitionRef.current !== recognition) {
+            if (recognitionRef.current !== recognition || disabledRef.current) {
                 return;
             }
 
@@ -231,13 +236,20 @@ export function useVoiceDictation({
     }, []);
 
     useEffect(() => {
-        if (!disabled || !recognitionRef.current) {
+        const recognition = recognitionRef.current;
+
+        if (!disabled || !recognition) {
             return;
         }
 
+        recognition.onresult = null;
+        recognition.onerror = null;
+
         try {
-            recognitionRef.current.stop();
+            recognition.abort();
         } catch {
+            recognition.onend = null;
+            recognitionRef.current = null;
             // Recognition may already have ended.
         }
     }, [disabled]);

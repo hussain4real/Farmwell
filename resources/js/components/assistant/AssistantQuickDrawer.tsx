@@ -47,7 +47,7 @@ function hasDraggedFiles(event: DragEvent<HTMLElement>): boolean {
     return Array.from(types).includes('Files');
 }
 
-function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
+export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
     const messagesViewportRef = useRef<HTMLDivElement | null>(null);
     const loadedSlugRef = useRef<string | null>(null);
     const isPinnedToBottomRef = useRef(true);
@@ -210,7 +210,7 @@ function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
         dragDepthRef.current = 0;
         setIsViewportDragging(false);
 
-        if (!hasDraggedFiles(event)) {
+        if (!hasDraggedFiles(event) || event.defaultPrevented) {
             return;
         }
 
@@ -428,6 +428,7 @@ function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
             </div>
 
             <AssistantComposer
+                key={activeTeam?.slug || currentTeamSlug || 'default'}
                 value={promptInput}
                 onChange={setPromptInput}
                 pendingAttachments={pendingAttachments}
