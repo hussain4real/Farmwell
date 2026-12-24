@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAssistantApprovalDecisions } from '@/hooks/useAssistantApprovalDecisions';
 import {
     MAX_ASSISTANT_MESSAGE_LENGTH,
+    assistantDraftAuthScope,
+    clearAssistantDrafts,
     countMessageChars,
     readAssistantDraft,
     writeAssistantDraft,
@@ -214,12 +216,17 @@ export function useFarmwellAssistant(
         !page.props.platformAccess &&
         page.props.currentTeamFeatures?.plan?.allowsAssistant === true,
     );
+    const draftAuthScope = assistantDraftAuthScope({
+        userId: page.props.auth?.user?.id,
+        impersonationId: page.props.platformImpersonation?.id,
+        platformAccessId: page.props.platformAccess?.id,
+    });
 
     const [loadingHistory, setLoadingHistory] = useState(false);
     const [streaming, setStreaming] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [promptInput, setPromptInputState] = useState<string>(() =>
-        readAssistantDraft(currentTeam?.slug),
+        readAssistantDraft(currentTeam?.slug, draftAuthScope),
     );
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [canRetry, setCanRetry] = useState(false);
@@ -387,6 +394,7 @@ export function useFarmwellAssistant(
         page.props.platformAccess?.id ?? '',
     ].join(':');
     const scopeKeyRef = useRef(assistantScopeKey);
+    const draftAuthScopeRef = useRef(draftAuthScope);
 
     useEffect(() => {
         optionsRef.current = options;
@@ -404,9 +412,18 @@ export function useFarmwellAssistant(
         scopeKeyRef.current = assistantScopeKey;
     }, [assistantScopeKey]);
 
+    useEffect(() => {
+        draftAuthScopeRef.current = draftAuthScope;
+        clearAssistantDrafts(draftAuthScope);
+    }, [draftAuthScope]);
+
     const setPromptInput = useCallback((next: string): void => {
         setPromptInputState(next);
-        writeAssistantDraft(activeTeamRef.current?.slug, next);
+        writeAssistantDraft(
+            activeTeamRef.current?.slug,
+            draftAuthScopeRef.current,
+            next,
+        );
     }, []);
 
     const canSend =
@@ -493,6 +510,8 @@ export function useFarmwellAssistant(
         }
 
         prevScopeKeyRef.current = assistantScopeKey;
+        draftAuthScopeRef.current = draftAuthScope;
+        clearAssistantDrafts(draftAuthScope);
         abortActiveStream();
         historyRequestSeqRef.current += 1;
         suggestionsRequestSeqRef.current += 1;
@@ -515,7 +534,9 @@ export function useFarmwellAssistant(
                   slug: currentTeam.slug,
               }
             : null;
-        setPromptInputState(readAssistantDraft(currentTeam?.slug));
+        setPromptInputState(
+            readAssistantDraft(currentTeam?.slug, draftAuthScope),
+        );
         setErrorMessageSync(null);
         clearPendingAttachments();
         revokeOptimisticPreviewUrls();
@@ -525,6 +546,7 @@ export function useFarmwellAssistant(
         assistantScopeKey,
         clearPendingAttachments,
         currentTeam,
+        draftAuthScope,
         revokeOptimisticPreviewUrls,
         setActiveConversationIdSync,
         setErrorMessageSync,
@@ -1407,6 +1429,7 @@ export function useFarmwellAssistant(
             } = {},
         ): Promise<void> => {
             const slug = activeTeamRef.current?.slug;
+            const authScope = draftAuthScopeRef.current;
             const text = (overridePrompt ?? promptInput).trim();
             const retryItems =
                 sendOptions.retryFiles && sendOptions.retryFiles.length > 0
@@ -1436,7 +1459,7 @@ export function useFarmwellAssistant(
 
             if (!overridePrompt && !retryItems) {
                 setPromptInputState('');
-                writeAssistantDraft(slug, '');
+                writeAssistantDraft(slug, authScope, '');
                 setPendingAttachmentsSync([]);
             }
 
@@ -1612,7 +1635,11 @@ export function useFarmwellAssistant(
                                 snapshot.prompt
                             ) {
                                 setPromptInputState(snapshot.prompt);
-                                writeAssistantDraft(slug, snapshot.prompt);
+                                writeAssistantDraft(
+                                    slug,
+                                    authScope,
+                                    snapshot.prompt,
+                                );
                             }
 
                             if (filesToSend.length > 0) {
@@ -1727,7 +1754,9 @@ export function useFarmwellAssistant(
             setPendingApprovalsSync([]);
             setFollowUpSuggestionsSync([]);
             setErrorMessageSync(null);
-            setPromptInputState(readAssistantDraft(target.slug));
+            setPromptInputState(
+                readAssistantDraft(target.slug, draftAuthScopeRef.current),
+            );
 
             if (switchOptions.rerunPrompt) {
                 await sendPrompt(switchOptions.rerunPrompt, {

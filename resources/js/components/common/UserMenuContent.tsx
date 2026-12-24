@@ -6,6 +6,7 @@ import {
     DropdownMenuLabel,
     DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
+import { clearAssistantDrafts } from '@/lib/assistantUi';
 import { routes } from '@/routes';
 import type { User } from '@/types';
 import { UserInfo } from './UserInfo';
@@ -17,6 +18,7 @@ export type UserMenuContentProps = {
 
 export function UserMenuContent({ user, onSelect }: UserMenuContentProps) {
     const handleLogout = () => {
+        clearAssistantDrafts();
         onSelect?.();
         router.flushAll();
     };

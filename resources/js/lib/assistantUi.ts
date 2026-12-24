@@ -104,14 +104,47 @@ export function buildConversationPageUrl(
     }
 }
 
-export function assistantDraftStorageKey(teamSlug: string): string {
-    return `farmwell:assistant:draft:${teamSlug}`;
+const ASSISTANT_DRAFT_STORAGE_PREFIX = 'farmwell:assistant:draft:';
+const ASSISTANT_DRAFT_STORAGE_VERSION = 'v2';
+
+export type AssistantDraftAuthIdentity = {
+    userId?: number | string | null;
+    impersonationId?: string | null;
+    platformAccessId?: string | null;
+};
+
+export function assistantDraftAuthScope(
+    auth: AssistantDraftAuthIdentity | null | undefined,
+): string | null {
+    if (auth?.userId === null || auth?.userId === undefined) {
+        return null;
+    }
+
+    const userId = String(auth.userId).trim();
+
+    if (!userId) {
+        return null;
+    }
+
+    return [
+        encodeURIComponent(userId),
+        encodeURIComponent(auth.impersonationId ?? ''),
+        encodeURIComponent(auth.platformAccessId ?? ''),
+    ].join(':');
+}
+
+export function assistantDraftStorageKey(
+    teamSlug: string,
+    authScope: string,
+): string {
+    return `${ASSISTANT_DRAFT_STORAGE_PREFIX}${ASSISTANT_DRAFT_STORAGE_VERSION}:${authScope}:${teamSlug}`;
 }
 
 export function readAssistantDraft(
     teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
 ): string {
-    if (!teamSlug || typeof window === 'undefined') {
+    if (!teamSlug || !authScope || typeof window === 'undefined') {
         return '';
     }
 
@@ -122,7 +155,9 @@ export function readAssistantDraft(
             return '';
         }
 
-        return storage.getItem(assistantDraftStorageKey(teamSlug)) ?? '';
+        return (
+            storage.getItem(assistantDraftStorageKey(teamSlug, authScope)) ?? ''
+        );
     } catch {
         return '';
     }
@@ -130,9 +165,10 @@ export function readAssistantDraft(
 
 export function writeAssistantDraft(
     teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
     value: string,
 ): void {
-    if (!teamSlug || typeof window === 'undefined') {
+    if (!teamSlug || !authScope || typeof window === 'undefined') {
         return;
     }
 
@@ -143,7 +179,7 @@ export function writeAssistantDraft(
             return;
         }
 
-        const key = assistantDraftStorageKey(teamSlug);
+        const key = assistantDraftStorageKey(teamSlug, authScope);
 
         if (value) {
             storage.setItem(key, value);
@@ -152,6 +188,45 @@ export function writeAssistantDraft(
         }
     } catch {
         // Ignore storage quota or privacy-mode errors
+    }
+}
+
+export function clearAssistantDrafts(keepAuthScope?: string | null): void {
+    if (typeof window === 'undefined') {
+        return;
+    }
+
+    try {
+        const storage = window.sessionStorage;
+
+        if (!storage) {
+            return;
+        }
+
+        const keepPrefix = keepAuthScope
+            ? `${ASSISTANT_DRAFT_STORAGE_PREFIX}${ASSISTANT_DRAFT_STORAGE_VERSION}:${keepAuthScope}:`
+            : null;
+        const keysToRemove: string[] = [];
+
+        for (let i = 0; i < storage.length; i += 1) {
+            const key = storage.key(i);
+
+            if (!key || !key.startsWith(ASSISTANT_DRAFT_STORAGE_PREFIX)) {
+                continue;
+            }
+
+            if (keepPrefix && key.startsWith(keepPrefix)) {
+                continue;
+            }
+
+            keysToRemove.push(key);
+        }
+
+        for (const key of keysToRemove) {
+            storage.removeItem(key);
+        }
+    } catch {
+        // Ignore storage access errors in privacy mode
     }
 }
 

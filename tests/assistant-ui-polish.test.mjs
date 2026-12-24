@@ -9,7 +9,9 @@ import { createServer } from 'vite';
 import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
 import {
     MAX_ASSISTANT_MESSAGE_LENGTH,
+    assistantDraftAuthScope,
     buildConversationPageUrl,
+    clearAssistantDrafts,
     countMessageChars,
     isDateField,
     isNumericField,
@@ -648,7 +650,7 @@ test('AssistantComposer, AssistantMessageList, and AssistantApprovalCard render 
     assert.match(declinedCardHtml, /Change choice/);
 });
 
-test('readAssistantDraft and writeAssistantDraft catch SecurityError from sessionStorage getter', () => {
+test('readAssistantDraft, writeAssistantDraft, and clearAssistantDrafts catch SecurityError from sessionStorage getter', () => {
     const origWindow = globalThis.window;
     const blockedWindow = {};
     Object.defineProperty(blockedWindow, 'sessionStorage', {
@@ -662,8 +664,172 @@ test('readAssistantDraft and writeAssistantDraft catch SecurityError from sessio
     globalThis.window = blockedWindow;
 
     try {
-        assert.equal(readAssistantDraft('test-farm'), '');
-        assert.doesNotThrow(() => writeAssistantDraft('test-farm', 'draft'));
+        assert.equal(readAssistantDraft('test-farm', '1::'), '');
+        assert.doesNotThrow(() =>
+            writeAssistantDraft('test-farm', '1::', 'draft'),
+        );
+        assert.doesNotThrow(() => clearAssistantDrafts());
+        assert.doesNotThrow(() => clearAssistantDrafts('1::'));
+    } finally {
+        globalThis.window = origWindow;
+    }
+});
+
+test('assistant drafts are isolated by authenticated identity and pruned at auth boundaries', async () => {
+    assert.equal(assistantDraftAuthScope(null), null);
+    assert.equal(assistantDraftAuthScope({}), null);
+    assert.equal(assistantDraftAuthScope({ userId: null }), null);
+    assert.equal(assistantDraftAuthScope({ userId: undefined }), null);
+    assert.equal(assistantDraftAuthScope({ userId: '   ' }), null);
+
+    const userAScope = assistantDraftAuthScope({ userId: 1 });
+    const userBScope = assistantDraftAuthScope({ userId: 2 });
+    const impScope = assistantDraftAuthScope({
+        userId: 1,
+        impersonationId: 'imp-1',
+    });
+    const platformScope = assistantDraftAuthScope({
+        userId: 1,
+        platformAccessId: 'pa-1',
+    });
+
+    assert.equal(userAScope, '1::');
+    assert.equal(userBScope, '2::');
+    assert.equal(impScope, '1:imp-1:');
+    assert.equal(platformScope, '1::pa-1');
+    assert.notEqual(userAScope, userBScope);
+    assert.notEqual(userAScope, impScope);
+    assert.notEqual(userAScope, platformScope);
+
+    const store = new Map();
+    const mockSessionStorage = {
+        get length() {
+            return store.size;
+        },
+        key(index) {
+            return Array.from(store.keys())[index] ?? null;
+        },
+        getItem(key) {
+            return store.get(key) ?? null;
+        },
+        setItem(key, value) {
+            store.set(key, String(value));
+        },
+        removeItem(key) {
+            store.delete(key);
+        },
+    };
+
+    const origWindow = globalThis.window;
+    globalThis.window = { sessionStorage: mockSessionStorage };
+
+    try {
+        writeAssistantDraft('test-farm', userAScope, 'User A secret draft');
+        writeAssistantDraft('test-farm', userBScope, 'User B draft');
+        writeAssistantDraft('other-farm', userBScope, 'User B other draft');
+        writeAssistantDraft('test-farm', impScope, 'Impersonated draft');
+        writeAssistantDraft('test-farm', null, 'Should not persist');
+        mockSessionStorage.setItem(
+            'farmwell:assistant:draft:test-farm',
+            'Legacy unscoped draft',
+        );
+        mockSessionStorage.setItem('unrelated:key', 'keep-me');
+
+        assert.equal(
+            readAssistantDraft('test-farm', userAScope),
+            'User A secret draft',
+        );
+        assert.equal(
+            readAssistantDraft('test-farm', userBScope),
+            'User B draft',
+        );
+        assert.equal(
+            readAssistantDraft('test-farm', impScope),
+            'Impersonated draft',
+        );
+        assert.equal(readAssistantDraft('test-farm', null), '');
+        assert.equal(store.has('unrelated:key'), true);
+
+        clearAssistantDrafts(userBScope);
+        assert.equal(readAssistantDraft('test-farm', userAScope), '');
+        assert.equal(readAssistantDraft('test-farm', impScope), '');
+        assert.equal(
+            mockSessionStorage.getItem('farmwell:assistant:draft:test-farm'),
+            null,
+        );
+        assert.equal(
+            readAssistantDraft('test-farm', userBScope),
+            'User B draft',
+        );
+        assert.equal(
+            readAssistantDraft('other-farm', userBScope),
+            'User B other draft',
+        );
+        assert.equal(mockSessionStorage.getItem('unrelated:key'), 'keep-me');
+
+        clearAssistantDrafts();
+        assert.equal(readAssistantDraft('test-farm', userBScope), '');
+        assert.equal(readAssistantDraft('other-farm', userBScope), '');
+        assert.equal(mockSessionStorage.getItem('unrelated:key'), 'keep-me');
+
+        // Hook regression: User A writes a draft, then User B mounts on the same workspace in the same tab.
+        const { useFarmwellAssistant } = await server.ssrLoadModule(
+            '/resources/js/hooks/useFarmwellAssistant.ts',
+        );
+        const runnerA = createHookRunner(() => useFarmwellAssistant(), {
+            pageValue: {
+                props: {
+                    auth: { user: { id: 1, name: 'User A' } },
+                    currentTeam: {
+                        id: 1,
+                        name: 'Test Farm',
+                        slug: 'test-farm',
+                    },
+                    currentTeamFeatures: { plan: { allowsAssistant: true } },
+                    platformAccess: null,
+                    platformImpersonation: null,
+                },
+            },
+            collectEffects: true,
+        });
+        let hookA = runnerA.render();
+
+        for (const fn of runnerA.effects) {
+            fn();
+        }
+
+        hookA.setPromptInput('Private owner prompt');
+        hookA = runnerA.render();
+        assert.equal(hookA.promptInput, 'Private owner prompt');
+        assert.equal(
+            readAssistantDraft('test-farm', userAScope),
+            'Private owner prompt',
+        );
+
+        const runnerB = createHookRunner(() => useFarmwellAssistant(), {
+            pageValue: {
+                props: {
+                    auth: { user: { id: 2, name: 'User B' } },
+                    currentTeam: {
+                        id: 1,
+                        name: 'Test Farm',
+                        slug: 'test-farm',
+                    },
+                    currentTeamFeatures: { plan: { allowsAssistant: true } },
+                    platformAccess: null,
+                    platformImpersonation: null,
+                },
+            },
+            collectEffects: true,
+        });
+        const hookB = runnerB.render();
+
+        for (const fn of runnerB.effects) {
+            fn();
+        }
+
+        assert.equal(hookB.promptInput, '');
+        assert.equal(readAssistantDraft('test-farm', userAScope), '');
     } finally {
         globalThis.window = origWindow;
     }
