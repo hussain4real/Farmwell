@@ -8,14 +8,19 @@ import { createServer } from 'vite';
 
 import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
 import {
+    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     buildConversationPageUrl,
     clearAssistantDrafts,
     countMessageChars,
+    filterConversationsByQuery,
+    groupConversationsByDate,
     isDateField,
+    isImeComposingKeyEvent,
     isNumericField,
     isViewportNearBottom,
+    normalizeConversationTitle,
     readAssistantDraft,
     summarizeToolCalls,
     validateApprovalEditField,
@@ -37,13 +42,43 @@ function createHookRunner(hookFn, options = {}) {
     const refs = [];
     const memos = [];
     const effects = [];
+    const effectSlots = [];
+    const pendingEffects = [];
 
     return {
         effects,
+        flushEffects() {
+            while (pendingEffects.length > 0) {
+                const { idx, create } = pendingEffects.shift();
+                const slot = effectSlots[idx];
+
+                if (typeof slot.cleanup === 'function') {
+                    slot.cleanup();
+                    slot.cleanup = undefined;
+                }
+
+                const cleanup = create();
+
+                if (typeof cleanup === 'function') {
+                    slot.cleanup = cleanup;
+                }
+            }
+        },
+        unmount() {
+            pendingEffects.length = 0;
+
+            for (const slot of effectSlots) {
+                if (typeof slot?.cleanup === 'function') {
+                    slot.cleanup();
+                    slot.cleanup = undefined;
+                }
+            }
+        },
         render(...args) {
             let stateIndex = 0;
             let refIndex = 0;
             let memoIndex = 0;
+            let effectIndex = 0;
             const prevDispatcher = internals.H;
             const stateChanges = options.onStateChange;
 
@@ -102,7 +137,26 @@ function createHookRunner(hookFn, options = {}) {
 
                     return memos[idx].value;
                 },
-                useEffect(create) {
+                useEffect(create, deps) {
+                    if (options.trackEffectDeps) {
+                        const idx = effectIndex++;
+                        const previous = effectSlots[idx];
+
+                        if (
+                            !previous ||
+                            !deps ||
+                            !depsEqual(previous.deps, deps)
+                        ) {
+                            effectSlots[idx] = {
+                                deps,
+                                cleanup: previous?.cleanup,
+                            };
+                            pendingEffects.push({ idx, create });
+                        }
+
+                        return;
+                    }
+
                     if (options.collectEffects) {
                         effects.push(create);
                     }
@@ -1452,4 +1506,2003 @@ test('useFarmwellAssistant restores draft and attachments in resolved workspace 
         globalThis.URL.revokeObjectURL = origRevokeObjectURL;
     }
 });
+
+test('Batch 2 pure helpers group conversations by local date buckets, filter queries, normalize titles, and detect IME composition', () => {
+    assert.equal(MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH, 120);
+
+    const now = new Date(2026, 11, 24, 15, 30, 0);
+    const todayEarly = new Date(2026, 11, 24, 0, 1, 0).toISOString();
+    const yesterdayLate = new Date(2026, 11, 23, 23, 59, 0).toISOString();
+    const sixDaysAgo = new Date(2026, 11, 18, 12, 0, 0).toISOString();
+    const eightDaysAgo = new Date(2026, 11, 16, 12, 0, 0).toISOString();
+
+    const groups = groupConversationsByDate(
+        [
+            { id: 'c1', title: 'Feed log', updated_at: todayEarly },
+            { id: 'c2', title: 'Budget review', updated_at: yesterdayLate },
+            { id: 'c3', title: 'Weekly summary', updated_at: sixDaysAgo },
+            { id: 'c4', title: 'Archive', updated_at: eightDaysAgo },
+            { id: 'c5', title: 'No date', updated_at: null },
+            { id: 'c6', title: 'Bad date', updated_at: 'not-a-date' },
+        ],
+        now,
+    );
+
+    assert.deepEqual(
+        groups.map((g) => ({
+            key: g.key,
+            label: g.label,
+            ids: g.items.map((i) => i.id),
+        })),
+        [
+            { key: 'today', label: 'Today', ids: ['c1'] },
+            { key: 'yesterday', label: 'Yesterday', ids: ['c2'] },
+            { key: 'last_7_days', label: 'Last 7 days', ids: ['c3'] },
+            { key: 'older', label: 'Older', ids: ['c4', 'c5', 'c6'] },
+        ],
+    );
+
+    assert.deepEqual(
+        groupConversationsByDate(
+            [{ id: 'c1', title: 'Only today', updated_at: todayEarly }],
+            now,
+        ).map((g) => g.key),
+        ['today'],
+    );
+
+    const filtered = filterConversationsByQuery(
+        [
+            { id: '1', title: 'Poultry Feed Check', updated_at: todayEarly },
+            { id: '2', title: null, updated_at: todayEarly },
+        ],
+        '  untitled ',
+    );
+    assert.deepEqual(
+        filtered.map((c) => c.id),
+        ['2'],
+    );
+
+    assert.equal(normalizeConversationTitle('  Hello\n\t  world  '), 'Hello world');
+
+    assert.equal(isImeComposingKeyEvent({ isComposing: true }), true);
+    assert.equal(
+        isImeComposingKeyEvent({ nativeEvent: { isComposing: true } }),
+        true,
+    );
+    assert.equal(isImeComposingKeyEvent({ keyCode: 229 }), true);
+    assert.equal(
+        isImeComposingKeyEvent({ nativeEvent: { keyCode: 229 } }),
+        true,
+    );
+    assert.equal(isImeComposingKeyEvent({ isComposing: false, keyCode: 13 }), false);
+});
+
+test('AssistantConversationList and AssistantMessageList render Batch 2 sidebar polish and unified branding', async () => {
+    const { AssistantConversationList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantConversationList.tsx',
+    );
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+
+    const now = new Date();
+    const yesterday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 1,
+        12,
+    ).toISOString();
+    const lastWeek = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 4,
+        12,
+    ).toISOString();
+    const older = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 20,
+        12,
+    ).toISOString();
+
+    const baseProps = {
+        conversations: [
+            { id: 'c1', title: 'Today chat', updated_at: now.toISOString() },
+            { id: 'c2', title: 'Yesterday chat', updated_at: yesterday },
+            { id: 'c3', title: 'Recent chat', updated_at: lastWeek },
+            { id: 'c4', title: 'Old chat', updated_at: older },
+        ],
+        activeConversationId: 'c1',
+        loadingConversations: false,
+        loadingMore: false,
+        hasMore: true,
+        searching: false,
+        searchQuery: '',
+        streaming: false,
+        deleting: false,
+        renamingConversationId: null,
+        isMobileSheet: false,
+        idPrefix: 'desktop',
+        onSearchChange: () => {},
+        onSelectConversation: () => {},
+        onRenameConversation: async () => ({ ok: true }),
+        onRequestDelete: () => {},
+        onLoadMore: () => {},
+    };
+
+    const desktopHtml = renderToString(h(AssistantConversationList, baseProps));
+    assert.match(desktopHtml, /role="searchbox"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-today"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-yesterday"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-last_7_days"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-older"/);
+    assert.match(desktopHtml, /aria-label="Rename conversation"/);
+    assert.match(desktopHtml, /aria-label="Delete conversation"/);
+    assert.match(desktopHtml, /\[@media\(hover:none\)\]:opacity-100/);
+    assert.match(desktopHtml, /\[@media\(pointer:coarse\)\]:opacity-100/);
+    assert.match(
+        desktopHtml,
+        /data-testid="assistant-load-more-conversations"/,
+    );
+
+    const mobileHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            isMobileSheet: true,
+            idPrefix: 'mobile',
+        }),
+    );
+    assert.match(mobileHtml, /size-10 opacity-100/);
+
+    const skeletonHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            loadingConversations: true,
+            hasMore: false,
+        }),
+    );
+    assert.match(skeletonHtml, /data-testid="assistant-sidebar-skeleton"/);
+
+    const emptySearchHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            hasMore: false,
+            searchQuery: 'missing topic',
+        }),
+    );
+    assert.match(emptySearchHtml, /No conversations matching/);
+    assert.match(emptySearchHtml, /Clear search/);
+
+    const searchingHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            hasMore: false,
+            searching: true,
+            searchQuery: 'harvest',
+        }),
+    );
+    assert.match(searchingHtml, /data-testid="assistant-searching-status"/);
+    assert.doesNotMatch(searchingHtml, /No past conversations yet/);
+
+    const emptySearchErrorHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            hasMore: false,
+            searching: false,
+            searchQuery: 'harvest',
+            searchError:
+                'Too many search requests. Wait a moment and try again.',
+            onRetrySearch: () => {},
+        }),
+    );
+    assert.match(emptySearchErrorHtml, /data-testid="assistant-search-error"/);
+    assert.match(emptySearchErrorHtml, /data-testid="assistant-retry-search"/);
+    assert.match(emptySearchErrorHtml, /Too many search requests/);
+    assert.doesNotMatch(emptySearchErrorHtml, /No conversations matching/);
+
+    const partialSearchErrorHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [baseProps.conversations[0]],
+            hasMore: false,
+            searching: false,
+            searchQuery: 'harvest',
+            searchError: 'Unable to search all conversations right now.',
+            onRetrySearch: () => {},
+        }),
+    );
+    assert.match(
+        partialSearchErrorHtml,
+        /data-testid="assistant-search-error"/,
+    );
+    assert.match(
+        partialSearchErrorHtml,
+        /Showing matches from loaded conversations only/,
+    );
+    assert.match(
+        partialSearchErrorHtml,
+        /data-testid="assistant-retry-search"/,
+    );
+    assert.match(partialSearchErrorHtml, /Today chat/);
+
+    const emptyListHtml = renderToString(
+        h(AssistantMessageList, {
+            messages: [],
+            pendingApprovals: [],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: null,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+    assert.match(emptyListHtml, /Farmwell Assistant/);
+    assert.doesNotMatch(emptyListHtml, /Workspace Copilot/);
+
+    const messageHtml = renderToString(
+        h(AssistantMessageList, {
+            messages: [
+                {
+                    id: 'a1',
+                    role: 'assistant',
+                    content: 'Hello.',
+                    attachments: [],
+                    tool_calls: [],
+                },
+            ],
+            pendingApprovals: [],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: null,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+    assert.match(messageHtml, /Farmwell Assistant/);
+    assert.doesNotMatch(messageHtml, />Farmwell AI</);
+});
+
+test('useFarmwellAssistant supports pagination merging, rename responses, local filtering, and debounced server search', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const requestedUrls = [];
+    let historyHasMore = true;
+    let historyList = [
+        { id: 'c1', title: 'Alpha feed', updated_at: '2026-12-24T12:00:00Z' },
+        { id: 'c2', title: 'Beta budget', updated_at: '2026-12-23T12:00:00Z' },
+    ];
+    let renameMode = 'ok';
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        requestedUrls.push(`${init?.method ?? 'GET'} ${url}`);
+
+        if (
+            url === '/test-farm/assistant' ||
+            url === '/test-farm/assistant?conversation_id=c3'
+        ) {
+            return new Response(
+                JSON.stringify({
+                    conversations: historyList,
+                    hasMoreConversations: historyHasMore,
+                    activeConversationId:
+                        url.includes('c3') ? 'c3' : 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?offset=2&limit=20') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        // Duplicate c2 should be deduplicated.
+                        {
+                            id: 'c2',
+                            title: 'Beta budget',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                        {
+                            id: 'c3',
+                            title: 'Gamma harvest',
+                            updated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?q=harvest&limit=20') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c9',
+                            title: 'Older harvest plan',
+                            updated_at: '2026-11-01T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            init?.method === 'PATCH' &&
+            url === '/test-farm/assistant/conversations/c1'
+        ) {
+            if (renameMode === 'ok') {
+                return new Response(
+                    JSON.stringify({
+                        conversation: {
+                            id: 'c1',
+                            title: 'Renamed Alpha',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                    }),
+                    {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            if (renameMode === '422') {
+                return new Response(
+                    JSON.stringify({
+                        errors: { title: ['Title is too long.'] },
+                    }),
+                    {
+                        status: 422,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            return new Response(null, { status: 404 });
+        }
+
+        throw new Error(`Unexpected URL: ${init?.method ?? 'GET'} ${url}`);
+    };
+
+    try {
+        const cleanups = [];
+        const flushEffects = () => {
+            while (cleanups.length > 0) {
+                const cleanup = cleanups.pop();
+                cleanup?.();
+            }
+
+            const pending = runner.effects.splice(0);
+
+            for (const fn of pending) {
+                const maybeCleanup = fn();
+
+                if (typeof maybeCleanup === 'function') {
+                    cleanups.push(maybeCleanup);
+                }
+            }
+        };
+
+        let hook = runner.render();
+        flushEffects();
+
+        // 1. Initial load fetches page 1 with hasMoreConversations=true.
+        await hook.loadHistory();
+        hook = runner.render();
+        assert.equal(hook.conversations.length, 2);
+        assert.equal(hook.hasMoreConversations, true);
+
+        // 2. loadMoreConversations appends page 2 and deduplicates c2.
+        await hook.loadMoreConversations();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1', 'c2', 'c3'],
+        );
+        assert.equal(hook.hasMoreConversations, false);
+
+        // 3. loadHistory with hasMoreConversations=true retains loaded older page (c3).
+        await hook.loadHistory('c3');
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1', 'c2', 'c3'],
+        );
+
+        // 4. Local filtering makes zero network calls when hasMoreConversations=false.
+        const beforeLocalFilter = requestedUrls.length;
+        hook.setConversationSearchQuery('gamma');
+        hook = runner.render();
+        flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        assert.equal(requestedUrls.length, beforeLocalFilter);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c3'],
+        );
+        assert.equal(hook.displayedHasMore, false);
+        hook.setConversationSearchQuery('');
+
+        // 5. loadHistory with hasMoreConversations=false replaces list completely (clears stale c3).
+        historyHasMore = false;
+        historyList = [
+            {
+                id: 'c1',
+                title: 'Alpha feed',
+                updated_at: '2026-12-24T12:00:00Z',
+            },
+        ];
+        await hook.loadHistory();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1'],
+        );
+
+        // 6. When hasMoreConversations=true, typing a query triggers debounced server search.
+        historyHasMore = true;
+        historyList = [
+            {
+                id: 'c1',
+                title: 'Alpha feed',
+                updated_at: '2026-12-24T12:00:00Z',
+            },
+            {
+                id: 'c2',
+                title: 'Beta budget',
+                updated_at: '2026-12-23T12:00:00Z',
+            },
+        ];
+        await hook.loadHistory();
+        hook = runner.render();
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 360));
+        hook = runner.render();
+        assert.ok(
+            requestedUrls.includes(
+                'GET /test-farm/assistant/conversations?q=harvest&limit=20',
+            ),
+        );
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+
+        // Switching query clears stale 'harvest' results immediately and falls back to local filter during debounce.
+        hook.setConversationSearchQuery('alpha');
+        hook = runner.render();
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c1'],
+        );
+        assert.equal(hook.displayedHasMore, false);
+        assert.equal(hook.searchingConversations, true);
+        hook.setConversationSearchQuery('');
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+
+        // 7. renameConversation updates title on 200, surfaces 422 error, and removes on 404.
+        const okResult = await hook.renameConversation('c1', '  Renamed   Alpha ');
+        hook = runner.render();
+        assert.equal(okResult.ok, true);
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Renamed Alpha',
+        );
+
+        renameMode = '422';
+        const errResult = await hook.renameConversation('c1', 'Another title');
+        assert.equal(errResult.ok, false);
+        assert.equal(errResult.error, 'Title is too long.');
+
+        renameMode = '404';
+        const missingResult = await hook.renameConversation('c1', 'Gone chat');
+        hook = runner.render();
+        assert.equal(missingResult.ok, false);
+        assert.equal(
+            hook.conversations.some((c) => c.id === 'c1'),
+            false,
+        );
+
+        while (cleanups.length > 0) {
+            cleanups.pop()?.();
+        }
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant clears loadingMoreConversations when search or delete invalidates an in-flight pagination request', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    let paginationAttempt = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Alpha chat',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Beta chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url.startsWith('/test-farm/assistant/conversations?offset=')) {
+            paginationAttempt += 1;
+            const currentAttempt = paginationAttempt;
+
+            if (currentAttempt === 1 || currentAttempt === 3) {
+                return await new Promise((_, reject) => {
+                    init.signal?.addEventListener('abort', () => {
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                });
+            }
+
+            if (currentAttempt === 2) {
+                return new Response(
+                    JSON.stringify({
+                        conversations: [
+                            {
+                                id: 'c3',
+                                title: 'Gamma chat',
+                                updated_at: '2026-12-20T12:00:00Z',
+                            },
+                        ],
+                        hasMore: true,
+                    }),
+                    {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c4',
+                            title: 'Delta chat',
+                            updated_at: '2026-12-19T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            init?.method === 'DELETE' &&
+            url === '/test-farm/assistant/conversations/c2'
+        ) {
+            return new Response(null, { status: 204 });
+        }
+
+        throw new Error(`Unexpected URL: ${init?.method ?? 'GET'} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+
+        for (const fn of runner.effects) {
+            fn();
+        }
+
+        await hook.loadHistory();
+        hook = runner.render();
+        assert.equal(hook.hasMoreConversations, true);
+
+        // 1. Typing in search while Load more is in flight immediately clears loadingMoreConversations.
+        const firstPagePromise = hook.loadMoreConversations();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        hook = runner.render();
+        assert.equal(hook.loadingMoreConversations, true);
+
+        hook.setConversationSearchQuery('alpha');
+        hook = runner.render();
+        assert.equal(hook.loadingMoreConversations, false);
+        await firstPagePromise;
+
+        hook.setConversationSearchQuery('');
+        hook = runner.render();
+        await hook.loadMoreConversations();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1', 'c2', 'c3'],
+        );
+        assert.equal(hook.loadingMoreConversations, false);
+
+        // 2. Deleting a conversation while Load more is in flight clears loadingMoreConversations.
+        const thirdPagePromise = hook.loadMoreConversations();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        hook = runner.render();
+        assert.equal(hook.loadingMoreConversations, true);
+
+        await hook.deleteConversation('c2');
+        hook = runner.render();
+        assert.equal(hook.loadingMoreConversations, false);
+        await thirdPagePromise;
+
+        await hook.loadMoreConversations();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1', 'c3', 'c4'],
+        );
+        assert.equal(hook.loadingMoreConversations, false);
+        assert.equal(hook.errorMessage, null);
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant drops previous workspace conversations after workspace_resolved when destination has more pages', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    globalThis.fetch = async (input) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'farm-a-1',
+                            title: 'Farm A chat 1',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'farm-a-2',
+                            title: 'Farm A chat 2',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'farm-a-1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/messages') {
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"workspace_resolved","team":{"id":2,"name":"Second Farm","slug":"second-farm"},"previous_team_name":"Test Farm"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"farm-b-1"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"Switched."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (url === '/second-farm/assistant?conversation_id=farm-b-1') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'farm-b-1',
+                            title: 'Farm B chat 1',
+                            updated_at: '2026-12-24T12:05:00Z',
+                        },
+                        {
+                            id: 'farm-b-2',
+                            title: 'Farm B chat 2',
+                            updated_at: '2026-12-22T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'farm-b-1',
+                    messages: [
+                        {
+                            id: 'u1',
+                            role: 'user',
+                            content: 'Check Second Farm',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                        {
+                            id: 'a1',
+                            role: 'assistant',
+                            content: 'Switched.',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                    ],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            url === '/second-farm/assistant/conversations/farm-b-1/suggestions'
+        ) {
+            return new Response(JSON.stringify({ suggestions: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+
+        for (const fn of runner.effects) {
+            fn();
+        }
+
+        await hook.loadHistory();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['farm-a-1', 'farm-a-2'],
+        );
+
+        await hook.sendPrompt('Check Second Farm');
+        hook = runner.render();
+        assert.equal(hook.activeTeam?.slug, 'second-farm');
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['farm-b-1', 'farm-b-2'],
+        );
+        assert.equal(hook.hasMoreConversations, true);
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant restarts pending server search after deleting a nonactive conversation', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    let harvestSearchAttempts = 0;
+    let firstHarvestSearchAborted = false;
+    let betaSearchAttempts = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Alpha chat',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Beta chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                        {
+                            id: 'c3',
+                            title: 'Beta two',
+                            updated_at: '2026-12-22T12:00:00Z',
+                        },
+                        {
+                            id: 'c4',
+                            title: 'Beta four',
+                            updated_at: '2026-12-21T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?q=harvest&limit=20') {
+            harvestSearchAttempts += 1;
+
+            if (harvestSearchAttempts === 1) {
+                return await new Promise((_, reject) => {
+                    init.signal?.addEventListener('abort', () => {
+                        firstHarvestSearchAborted = true;
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                });
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c9',
+                            title: 'Harvest report',
+                            updated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?q=beta&limit=20') {
+            betaSearchAttempts += 1;
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c4',
+                            title: 'Beta four',
+                            updated_at: '2026-12-21T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            init?.method === 'DELETE' &&
+            (url === '/test-farm/assistant/conversations/c2' ||
+                url === '/test-farm/assistant/conversations/c3')
+        ) {
+            return new Response(null, { status: 204 });
+        }
+
+        throw new Error(`Unexpected URL: ${init?.method ?? 'GET'} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        // 1. Delete while server search request is in-flight.
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 340));
+
+        assert.equal(harvestSearchAttempts, 1);
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, true);
+
+        await hook.deleteConversation('c2');
+        assert.equal(firstHarvestSearchAborted, true);
+
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(harvestSearchAttempts, 2);
+        assert.equal(hook.searchingConversations, false);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+        assert.equal(
+            hook.conversations.some((c) => c.id === 'c2'),
+            false,
+        );
+
+        // 2. Delete while server search is still inside the 300ms debounce window.
+        hook.setConversationSearchQuery('beta');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        await hook.deleteConversation('c3');
+        assert.equal(betaSearchAttempts, 0);
+
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 360));
+
+        hook = runner.render();
+        assert.equal(betaSearchAttempts, 1);
+        assert.equal(hook.searchingConversations, false);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c4'],
+        );
+        assert.equal(
+            hook.conversations.some((c) => c.id === 'c3'),
+            false,
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant refreshes search pagination when rename changes query membership', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const requestedUrls = [];
+    let searchRows = [
+        {
+            id: 'c9',
+            title: 'Harvest plan',
+            updated_at: '2026-12-20T12:00:00Z',
+        },
+        {
+            id: 'c10',
+            title: 'Late harvest',
+            updated_at: '2026-12-19T12:00:00Z',
+        },
+        {
+            id: 'c11',
+            title: 'Winter harvest',
+            updated_at: '2026-12-18T12:00:00Z',
+        },
+    ];
+    let conversations = [
+        {
+            id: 'c1',
+            title: 'Alpha feed',
+            updated_at: '2026-12-24T12:00:00Z',
+        },
+        {
+            id: 'c2',
+            title: 'Beta budget',
+            updated_at: '2026-12-23T12:00:00Z',
+        },
+    ];
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+        requestedUrls.push(`${method} ${url}`);
+
+        if (method === 'GET' && url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations,
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'PATCH' &&
+            url.startsWith('/test-farm/assistant/conversations/')
+        ) {
+            const id = url.split('/').pop();
+            const body = JSON.parse(String(init.body));
+
+            const updateRow = (item) =>
+                item.id === id ? { ...item, title: body.title } : item;
+            conversations = conversations.map(updateRow);
+            searchRows = searchRows.map(updateRow);
+
+            const target =
+                searchRows.find((item) => item.id === id) ??
+                conversations.find((item) => item.id === id);
+
+            if (
+                target &&
+                !searchRows.some((item) => item.id === id) &&
+                body.title.toLowerCase().includes('harvest')
+            ) {
+                searchRows = [target, ...searchRows];
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversation: target ?? {
+                        id,
+                        title: body.title,
+                        updated_at: '2026-12-20T12:00:00Z',
+                    },
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url.startsWith('/test-farm/assistant/conversations?')
+        ) {
+            const parsed = new URL(url, 'http://localhost');
+            const query = (parsed.searchParams.get('q') ?? '').toLowerCase();
+            const offset = Number(parsed.searchParams.get('offset') ?? '0');
+            const matches = searchRows.filter((item) =>
+                item.title.toLowerCase().includes(query),
+            );
+            const page = matches.slice(offset, offset + 1);
+
+            return new Response(
+                JSON.stringify({
+                    conversations: page,
+                    hasMore: offset + page.length < matches.length,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+        assert.equal(hook.displayedHasMore, true);
+
+        // 1. Renaming while staying a match updates in place with no extra search request.
+        const beforeStayMatch = requestedUrls.filter((entry) =>
+            entry.includes('?q=harvest'),
+        ).length;
+        const stayResult = await hook.renameConversation('c9', 'Harvest 2026');
+        assert.equal(stayResult.ok, true);
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(
+            requestedUrls.filter((entry) => entry.includes('?q=harvest'))
+                .length,
+            beforeStayMatch,
+        );
+        assert.equal(hook.displayedConversations[0]?.title, 'Harvest 2026');
+
+        // 2. Renaming out of the query removes c9 immediately and restarts pagination from offset 0.
+        const leaveResult = await hook.renameConversation(
+            'c9',
+            'Irrigation schedule',
+        );
+        assert.equal(leaveResult.ok, true);
+        hook = runner.render();
+        assert.equal(
+            hook.displayedConversations.some((c) => c.id === 'c9'),
+            false,
+        );
+        assert.equal(hook.searchingConversations, true);
+
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c10'],
+        );
+        assert.equal(hook.displayedHasMore, true);
+
+        await hook.loadMoreConversations();
+        hook = runner.render();
+        assert.ok(
+            requestedUrls.includes(
+                'GET /test-farm/assistant/conversations?offset=1&limit=20&q=harvest',
+            ),
+        );
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c10', 'c11'],
+        );
+        assert.equal(hook.displayedHasMore, false);
+
+        // 3. Renaming a non-matching row into the query refreshes search so it appears.
+        const beforeEnterMatch = requestedUrls.filter(
+            (entry) =>
+                entry ===
+                'GET /test-farm/assistant/conversations?q=harvest&limit=20',
+        ).length;
+        const enterResult = await hook.renameConversation(
+            'c1',
+            'Autumn harvest',
+        );
+        assert.equal(enterResult.ok, true);
+
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(
+            requestedUrls.filter(
+                (entry) =>
+                    entry ===
+                    'GET /test-farm/assistant/conversations?q=harvest&limit=20',
+            ).length,
+            beforeEnterMatch + 1,
+        );
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c1'],
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant preserves renamed titles against in-flight history and pagination reads', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const patchRequests = [];
+    let historyMode = 'initial';
+    let resolveDeferredHistory;
+    let resolveDeferredLoadMore;
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+
+        if (method === 'GET' && url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Original title',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Second chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant?conversation_id=c2'
+        ) {
+            if (historyMode === 'deferred_stale') {
+                return await new Promise((resolve) => {
+                    resolveDeferredHistory = () =>
+                        resolve(
+                            new Response(
+                                JSON.stringify({
+                                    conversations: [
+                                        {
+                                            id: 'c1',
+                                            title: 'Original title',
+                                            updated_at: '2026-12-24T12:00:00Z',
+                                        },
+                                        {
+                                            id: 'c2',
+                                            title: 'Second chat',
+                                            updated_at: '2026-12-23T12:00:00Z',
+                                        },
+                                    ],
+                                    hasMoreConversations: true,
+                                    activeConversationId: 'c2',
+                                    messages: [],
+                                    pendingApprovals: [],
+                                    followUpSuggestions: [],
+                                    starterPrompts: [],
+                                }),
+                                {
+                                    status: 200,
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                    },
+                                },
+                            ),
+                        );
+                });
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Server updated title',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Second chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c2',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations?offset=2&limit=20'
+        ) {
+            return await new Promise((resolve) => {
+                resolveDeferredLoadMore = () =>
+                    resolve(
+                        new Response(
+                            JSON.stringify({
+                                conversations: [
+                                    {
+                                        id: 'c3',
+                                        title: 'Old page 2',
+                                        updated_at: '2026-12-20T12:00:00Z',
+                                    },
+                                ],
+                                hasMore: false,
+                            }),
+                            {
+                                status: 200,
+                                headers: { 'Content-Type': 'application/json' },
+                            },
+                        ),
+                    );
+            });
+        }
+
+        if (
+            method === 'PATCH' &&
+            url.startsWith('/test-farm/assistant/conversations/')
+        ) {
+            const id = url.split('/').pop();
+            const body = JSON.parse(String(init.body));
+            patchRequests.push({ id, title: body.title });
+
+            return new Response(
+                JSON.stringify({
+                    conversation: {
+                        id,
+                        title: body.title,
+                        updated_at: '2026-12-24T12:00:00Z',
+                    },
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        // 1. Rename c1 while selectConversation('c2') history response is pending.
+        historyMode = 'deferred_stale';
+        const pendingHistory = hook.selectConversation('c2');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const firstRename = await hook.renameConversation(
+            'c1',
+            'Renamed title',
+        );
+        assert.equal(firstRename.ok, true);
+
+        resolveDeferredHistory();
+        await pendingHistory;
+
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Renamed title',
+        );
+
+        // 2. Restoring the original title sends a real PATCH instead of short-circuiting.
+        const restoreRename = await hook.renameConversation(
+            'c1',
+            'Original title',
+        );
+        assert.equal(restoreRename.ok, true);
+        assert.equal(patchRequests.length, 2);
+        assert.deepEqual(patchRequests[1], {
+            id: 'c1',
+            title: 'Original title',
+        });
+
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Original title',
+        );
+
+        // 3. A history read started after the rename reflects fresh server state.
+        historyMode = 'fresh';
+        await hook.loadHistory('c2');
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Server updated title',
+        );
+
+        // 4. Rename c3 while loadMoreConversations() is in-flight.
+        const pendingLoadMore = hook.loadMoreConversations();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const page2Rename = await hook.renameConversation('c3', 'Fresh page 2');
+        assert.equal(page2Rename.ok, true);
+
+        resolveDeferredLoadMore();
+        await pendingLoadMore;
+
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c3')?.title,
+            'Fresh page 2',
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant refreshes active server search when post-stream loadHistory adds a matching conversation', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const baseConversations = [
+        {
+            id: 'c1',
+            title: 'Alpha feed',
+            updated_at: '2026-12-24T12:00:00Z',
+        },
+        {
+            id: 'c2',
+            title: 'Beta budget',
+            updated_at: '2026-12-23T12:00:00Z',
+        },
+    ];
+    let created = false;
+    let searchCalls = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+
+        if (
+            method === 'GET' &&
+            (url === '/test-farm/assistant' ||
+                url === '/test-farm/assistant?conversation_id=c9')
+        ) {
+            return new Response(
+                JSON.stringify({
+                    conversations: baseConversations,
+                    hasMoreConversations: true,
+                    activeConversationId: url.includes('c9') ? 'c9' : 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant?conversation_id=c_new'
+        ) {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c_new',
+                            title: 'Show harvest yield',
+                            updated_at: '2026-12-24T12:10:00Z',
+                        },
+                        ...baseConversations,
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c_new',
+                    messages: [
+                        {
+                            id: 'u-1',
+                            role: 'user',
+                            content: 'Show harvest yield',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                        {
+                            id: 'a-1',
+                            role: 'assistant',
+                            content: 'Here is your yield summary.',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                    ],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations/c_new/suggestions'
+        ) {
+            return new Response(JSON.stringify({ suggestions: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+
+        if (method === 'POST' && url === '/test-farm/assistant/messages') {
+            created = true;
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"c_new"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"Here is your yield summary."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations?q=harvest&limit=20'
+        ) {
+            searchCalls += 1;
+            const rows = created
+                ? [
+                      {
+                          id: 'c_new',
+                          title: 'Show harvest yield',
+                          updated_at: '2026-12-24T12:10:00Z',
+                      },
+                      {
+                          id: 'c9',
+                          title: 'Harvest plan',
+                          updated_at: '2026-12-20T12:00:00Z',
+                      },
+                  ]
+                : [
+                      {
+                          id: 'c9',
+                          title: 'Harvest plan',
+                          updated_at: '2026-12-20T12:00:00Z',
+                      },
+                  ];
+
+            return new Response(
+                JSON.stringify({ conversations: rows, hasMore: false }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(searchCalls, 1);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+
+        // Selecting an existing conversation with unchanged history does not rerun server search.
+        await hook.selectConversation('c9');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        hook = runner.render();
+        assert.equal(searchCalls, 1);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+
+        // Creating a new matching conversation refreshes the active search after post-stream loadHistory.
+        hook.startNewConversation();
+        hook = runner.render();
+        await hook.sendPrompt('Show harvest yield');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 360));
+
+        hook = runner.render();
+        assert.equal(searchCalls, 2);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c_new', 'c9'],
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant surfaces failed server searches and retries cleanly', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    let searchAttempt = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+
+        if (method === 'GET' && url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Alpha feed',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations?q=harvest&limit=20'
+        ) {
+            searchAttempt += 1;
+
+            if (searchAttempt === 1) {
+                return new Response(
+                    JSON.stringify({ message: 'Too many requests.' }),
+                    {
+                        status: 429,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            if (searchAttempt === 2) {
+                throw new Error('Network down');
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c9',
+                            title: 'Harvest report',
+                            updated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    hasMore: true,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        // 1. HTTP 429 surfaces throttle error instead of pretending search completed empty.
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.match(hook.conversationSearchError ?? '', /Too many search/);
+        assert.equal(hook.displayedHasMore, false);
+
+        // 2. Retry hitting network failure surfaces generic search error.
+        hook.retryConversationSearch();
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.equal(
+            hook.conversationSearchError,
+            'Unable to search all conversations right now.',
+        );
+
+        // 3. Retry succeeding clears the error and restores server search results + pagination.
+        hook.retryConversationSearch();
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.equal(hook.conversationSearchError, null);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+        assert.equal(hook.displayedHasMore, true);
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
 

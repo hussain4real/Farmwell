@@ -371,3 +371,122 @@ export function validateApprovalEditField(
 
     return undefined;
 }
+
+export const MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH = 120;
+
+export type ConversationDateBucketKey =
+    'today' | 'yesterday' | 'last_7_days' | 'older';
+
+export type ConversationGroupLike = {
+    id: string;
+    title: string | null;
+    updated_at: string | null;
+};
+
+export type ConversationDateGroup<T extends ConversationGroupLike> = {
+    key: ConversationDateBucketKey;
+    label: string;
+    items: T[];
+};
+
+const CONVERSATION_DATE_BUCKETS: ReadonlyArray<{
+    key: ConversationDateBucketKey;
+    label: string;
+}> = [
+    { key: 'today', label: 'Today' },
+    { key: 'yesterday', label: 'Yesterday' },
+    { key: 'last_7_days', label: 'Last 7 days' },
+    { key: 'older', label: 'Older' },
+];
+
+export function groupConversationsByDate<T extends ConversationGroupLike>(
+    conversations: T[],
+    now: Date = new Date(),
+): ConversationDateGroup<T>[] {
+    const startOfToday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+    );
+    const startOfYesterday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 1,
+    );
+    const startOfLast7Days = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 7,
+    );
+
+    const grouped: Record<ConversationDateBucketKey, T[]> = {
+        today: [],
+        yesterday: [],
+        last_7_days: [],
+        older: [],
+    };
+
+    for (const conversation of conversations) {
+        if (!conversation.updated_at) {
+            grouped.older.push(conversation);
+            continue;
+        }
+
+        const updated = new Date(conversation.updated_at);
+
+        if (Number.isNaN(updated.getTime())) {
+            grouped.older.push(conversation);
+            continue;
+        }
+
+        if (updated >= startOfToday) {
+            grouped.today.push(conversation);
+        } else if (updated >= startOfYesterday) {
+            grouped.yesterday.push(conversation);
+        } else if (updated >= startOfLast7Days) {
+            grouped.last_7_days.push(conversation);
+        } else {
+            grouped.older.push(conversation);
+        }
+    }
+
+    return CONVERSATION_DATE_BUCKETS.map((bucket) => ({
+        key: bucket.key,
+        label: bucket.label,
+        items: grouped[bucket.key],
+    })).filter((group) => group.items.length > 0);
+}
+
+export function filterConversationsByQuery<T extends ConversationGroupLike>(
+    conversations: T[],
+    query: string,
+): T[] {
+    const trimmed = query.trim().toLowerCase();
+
+    if (!trimmed) {
+        return conversations;
+    }
+
+    return conversations.filter((conversation) =>
+        (conversation.title || 'Untitled conversation')
+            .toLowerCase()
+            .includes(trimmed),
+    );
+}
+
+export function normalizeConversationTitle(raw: string): string {
+    return raw.replace(/\s+/g, ' ').trim();
+}
+
+export function isImeComposingKeyEvent(event: {
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}): boolean {
+    return Boolean(
+        event.isComposing ||
+        event.nativeEvent?.isComposing ||
+        event.keyCode === 229 ||
+        event.nativeEvent?.keyCode === 229,
+    );
+}
