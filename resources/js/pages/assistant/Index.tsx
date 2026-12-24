@@ -739,6 +739,7 @@ export default function AssistantIndex({ initialConversationId }: Props) {
 
                 <div className="mx-auto w-full max-w-3xl">
                     <AssistantComposer
+                        key={activeTeam?.slug || currentTeamSlug || 'default'}
                         value={promptInput}
                         onChange={setPromptInput}
                         pendingAttachments={pendingAttachments}

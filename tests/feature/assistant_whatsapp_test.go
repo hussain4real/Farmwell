@@ -281,6 +281,32 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 		t.Fatalf("expected 2 deduplicated suggestions, got %+v", sugBody.Suggestions)
 	}
 
+	// History index includes RFC3339 created_at timestamps on messages.
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).
+		AssertOK()
+	var histBody struct {
+		Messages []struct {
+			ID        string `json:"id"`
+			Role      string `json:"role"`
+			CreatedAt string `json:"created_at"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &histBody); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(histBody.Messages) < 2 {
+		t.Fatalf("expected at least 2 messages in history, got %+v", histBody.Messages)
+	}
+	for _, msg := range histBody.Messages {
+		if msg.CreatedAt == "" {
+			t.Fatalf("expected created_at on message %+v", msg)
+		}
+		if _, err := time.Parse(time.RFC3339, msg.CreatedAt); err != nil {
+			t.Fatalf("expected RFC3339 created_at on message %+v: %v", msg, err)
+		}
+	}
+
 	// Cross-user access is isolated with 404.
 	client.ActingAs(&other).
 		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).

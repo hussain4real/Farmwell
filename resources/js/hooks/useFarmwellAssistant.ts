@@ -84,6 +84,7 @@ export type AssistantMessage = {
     workspace_slug?: string | null;
     switched_from?: string | null;
     workspace_action?: AssistantWorkspaceAction | null;
+    created_at?: string | null;
 };
 
 export type AssistantConversation = {
@@ -1119,6 +1120,7 @@ export function useFarmwellAssistant(
                         ...msg,
                         attachments: msg.attachments ?? [],
                         tool_calls: msg.tool_calls ?? [],
+                        created_at: msg.created_at ?? null,
                         ...(isCrossWorkspaceContext &&
                         msg.role === 'assistant' &&
                         team
@@ -1855,6 +1857,7 @@ export function useFarmwellAssistant(
 
             const userMessageId = `user-${Date.now()}`;
             const assistantDraftId = `assistant-${Date.now()}`;
+            const nowIso = new Date().toISOString();
 
             setMessagesSync((prev) => [
                 ...prev,
@@ -1869,6 +1872,7 @@ export function useFarmwellAssistant(
                     attachments: optimisticAttachments,
                     tool_calls: [],
                     reaction: null,
+                    created_at: nowIso,
                 },
                 {
                     id: assistantDraftId,
@@ -1876,6 +1880,7 @@ export function useFarmwellAssistant(
                     content: '',
                     attachments: [],
                     tool_calls: [],
+                    created_at: nowIso,
                 },
             ]);
             await scrollDown(true);
@@ -2196,6 +2201,7 @@ export function useFarmwellAssistant(
                     content: '',
                     attachments: [],
                     tool_calls: [],
+                    created_at: new Date().toISOString(),
                 },
             ]);
             await scrollDown(true);
