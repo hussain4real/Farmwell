@@ -120,6 +120,7 @@ export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
         approveAllPending,
         addAttachments,
         removeAttachment,
+        stashPendingAttachmentsForNavigation,
         copyMessageContent,
     } = useFarmwellAssistant({
         scrollToBottom,
@@ -235,6 +236,7 @@ export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
             !event.altKey &&
             event.button === 0
         ) {
+            stashPendingAttachmentsForNavigation(expandSlug);
             onClose();
         }
     };

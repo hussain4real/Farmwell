@@ -182,7 +182,9 @@ const {
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     buildConversationPageUrl,
+    clearAssistantAttachmentsHandoff,
     clearAssistantDrafts,
+    consumeAssistantAttachmentsHandoff,
     countMessageChars,
     filterConversationsByQuery,
     formatMessageDayDivider,
@@ -200,6 +202,7 @@ const {
     readAssistantDraft,
     serializeMarkdownTableToCsv,
     serializeMarkdownTableToTsv,
+    stashAssistantAttachmentsHandoff,
     stripInlineMarkdownForExport,
     summarizeToolCalls,
     validateApprovalEditField,
@@ -4290,5 +4293,246 @@ test('AssistantQuickDrawerBody deduplicates composer file drops and keys Assista
         composerRunner.unmount();
     } finally {
         globalThis.fetch = origFetch;
+    }
+});
+
+test('pending attachment handoff preserves files across quick drawer expansion and clears on auth/TTL boundaries', async () => {
+    const { AssistantQuickDrawerBody } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { default: AssistantIndex } = await server.ssrLoadModule(
+        '/resources/js/pages/assistant/Index.tsx',
+    );
+
+    const findElement = (node, predicate) => {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = findElement(item, predicate);
+
+                if (found) {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (predicate(node)) {
+            return node;
+        }
+
+        return findElement(node.props?.children, predicate);
+    };
+
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    const origWindow = globalThis.window;
+    globalThis.window = {
+        sessionStorage: null,
+        location: {
+            href: 'http://localhost/test-farm/assistant',
+            pathname: '/test-farm/assistant',
+            search: '',
+            hash: '',
+        },
+        history: {
+            state: null,
+            replaceState() {},
+        },
+    };
+    globalThis.fetch = async () =>
+        new Response(
+            JSON.stringify({
+                conversations: [],
+                messages: [],
+                pending_approvals: [],
+                starter_prompts: [],
+                workspaces: [
+                    { id: 1, name: 'Test Farm', slug: 'test-farm' },
+                    { id: 2, name: 'North Farm', slug: 'north-farm' },
+                ],
+                has_more: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+    try {
+        clearAssistantAttachmentsHandoff();
+
+        const fileA = new globalThis.File(['bytes-a'], 'receipt-a.png', {
+            type: 'image/png',
+        });
+        const scopeA = assistantDraftAuthScope({ userId: 1 });
+        const scopeB = assistantDraftAuthScope({ userId: 2 });
+
+        // Matching (teamSlug, authScope) consumes once and clears.
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('north-farm', scopeA),
+            [],
+        );
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [fileA],
+        );
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // Mismatched authScope clears and returns empty.
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeB),
+            [],
+        );
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // clearAssistantDrafts preserves matching authScope, clears different scope and unconditional clear.
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        clearAssistantDrafts(scopeA);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [fileA],
+        );
+
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        clearAssistantDrafts(scopeB);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        clearAssistantDrafts();
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // Expired handoff clears and returns empty.
+        let nowMs = 1_000_000;
+        Date.now = () => nowMs;
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        nowMs += 31_000;
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+        Date.now = origDateNow;
+
+        // End-to-end drawer -> expand -> unmount -> full page mount handoff.
+        const pageValue = {
+            props: {
+                auth: { user: { id: 1, name: 'Farm Owner' } },
+                platformAccess: null,
+                platformImpersonation: null,
+                currentTeam: {
+                    id: 1,
+                    name: 'Test Farm',
+                    slug: 'test-farm',
+                },
+                currentTeamFeatures: {
+                    plan: { allowsAssistant: true },
+                },
+            },
+        };
+
+        let closeCount = 0;
+        const drawerRunner = createHookRunner(
+            () =>
+                AssistantQuickDrawerBody({
+                    onClose: () => {
+                        closeCount += 1;
+                    },
+                }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let drawerTree = drawerRunner.render();
+        drawerRunner.flushEffects();
+
+        const drawerComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.ok(drawerComposer, 'expected drawer AssistantComposer');
+
+        const receiptFile = new globalThis.File(['img-bytes'], 'receipt.png', {
+            type: 'image/png',
+        });
+        drawerComposer.props.onAddFiles([receiptFile]);
+        drawerTree = drawerRunner.render();
+
+        const expandLink = findElement(
+            drawerTree,
+            (el) => el.props?.['data-testid'] === 'assistant-drawer-expand',
+        );
+        assert.ok(expandLink, 'expected expand link in drawer');
+
+        // Cmd+click neither closes drawer nor stashes attachments.
+        expandLink.props.onClick({
+            metaKey: true,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            button: 0,
+        });
+        assert.equal(closeCount, 0);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // Unmodified left-click stashes attachments and closes drawer.
+        expandLink.props.onClick({
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            button: 0,
+        });
+        assert.equal(closeCount, 1);
+        drawerRunner.unmount();
+
+        // Mounting full-page AssistantIndex consumes the stashed receipt with a fresh preview URL.
+        const indexRunner = createHookRunner(
+            () => AssistantIndex({ initialConversationId: null }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let indexTree = indexRunner.render();
+        indexRunner.flushEffects();
+        indexTree = indexRunner.render();
+
+        const indexComposer = findElement(
+            indexTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.ok(indexComposer, 'expected AssistantIndex AssistantComposer');
+        assert.equal(indexComposer.props.pendingAttachments.length, 1);
+        assert.equal(
+            indexComposer.props.pendingAttachments[0].name,
+            'receipt.png',
+        );
+        assert.ok(
+            Boolean(indexComposer.props.pendingAttachments[0].previewUrl),
+            'expected previewUrl to be regenerated on full page',
+        );
+
+        indexRunner.unmount();
+    } finally {
+        clearAssistantAttachmentsHandoff();
+        Date.now = origDateNow;
+        globalThis.fetch = origFetch;
+        globalThis.window = origWindow;
     }
 });

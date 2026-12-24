@@ -193,7 +193,86 @@ export function writeAssistantDraft(
     }
 }
 
+const PENDING_ATTACHMENT_HANDOFF_TTL_MS = 30_000;
+
+type PendingAttachmentHandoffEntry = {
+    teamSlug: string;
+    authScope: string;
+    files: File[];
+    expiresAt: number;
+};
+
+let pendingAttachmentHandoff: PendingAttachmentHandoffEntry | null = null;
+
+export function stashAssistantAttachmentsHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+    files: File[],
+): void {
+    if (!teamSlug || !authScope || files.length === 0) {
+        pendingAttachmentHandoff = null;
+
+        return;
+    }
+
+    pendingAttachmentHandoff = {
+        teamSlug,
+        authScope,
+        files: [...files],
+        expiresAt: Date.now() + PENDING_ATTACHMENT_HANDOFF_TTL_MS,
+    };
+}
+
+export function consumeAssistantAttachmentsHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+): File[] {
+    const entry = pendingAttachmentHandoff;
+
+    if (!entry) {
+        return [];
+    }
+
+    if (Date.now() > entry.expiresAt) {
+        pendingAttachmentHandoff = null;
+
+        return [];
+    }
+
+    if (!teamSlug || !authScope) {
+        return [];
+    }
+
+    if (entry.authScope !== authScope) {
+        pendingAttachmentHandoff = null;
+
+        return [];
+    }
+
+    if (entry.teamSlug !== teamSlug) {
+        return [];
+    }
+
+    pendingAttachmentHandoff = null;
+
+    return entry.files;
+}
+
+export function clearAssistantAttachmentsHandoff(
+    keepAuthScope?: string | null,
+): void {
+    if (
+        !keepAuthScope ||
+        (pendingAttachmentHandoff &&
+            pendingAttachmentHandoff.authScope !== keepAuthScope)
+    ) {
+        pendingAttachmentHandoff = null;
+    }
+}
+
 export function clearAssistantDrafts(keepAuthScope?: string | null): void {
+    clearAssistantAttachmentsHandoff(keepAuthScope);
+
     if (typeof window === 'undefined') {
         return;
     }

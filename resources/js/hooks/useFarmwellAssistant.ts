@@ -6,10 +6,12 @@ import {
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     clearAssistantDrafts,
+    consumeAssistantAttachmentsHandoff,
     countMessageChars,
     filterConversationsByQuery,
     normalizeConversationTitle,
     readAssistantDraft,
+    stashAssistantAttachmentsHandoff,
     writeAssistantDraft,
 } from '@/lib/assistantUi';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
@@ -843,6 +845,33 @@ export function useFarmwellAssistant(
             });
         },
         [setErrorMessageSync, setPendingAttachmentsSync],
+    );
+
+    useEffect(() => {
+        const handedOffFiles = consumeAssistantAttachmentsHandoff(
+            currentTeam?.slug,
+            draftAuthScope,
+        );
+
+        if (handedOffFiles.length > 0) {
+            addAttachments(handedOffFiles);
+        }
+    }, [addAttachments, currentTeam?.slug, draftAuthScope]);
+
+    const stashPendingAttachmentsForNavigation = useCallback(
+        (targetTeamSlug?: string | null): void => {
+            const slug = targetTeamSlug ?? activeTeamRef.current?.slug;
+            const files = pendingAttachmentsRef.current.map(
+                (item) => item.file,
+            );
+
+            stashAssistantAttachmentsHandoff(
+                slug,
+                draftAuthScopeRef.current,
+                files,
+            );
+        },
+        [],
     );
 
     const removeAttachment = useCallback(
@@ -2160,8 +2189,9 @@ export function useFarmwellAssistant(
             return;
         }
 
+        stashPendingAttachmentsForNavigation(slug);
         router.visit(assistantIndexUrl(slug, activeConversationIdRef.current));
-    }, []);
+    }, [stashPendingAttachmentsForNavigation]);
 
     const submitApprovalDecisions = useCallback(
         async (
@@ -2889,6 +2919,7 @@ export function useFarmwellAssistant(
         approveAllPending,
         addAttachments,
         removeAttachment,
+        stashPendingAttachmentsForNavigation,
         copyMessageContent,
     };
 }
