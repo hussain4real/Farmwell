@@ -236,15 +236,25 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 
 	events := assistantWAExtractSSEEvents(sendRes.Body)
 	var convID string
+	var convCount int
+	firstConvIdx := -1
+	firstTextIdx := -1
 	var gotReaction bool
 	var fullText strings.Builder
-	for _, ev := range events {
+	for i, ev := range events {
 		switch ev["type"] {
 		case "conversation":
+			convCount++
+			if firstConvIdx == -1 {
+				firstConvIdx = i
+			}
 			convID, _ = ev["conversation_id"].(string)
 		case "user_reaction":
 			gotReaction = ev["emoji"] == "👀"
 		case "text_delta":
+			if firstTextIdx == -1 {
+				firstTextIdx = i
+			}
 			if s, _ := ev["delta"].(string); s != "" {
 				fullText.WriteString(s)
 			}
@@ -252,6 +262,9 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 	}
 	if convID == "" || !strings.Contains(fullText.String(), "healthy today") || !gotReaction {
 		t.Fatalf("expected conversation, reaction, and text_delta events; got text=%q events=%+v", fullText.String(), events)
+	}
+	if convCount != 1 || firstConvIdx == -1 || firstTextIdx == -1 || firstConvIdx > firstTextIdx {
+		t.Fatalf("expected single conversation event before first text_delta; convCount=%d firstConvIdx=%d firstTextIdx=%d events=%+v", convCount, firstConvIdx, firstTextIdx, events)
 	}
 
 	// Follow-up suggestions are generated and cached.
