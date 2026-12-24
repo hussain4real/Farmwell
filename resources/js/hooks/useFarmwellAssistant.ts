@@ -340,6 +340,24 @@ export function useFarmwellAssistant(
         setFollowUpSuggestions(next);
     }, []);
 
+    const setPendingAttachmentsSync = useCallback(
+        (
+            next:
+                | PendingAssistantAttachment[]
+                | ((
+                      prev: PendingAssistantAttachment[],
+                  ) => PendingAssistantAttachment[]),
+        ): void => {
+            const resolved =
+                typeof next === 'function'
+                    ? next(pendingAttachmentsRef.current)
+                    : next;
+            pendingAttachmentsRef.current = resolved;
+            setPendingAttachments(resolved);
+        },
+        [],
+    );
+
     const activeTeam = useMemo<AssistantWorkspaceOption | null>(() => {
         if (scopedTeam) {
             return scopedTeam;
@@ -415,8 +433,8 @@ export function useFarmwellAssistant(
             }
         }
 
-        setPendingAttachments([]);
-    }, []);
+        setPendingAttachmentsSync([]);
+    }, [setPendingAttachmentsSync]);
 
     const abortActiveStream = useCallback((): void => {
         if (streamAbortControllerRef.current) {
@@ -525,7 +543,7 @@ export function useFarmwellAssistant(
 
             setErrorMessageSync(null);
 
-            setPendingAttachments((prev) => {
+            setPendingAttachmentsSync((prev) => {
                 const next = [...prev];
                 let nextError: string | null = null;
 
@@ -568,20 +586,23 @@ export function useFarmwellAssistant(
                 return next;
             });
         },
-        [setErrorMessageSync],
+        [setErrorMessageSync, setPendingAttachmentsSync],
     );
 
-    const removeAttachment = useCallback((id: string): void => {
-        setPendingAttachments((prev) => {
-            const target = prev.find((item) => item.id === id);
+    const removeAttachment = useCallback(
+        (id: string): void => {
+            setPendingAttachmentsSync((prev) => {
+                const target = prev.find((item) => item.id === id);
 
-            if (target?.previewUrl) {
-                URL.revokeObjectURL(target.previewUrl);
-            }
+                if (target?.previewUrl) {
+                    URL.revokeObjectURL(target.previewUrl);
+                }
 
-            return prev.filter((item) => item.id !== id);
-        });
-    }, []);
+                return prev.filter((item) => item.id !== id);
+            });
+        },
+        [setPendingAttachmentsSync],
+    );
 
     const copyMessageContent = useCallback(
         async (id: string, text: string): Promise<void> => {
@@ -1416,7 +1437,7 @@ export function useFarmwellAssistant(
             if (!overridePrompt && !retryItems) {
                 setPromptInputState('');
                 writeAssistantDraft(slug, '');
-                setPendingAttachments([]);
+                setPendingAttachmentsSync([]);
             }
 
             abortActiveStream();
@@ -1576,9 +1597,44 @@ export function useFarmwellAssistant(
                             ),
                         );
 
-                        if (!overridePrompt && !retryItems && snapshot.prompt) {
-                            setPromptInputState(snapshot.prompt);
-                            writeAssistantDraft(slug, snapshot.prompt);
+                        const restoredPreviewUrls = new Set(
+                            filesToSend
+                                .map((item) => item.previewUrl)
+                                .filter((url): url is string => Boolean(url)),
+                        );
+                        const sameContext =
+                            scope === scopeKeyRef.current &&
+                            activeTeamRef.current?.slug === slug;
+
+                        if (sameContext) {
+                            if (
+                                (!overridePrompt || Boolean(retryItems)) &&
+                                snapshot.prompt
+                            ) {
+                                setPromptInputState(snapshot.prompt);
+                                writeAssistantDraft(slug, snapshot.prompt);
+                            }
+
+                            if (filesToSend.length > 0) {
+                                if (restoredPreviewUrls.size > 0) {
+                                    optimisticPreviewUrlsRef.current =
+                                        optimisticPreviewUrlsRef.current.filter(
+                                            (url) =>
+                                                !restoredPreviewUrls.has(url),
+                                        );
+                                }
+
+                                setPendingAttachmentsSync(filesToSend);
+                            }
+                        } else if (restoredPreviewUrls.size > 0) {
+                            optimisticPreviewUrlsRef.current =
+                                optimisticPreviewUrlsRef.current.filter(
+                                    (url) => !restoredPreviewUrls.has(url),
+                                );
+
+                            for (const url of restoredPreviewUrls) {
+                                URL.revokeObjectURL(url);
+                            }
                         }
                     }
                 } else {
@@ -1616,6 +1672,7 @@ export function useFarmwellAssistant(
             setErrorMessageSync,
             setFollowUpSuggestionsSync,
             setMessagesSync,
+            setPendingAttachmentsSync,
             setStreamingSync,
         ],
     );

@@ -935,3 +935,165 @@ test('useFarmwellAssistant handles pre-conversation abort, awaits mid-stream Tur
         globalThis.document = origDocument;
     }
 });
+
+test('useFarmwellAssistant restores image attachments and preview URLs on pre-conversation abort', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    const origCreateObjectURL = globalThis.URL.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+    const revokedUrls = [];
+    let createdCount = 0;
+
+    globalThis.document = { cookie: '' };
+    globalThis.URL.createObjectURL = () => `blob:test-preview-${++createdCount}`;
+    globalThis.URL.revokeObjectURL = (url) => {
+        revokedUrls.push(url);
+    };
+
+    let mode = 'abort';
+    let resentAttachmentNames = [];
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant/messages') {
+            if (mode === 'abort') {
+                return await new Promise((_, reject) => {
+                    init.signal?.addEventListener('abort', () => {
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                });
+            }
+
+            if (init?.body instanceof globalThis.FormData) {
+                resentAttachmentNames = init.body
+                    .getAll('attachments[]')
+                    .map((entry) => entry.name);
+            }
+
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"conv-att-1"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"Receipt received."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (url === '/test-farm/assistant?conversation_id=conv-att-1') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'conv-att-1',
+                            title: 'Receipt upload',
+                            updated_at: null,
+                        },
+                    ],
+                    activeConversationId: 'conv-att-1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            url === '/test-farm/assistant/conversations/conv-att-1/suggestions'
+        ) {
+            return new Response(JSON.stringify({ suggestions: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+
+        for (const fn of runner.effects) {
+            fn();
+        }
+
+        const receipt = new globalThis.File(['img-bytes'], 'receipt.png', {
+            type: 'image/png',
+        });
+        hook.addAttachments([receipt]);
+        hook = runner.render();
+        assert.equal(hook.pendingAttachments.length, 1);
+        const originalPreviewUrl = hook.pendingAttachments[0].previewUrl;
+        assert.equal(originalPreviewUrl, 'blob:test-preview-1');
+
+        const sendPromise = hook.sendPrompt();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        hook = runner.render();
+        hook.stopStreaming();
+        await sendPromise;
+
+        hook = runner.render();
+        assert.equal(hook.messages.length, 0);
+        assert.equal(hook.errorMessage, null);
+        assert.equal(hook.pendingAttachments.length, 1);
+        assert.equal(hook.pendingAttachments[0].file, receipt);
+        assert.equal(hook.pendingAttachments[0].previewUrl, originalPreviewUrl);
+        assert.equal(
+            revokedUrls.includes(originalPreviewUrl),
+            false,
+            'restored preview URL must not be revoked',
+        );
+
+        // Resending submits the restored attachment and loadHistory does not revoke it prematurely.
+        mode = 'succeed';
+        await hook.sendPrompt();
+        assert.deepEqual(resentAttachmentNames, ['receipt.png']);
+        hook = runner.render();
+        assert.equal(hook.activeConversationId, 'conv-att-1');
+        assert.equal(hook.pendingAttachments.length, 0);
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+        globalThis.URL.createObjectURL = origCreateObjectURL;
+        globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+});
