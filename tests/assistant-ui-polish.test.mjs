@@ -3565,14 +3565,67 @@ test('Batch 3 pure helpers handle message timestamps, internal hrefs, formula-sa
 
     assert.equal(isInternalAppHref('/test-farm/dashboard'), true);
     assert.equal(isInternalAppHref('/test-farm/cycles/1?tab=logs#top'), true);
+    assert.equal(isInternalAppHref('/test-farm/field-diary/exports'), true);
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/budgets/5/exports'),
+        true,
+    );
+    assert.equal(isInternalAppHref('/test-farm/harvests/exports'), true);
+    assert.equal(
+        isInternalAppHref('/test-farm/investor-portal/7/statements'),
+        true,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/assistant?conversation_id=abc'),
+        true,
+    );
     assert.equal(isInternalAppHref('//evil.example/path'), false);
     assert.equal(isInternalAppHref('https://example.com/page'), false);
     assert.equal(
         isInternalAppHref('/test-farm/assistant/messages/m1/attachments/0'),
         false,
     );
+    assert.equal(isInternalAppHref('/test-farm/field-diary/exports/42'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/field-diary/exports/42?download=1'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/budgets/5/exports/42'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/budgets/5/exports/42/download'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/test-farm/harvests/exports/12'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/harvests/sales/exports/12'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/harvests/distributions/exports/12'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/investor-portal/7/statements/99'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/farms/1/production-cycles/2/summary-pdf'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/platform/ai-usage/export'), false);
+    assert.equal(isInternalAppHref('/test-farm/evidence/15'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/evidence/15?variant=thumb'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/test-farm/investor-evidence/15'), false);
+    assert.equal(isInternalAppHref('/storage/private/local/report'), false);
     assert.equal(isInternalAppHref('/test-farm/reports/summary.pdf'), false);
     assert.equal(isInternalAppHref('/test-farm/exports/data.csv?dl=1'), false);
+    assert.equal(isInternalAppHref('/test-farm/exports/data.xlsx?dl=1'), false);
 
     assert.equal(
         stripInlineMarkdownForExport('**Feed** [Cycle 1](/test-farm/cycles/1)'),
@@ -3651,7 +3704,7 @@ test('AssistantMessageContent and AssistantInlineTokens render internal links, t
         '|---|---:|',
         '| [Cycle A](/test-farm/cycles/1) | ₦50,000 |',
         '',
-        'See [Dashboard](/test-farm/dashboard), [Receipt](/test-farm/assistant/messages/m1/attachments/0), and [Docs](https://example.com/docs).',
+        'See [Dashboard](/test-farm/dashboard), [Exports Page](/test-farm/field-diary/exports), [Activity Export](/test-farm/field-diary/exports/42), [Receipt](/test-farm/assistant/messages/m1/attachments/0), and [Docs](https://example.com/docs).',
         '',
         '```sql',
         'SELECT * FROM expenses LIMIT 5;',
@@ -3683,6 +3736,22 @@ test('AssistantMessageContent and AssistantInlineTokens render internal links, t
     );
     assert.ok(dashboardLinkMatch, 'expected internal dashboard link to render');
     assert.doesNotMatch(dashboardLinkMatch[0], /target="_blank"/);
+
+    const exportsIndexMatch = html.match(
+        /<a[^>]*href="\/test-farm\/field-diary\/exports"[^>]*>/,
+    );
+    assert.ok(
+        exportsIndexMatch,
+        'expected internal exports index link to render',
+    );
+    assert.doesNotMatch(exportsIndexMatch[0], /target="_blank"/);
+
+    const exportDownloadMatch = html.match(
+        /<a[^>]*href="\/test-farm\/field-diary\/exports\/42"[^>]*>/,
+    );
+    assert.ok(exportDownloadMatch, 'expected export download link to render');
+    assert.match(exportDownloadMatch[0], /target="_blank"/);
+    assert.match(exportDownloadMatch[0], /rel="noopener noreferrer"/);
 
     // Attachment and external links open in a new tab with rel="noopener noreferrer".
     const attachmentLinkMatch = html.match(
