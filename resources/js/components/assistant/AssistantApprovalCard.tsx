@@ -1,9 +1,22 @@
-import { Check, Pencil, ShieldAlert, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import {
+    AlertCircle,
+    Check,
+    ChevronDown,
+    Pencil,
+    ShieldAlert,
+    X,
+} from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import {
+    formatAssistantToolLabel,
+    isDateField,
+    isNumericField,
+    validateApprovalEditField,
+} from '@/lib/assistantUi';
 import { formatCurrency } from '@/lib/currency';
 import { cn } from '@/lib/utils';
 import type {
@@ -190,16 +203,18 @@ export function AssistantApprovalCard({
     onClear,
 }: AssistantApprovalCardProps) {
     const [editing, setEditing] = useState(false);
+    const [declining, setDeclining] = useState(false);
+    const [declineReason, setDeclineReason] = useState('');
+    const [fieldErrors, setFieldErrors] = useState<
+        Record<string, string | undefined>
+    >({});
     const [draftValues, setDraftValues] = useState<Record<string, string>>(() =>
         buildInitialDrafts(approval),
     );
+    const editContainerRef = useRef<HTMLDivElement | null>(null);
 
     const toolTitle =
-        TOOL_LABELS[approval.tool] ??
-        approval.tool
-            .replace(/Tool$/, '')
-            .replace(/([a-z])([A-Z])/g, '$1 $2')
-            .trim();
+        TOOL_LABELS[approval.tool] ?? formatAssistantToolLabel(approval.tool);
 
     const argumentEntries = useMemo(
         () =>
@@ -233,6 +248,8 @@ export function AssistantApprovalCard({
                     options,
                     currency,
                     isBoolean: typeof value === 'boolean',
+                    isDate: isDateField(path, value),
+                    isNumeric: isNumericField(path, value),
                     isLong: display.length > 60,
                 };
             }),
@@ -266,11 +283,18 @@ export function AssistantApprovalCard({
         }
 
         if (typeof previous === 'number') {
-            const numeric = Number(trimmed);
+            const numeric = Number(trimmed.replace(/,/g, ''));
 
             return trimmed !== '' && Number.isFinite(numeric)
                 ? numeric
                 : previous;
+        }
+
+        if (
+            typeof previous === 'string' &&
+            /(?:^|\.)(?:amount|.*_amount)$/i.test(field.path)
+        ) {
+            return trimmed.replace(/,/g, '');
         }
 
         if (typeof previous === 'boolean') {
@@ -332,24 +356,88 @@ export function AssistantApprovalCard({
         );
     };
 
+    const handleDraftChange = (
+        entry: (typeof argumentEntries)[number],
+        next: string,
+    ) => {
+        setDraftValues((current) => ({
+            ...current,
+            [entry.path]: next,
+        }));
+
+        if (fieldErrors[entry.path]) {
+            const nextError = validateApprovalEditField(
+                entry,
+                next,
+                Boolean(entry.options?.length),
+            );
+            setFieldErrors((current) => ({
+                ...current,
+                [entry.path]: nextError,
+            }));
+        }
+    };
+
     const submitApprove = () => {
+        setDeclining(false);
+        setDeclineReason('');
         onResolve(approval.id, { action: 'approve' });
     };
 
     const submitEdit = () => {
+        const nextErrors: Record<string, string | undefined> = {};
+        let firstInvalidPath: string | null = null;
+
+        for (const entry of argumentEntries) {
+            const error = validateApprovalEditField(
+                entry,
+                draftValues[entry.path] ?? '',
+                Boolean(entry.options?.length),
+            );
+
+            if (error) {
+                nextErrors[entry.path] = error;
+
+                if (!firstInvalidPath) {
+                    firstInvalidPath = entry.path;
+                }
+            }
+        }
+
+        setFieldErrors(nextErrors);
+
+        if (firstInvalidPath) {
+            const fieldId = `approval-${approval.id}-${firstInvalidPath}`;
+            const target = editContainerRef.current?.querySelector<HTMLElement>(
+                `#${CSS.escape(fieldId)}`,
+            );
+            target?.focus();
+
+            return;
+        }
+
         onResolve(approval.id, {
             action: 'edit',
             arguments: coerceEditedArguments(),
         });
         setEditing(false);
+        setFieldErrors({});
     };
 
     const submitReject = () => {
+        const trimmed = declineReason.trim();
         onResolve(approval.id, {
             action: 'reject',
-            reason: 'Declined by user.',
+            reason: trimmed || 'Declined by user.',
         });
+        setDeclining(false);
+        setDeclineReason('');
     };
+
+    const showDeclineNote =
+        selected?.action === 'reject' &&
+        selected.reason.trim() !== '' &&
+        selected.reason.trim() !== 'Declined by user.';
 
     return (
         <div
@@ -427,9 +515,14 @@ export function AssistantApprovalCard({
                 )}
 
                 {editing && (
-                    <div className="mt-3 space-y-2.5 rounded-xl border border-border/75 bg-muted/20 p-3">
+                    <div
+                        ref={editContainerRef}
+                        className="mt-3 space-y-2.5 rounded-xl border border-border/75 bg-muted/20 p-3"
+                    >
                         {argumentEntries.map((entry) => {
                             const fieldId = `approval-${approval.id}-${entry.path}`;
+                            const errorId = `${fieldId}-error`;
+                            const error = fieldErrors[entry.path];
 
                             return (
                                 <div key={entry.path} className="space-y-1">
@@ -449,73 +542,157 @@ export function AssistantApprovalCard({
                                             : ''}
                                     </Label>
                                     {entry.options?.length ? (
-                                        <select
+                                        <div className="relative">
+                                            <select
+                                                id={fieldId}
+                                                value={
+                                                    draftValues[entry.path] ??
+                                                    ''
+                                                }
+                                                aria-invalid={
+                                                    error ? true : false
+                                                }
+                                                aria-describedby={
+                                                    error ? errorId : undefined
+                                                }
+                                                onChange={(event) =>
+                                                    handleDraftChange(
+                                                        entry,
+                                                        event.target.value,
+                                                    )
+                                                }
+                                                className={cn(
+                                                    'min-h-10 w-full appearance-none rounded-lg border bg-background py-2 pr-8 pl-2.5 text-base focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none sm:min-h-9 sm:text-xs',
+                                                    error
+                                                        ? 'border-destructive'
+                                                        : 'border-input',
+                                                )}
+                                                disabled={disabled}
+                                            >
+                                                <option value="" disabled>
+                                                    Select{' '}
+                                                    {entry.label.toLowerCase()}
+                                                </option>
+                                                {entry.options.map((option) => (
+                                                    <option
+                                                        key={option.id}
+                                                        value={String(
+                                                            option.id,
+                                                        )}
+                                                    >
+                                                        {option.name}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                            <ChevronDown
+                                                className="pointer-events-none absolute top-1/2 right-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                                                aria-hidden="true"
+                                            />
+                                        </div>
+                                    ) : entry.isBoolean ? (
+                                        <div className="relative">
+                                            <select
+                                                id={fieldId}
+                                                value={
+                                                    draftValues[entry.path] ??
+                                                    'false'
+                                                }
+                                                aria-invalid={
+                                                    error ? true : false
+                                                }
+                                                aria-describedby={
+                                                    error ? errorId : undefined
+                                                }
+                                                onChange={(event) =>
+                                                    handleDraftChange(
+                                                        entry,
+                                                        event.target.value,
+                                                    )
+                                                }
+                                                className="min-h-10 w-full appearance-none rounded-lg border border-input bg-background py-2 pr-8 pl-2.5 text-base focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none sm:min-h-9 sm:text-xs"
+                                                disabled={disabled}
+                                            >
+                                                <option value="true">
+                                                    Yes
+                                                </option>
+                                                <option value="false">
+                                                    No
+                                                </option>
+                                            </select>
+                                            <ChevronDown
+                                                className="pointer-events-none absolute top-1/2 right-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                                                aria-hidden="true"
+                                            />
+                                        </div>
+                                    ) : !entry.reference && entry.isDate ? (
+                                        <input
                                             id={fieldId}
+                                            type="date"
                                             value={
                                                 draftValues[entry.path] ?? ''
                                             }
-                                            onChange={(event) =>
-                                                setDraftValues((current) => ({
-                                                    ...current,
-                                                    [entry.path]:
-                                                        event.target.value,
-                                                }))
-                                            }
-                                            className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
-                                            disabled={disabled}
-                                        >
-                                            <option value="" disabled>
-                                                Select{' '}
-                                                {entry.label.toLowerCase()}
-                                            </option>
-                                            {entry.options.map((option) => (
-                                                <option
-                                                    key={option.id}
-                                                    value={String(option.id)}
-                                                >
-                                                    {option.name}
-                                                </option>
-                                            ))}
-                                        </select>
-                                    ) : entry.isBoolean ? (
-                                        <select
-                                            id={fieldId}
-                                            value={
-                                                draftValues[entry.path] ??
-                                                'false'
+                                            aria-invalid={error ? true : false}
+                                            aria-describedby={
+                                                error ? errorId : undefined
                                             }
                                             onChange={(event) =>
-                                                setDraftValues((current) => ({
-                                                    ...current,
-                                                    [entry.path]:
-                                                        event.target.value,
-                                                }))
+                                                handleDraftChange(
+                                                    entry,
+                                                    event.target.value,
+                                                )
                                             }
-                                            className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+                                            className={cn(
+                                                'min-h-10 w-full rounded-lg border bg-background px-2.5 text-base focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none sm:min-h-9 sm:text-xs',
+                                                error
+                                                    ? 'border-destructive'
+                                                    : 'border-input',
+                                            )}
                                             disabled={disabled}
-                                        >
-                                            <option value="true">Yes</option>
-                                            <option value="false">No</option>
-                                        </select>
+                                        />
                                     ) : !entry.reference ? (
                                         <Input
                                             id={fieldId}
+                                            inputMode={
+                                                entry.isNumeric
+                                                    ? 'decimal'
+                                                    : 'text'
+                                            }
                                             value={
                                                 draftValues[entry.path] ?? ''
                                             }
-                                            onChange={(event) =>
-                                                setDraftValues((current) => ({
-                                                    ...current,
-                                                    [entry.path]:
-                                                        event.target.value,
-                                                }))
+                                            aria-invalid={error ? true : false}
+                                            aria-describedby={
+                                                error ? errorId : undefined
                                             }
-                                            className="h-9 rounded-lg text-xs"
+                                            onChange={(event) =>
+                                                handleDraftChange(
+                                                    entry,
+                                                    event.target.value,
+                                                )
+                                            }
+                                            className={cn(
+                                                'min-h-10 rounded-lg text-base sm:min-h-9 sm:text-xs',
+                                                entry.isNumeric &&
+                                                    'tabular-nums',
+                                                error && 'border-destructive',
+                                            )}
                                             disabled={disabled}
                                         />
                                     ) : (
                                         <p className="text-xs text-foreground">
                                             {entry.display}
+                                        </p>
+                                    )}
+                                    {error && (
+                                        <p
+                                            id={errorId}
+                                            className="flex items-center gap-1 text-[11px] text-destructive"
+                                        >
+                                            <AlertCircle
+                                                className="size-3 shrink-0"
+                                                aria-hidden="true"
+                                            />
+                                            <span>{error}</span>
                                         </p>
                                     )}
                                 </div>
@@ -525,38 +702,116 @@ export function AssistantApprovalCard({
                 )}
 
                 {selected ? (
-                    <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="mt-3 h-8 rounded-lg text-xs"
-                        disabled={disabled}
-                        onClick={() => onClear(approval.id)}
+                    <div className="mt-3 space-y-2">
+                        {showDeclineNote && (
+                            <p className="rounded-lg border border-destructive/20 bg-destructive/[0.06] px-2.5 py-1.5 text-xs text-destructive">
+                                Note: {selected.reason}
+                            </p>
+                        )}
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="min-h-10 rounded-lg text-xs sm:min-h-8"
+                            disabled={disabled}
+                            onClick={() => onClear(approval.id)}
+                        >
+                            Change choice
+                        </Button>
+                    </div>
+                ) : declining ? (
+                    <div
+                        className="mt-3.5 space-y-2 rounded-xl border border-destructive/25 bg-destructive/[0.04] p-3"
+                        data-testid="assistant-decline-form"
                     >
-                        Change choice
-                    </Button>
+                        <Label
+                            htmlFor={`decline-reason-${approval.id}`}
+                            className="text-xs font-medium text-foreground"
+                        >
+                            Reason for declining (optional)
+                        </Label>
+                        <Input
+                            id={`decline-reason-${approval.id}`}
+                            value={declineReason}
+                            maxLength={500}
+                            placeholder="Optional reason (e.g., wrong category or amount)…"
+                            aria-label="Reason for declining"
+                            className="min-h-10 rounded-lg bg-background text-base sm:min-h-9 sm:text-xs"
+                            disabled={disabled}
+                            onChange={(event) =>
+                                setDeclineReason(event.target.value)
+                            }
+                            onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                    event.preventDefault();
+                                    submitReject();
+                                } else if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    setDeclining(false);
+                                    setDeclineReason('');
+                                }
+                            }}
+                        />
+                        {declineReason.length > 400 && (
+                            <p className="text-right text-[10.5px] text-muted-foreground tabular-nums">
+                                {declineReason.length} / 500
+                            </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <Button
+                                type="button"
+                                variant="destructive"
+                                size="sm"
+                                className="min-h-10 gap-1.5 rounded-lg sm:min-h-8"
+                                disabled={disabled}
+                                onClick={submitReject}
+                            >
+                                <X className="size-3.5" aria-hidden="true" />
+                                <span>Confirm decline</span>
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="min-h-10 rounded-lg text-muted-foreground hover:text-foreground sm:min-h-8"
+                                disabled={disabled}
+                                onClick={() => {
+                                    setDeclining(false);
+                                    setDeclineReason('');
+                                }}
+                            >
+                                Cancel
+                            </Button>
+                        </div>
+                    </div>
                 ) : (
                     <div className="mt-3.5 flex flex-wrap items-center gap-2">
                         {!editing ? (
                             <Button
                                 type="button"
                                 size="sm"
-                                className="h-8 gap-1.5 rounded-lg"
+                                className="min-h-10 gap-1.5 rounded-lg sm:min-h-8"
                                 disabled={disabled}
                                 onClick={submitApprove}
                             >
-                                <Check className="size-3.5" />
+                                <Check
+                                    className="size-3.5"
+                                    aria-hidden="true"
+                                />
                                 <span>Approve</span>
                             </Button>
                         ) : (
                             <Button
                                 type="button"
                                 size="sm"
-                                className="h-8 gap-1.5 rounded-lg"
+                                className="min-h-10 gap-1.5 rounded-lg sm:min-h-8"
                                 disabled={disabled || hasUnresolvedReference}
                                 onClick={submitEdit}
                             >
-                                <Check className="size-3.5" />
+                                <Check
+                                    className="size-3.5"
+                                    aria-hidden="true"
+                                />
                                 <span>Save &amp; Approve</span>
                             </Button>
                         )}
@@ -565,11 +820,15 @@ export function AssistantApprovalCard({
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="h-8 gap-1.5 rounded-lg border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/15 hover:text-destructive"
+                            className="min-h-10 gap-1.5 rounded-lg border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/15 hover:text-destructive sm:min-h-8"
                             disabled={disabled}
-                            onClick={submitReject}
+                            onClick={() => {
+                                setEditing(false);
+                                setFieldErrors({});
+                                setDeclining(true);
+                            }}
                         >
-                            <X className="size-3.5" />
+                            <X className="size-3.5" aria-hidden="true" />
                             <span>Decline</span>
                         </Button>
 
@@ -577,11 +836,14 @@ export function AssistantApprovalCard({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            className="ml-auto h-8 gap-1.5 rounded-lg text-muted-foreground hover:text-foreground"
+                            className="ml-auto min-h-10 gap-1.5 rounded-lg text-muted-foreground hover:text-foreground sm:min-h-8"
                             disabled={disabled}
-                            onClick={() => setEditing((current) => !current)}
+                            onClick={() => {
+                                setFieldErrors({});
+                                setEditing((current) => !current);
+                            }}
                         >
-                            <Pencil className="size-3.5" />
+                            <Pencil className="size-3.5" aria-hidden="true" />
                             <span>{editing ? 'Back' : 'Edit'}</span>
                         </Button>
                     </div>

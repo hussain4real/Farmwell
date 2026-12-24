@@ -2,6 +2,7 @@ import { Form, Head, Link, setLayoutProps, usePage } from '@inertiajs/react';
 import { useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
+import { clearAssistantDrafts } from '@/lib/assistantUi';
 import { routes } from '@/routes';
 
 type VerifyEmailProps = {
@@ -54,6 +55,7 @@ export default function VerifyEmail({ status }: VerifyEmailProps) {
                             href={routes.logout()}
                             method="post"
                             as="button"
+                            onClick={() => clearAssistantDrafts()}
                             className="mx-auto block text-sm text-foreground underline decoration-neutral-300 underline-offset-4 transition-colors duration-300 ease-out hover:decoration-current! dark:decoration-neutral-500"
                         >
                             Log out
