@@ -291,6 +291,7 @@ export function useFarmwellAssistant(
     const [searchHasMore, setSearchHasMore] = useState(false);
     const [serverSearchActive, setServerSearchActive] = useState(false);
     const [searchingConversations, setSearchingConversations] = useState(false);
+    const [searchRevision, setSearchRevision] = useState(0);
 
     const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
         null,
@@ -487,6 +488,31 @@ export function useFarmwellAssistant(
 
         setLoadingMoreConversationsSync(false);
     }, [setLoadingMoreConversationsSync]);
+
+    const refreshActiveServerSearch = useCallback((): void => {
+        abortConversationSearch();
+        cancelPendingLoadMore();
+        conversationsListSeqRef.current += 1;
+
+        if (
+            conversationSearchQueryRef.current.trim() &&
+            hasMoreConversationsRef.current
+        ) {
+            setSearchResultsSync([]);
+            setSearchHasMoreSync(false);
+            setServerSearchActiveSync(false);
+            setSearchingConversations(true);
+            setSearchRevision((prev) => prev + 1);
+        } else {
+            setSearchingConversations(false);
+        }
+    }, [
+        abortConversationSearch,
+        cancelPendingLoadMore,
+        setSearchHasMoreSync,
+        setSearchResultsSync,
+        setServerSearchActiveSync,
+    ]);
 
     const resetConversationListState = useCallback((): void => {
         abortConversationSearch();
@@ -1128,8 +1154,7 @@ export function useFarmwellAssistant(
 
                 if (response.status === 404) {
                     deletedConversationIdsRef.current.add(conversationId);
-                    cancelPendingLoadMore();
-                    conversationsListSeqRef.current += 1;
+                    refreshActiveServerSearch();
                     setConversationsSync((prev) =>
                         prev.filter((c) => c.id !== conversationId),
                     );
@@ -1173,8 +1198,7 @@ export function useFarmwellAssistant(
                 }
 
                 deletedConversationIdsRef.current.add(conversationId);
-                cancelPendingLoadMore();
-                conversationsListSeqRef.current += 1;
+                refreshActiveServerSearch();
                 setConversationsSync((prev) =>
                     prev.filter((c) => c.id !== conversationId),
                 );
@@ -1196,9 +1220,9 @@ export function useFarmwellAssistant(
             }
         },
         [
-            cancelPendingLoadMore,
             deleting,
             loadHistory,
+            refreshActiveServerSearch,
             setActiveConversationIdSync,
             setConversationsSync,
             setErrorMessageSync,
@@ -2203,6 +2227,7 @@ export function useFarmwellAssistant(
     );
 
     useEffect(() => {
+        void searchRevision;
         const trimmed = conversationSearchQuery.trim();
         const slug = activeTeam?.slug;
 
@@ -2220,6 +2245,13 @@ export function useFarmwellAssistant(
         searchAbortControllerRef.current = controller;
 
         const timer = setTimeout(() => {
+            if (
+                controller.signal.aborted ||
+                requestSeq !== conversationsListSeqRef.current
+            ) {
+                return;
+            }
+
             setSearchingConversations(true);
             void (async () => {
                 try {
@@ -2282,9 +2314,6 @@ export function useFarmwellAssistant(
                 } finally {
                     if (searchAbortControllerRef.current === controller) {
                         searchAbortControllerRef.current = null;
-                    }
-
-                    if (requestSeq === conversationsListSeqRef.current) {
                         setSearchingConversations(false);
                     }
                 }
@@ -2305,6 +2334,7 @@ export function useFarmwellAssistant(
         canUseAssistant,
         conversationSearchQuery,
         hasMoreConversations,
+        searchRevision,
         setSearchHasMoreSync,
         setSearchResultsSync,
         setServerSearchActiveSync,
@@ -2347,12 +2377,13 @@ export function useFarmwellAssistant(
             return;
         }
 
+        const query = conversationSearchQueryRef.current.trim();
         const isSearching =
-            Boolean(conversationSearchQueryRef.current.trim()) &&
+            Boolean(query) &&
             hasMoreConversationsRef.current &&
             serverSearchActiveRef.current;
-        const canLoad = isSearching
-            ? searchHasMoreRef.current
+        const canLoad = query
+            ? isSearching && searchHasMoreRef.current
             : hasMoreConversationsRef.current;
 
         if (!canLoad) {
@@ -2362,7 +2393,6 @@ export function useFarmwellAssistant(
         const offset = isSearching
             ? searchResultsRef.current.length
             : conversationsRef.current.length;
-        const query = conversationSearchQueryRef.current.trim();
         const requestSeq = ++conversationsListSeqRef.current;
         const scope = scopeKeyRef.current;
         const controller = new AbortController();
@@ -2529,8 +2559,7 @@ export function useFarmwellAssistant(
 
                 if (response.status === 404) {
                     deletedConversationIdsRef.current.add(id);
-                    cancelPendingLoadMore();
-                    conversationsListSeqRef.current += 1;
+                    refreshActiveServerSearch();
                     setConversationsSync((prev) =>
                         prev.filter((item) => item.id !== id),
                     );
@@ -2583,7 +2612,30 @@ export function useFarmwellAssistant(
                     );
 
                 setConversationsSync(applyTitle);
-                setSearchResultsSync(applyTitle);
+
+                const activeQuery = conversationSearchQueryRef.current
+                    .trim()
+                    .toLowerCase();
+
+                if (activeQuery && hasMoreConversationsRef.current) {
+                    const wasInSearchResults = searchResultsRef.current.some(
+                        (item) => item.id === id,
+                    );
+                    const nextMatches = updatedTitle
+                        .toLowerCase()
+                        .includes(activeQuery);
+
+                    if (
+                        !serverSearchActiveRef.current ||
+                        wasInSearchResults !== nextMatches
+                    ) {
+                        refreshActiveServerSearch();
+                    } else {
+                        setSearchResultsSync(applyTitle);
+                    }
+                } else {
+                    setSearchResultsSync(applyTitle);
+                }
 
                 return { ok: true };
             } catch {
@@ -2599,7 +2651,7 @@ export function useFarmwellAssistant(
         },
         [
             canUseAssistant,
-            cancelPendingLoadMore,
+            refreshActiveServerSearch,
             setConversationsSync,
             setRenamingConversationIdSync,
             setSearchResultsSync,

@@ -42,13 +42,43 @@ function createHookRunner(hookFn, options = {}) {
     const refs = [];
     const memos = [];
     const effects = [];
+    const effectSlots = [];
+    const pendingEffects = [];
 
     return {
         effects,
+        flushEffects() {
+            while (pendingEffects.length > 0) {
+                const { idx, create } = pendingEffects.shift();
+                const slot = effectSlots[idx];
+
+                if (typeof slot.cleanup === 'function') {
+                    slot.cleanup();
+                    slot.cleanup = undefined;
+                }
+
+                const cleanup = create();
+
+                if (typeof cleanup === 'function') {
+                    slot.cleanup = cleanup;
+                }
+            }
+        },
+        unmount() {
+            pendingEffects.length = 0;
+
+            for (const slot of effectSlots) {
+                if (typeof slot?.cleanup === 'function') {
+                    slot.cleanup();
+                    slot.cleanup = undefined;
+                }
+            }
+        },
         render(...args) {
             let stateIndex = 0;
             let refIndex = 0;
             let memoIndex = 0;
+            let effectIndex = 0;
             const prevDispatcher = internals.H;
             const stateChanges = options.onStateChange;
 
@@ -107,7 +137,26 @@ function createHookRunner(hookFn, options = {}) {
 
                     return memos[idx].value;
                 },
-                useEffect(create) {
+                useEffect(create, deps) {
+                    if (options.trackEffectDeps) {
+                        const idx = effectIndex++;
+                        const previous = effectSlots[idx];
+
+                        if (
+                            !previous ||
+                            !deps ||
+                            !depsEqual(previous.deps, deps)
+                        ) {
+                            effectSlots[idx] = {
+                                deps,
+                                cleanup: previous?.cleanup,
+                            };
+                            pendingEffects.push({ idx, create });
+                        }
+
+                        return;
+                    }
+
                     if (options.collectEffects) {
                         effects.push(create);
                     }
@@ -2312,5 +2361,455 @@ test('useFarmwellAssistant drops previous workspace conversations after workspac
     }
 });
 
+test('useFarmwellAssistant restarts pending server search after deleting a nonactive conversation', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
 
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
 
+    let harvestSearchAttempts = 0;
+    let firstHarvestSearchAborted = false;
+    let betaSearchAttempts = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Alpha chat',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Beta chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                        {
+                            id: 'c3',
+                            title: 'Beta two',
+                            updated_at: '2026-12-22T12:00:00Z',
+                        },
+                        {
+                            id: 'c4',
+                            title: 'Beta four',
+                            updated_at: '2026-12-21T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?q=harvest&limit=20') {
+            harvestSearchAttempts += 1;
+
+            if (harvestSearchAttempts === 1) {
+                return await new Promise((_, reject) => {
+                    init.signal?.addEventListener('abort', () => {
+                        firstHarvestSearchAborted = true;
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                });
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c9',
+                            title: 'Harvest report',
+                            updated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?q=beta&limit=20') {
+            betaSearchAttempts += 1;
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c4',
+                            title: 'Beta four',
+                            updated_at: '2026-12-21T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            init?.method === 'DELETE' &&
+            (url === '/test-farm/assistant/conversations/c2' ||
+                url === '/test-farm/assistant/conversations/c3')
+        ) {
+            return new Response(null, { status: 204 });
+        }
+
+        throw new Error(`Unexpected URL: ${init?.method ?? 'GET'} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        // 1. Delete while server search request is in-flight.
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 340));
+
+        assert.equal(harvestSearchAttempts, 1);
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, true);
+
+        await hook.deleteConversation('c2');
+        assert.equal(firstHarvestSearchAborted, true);
+
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(harvestSearchAttempts, 2);
+        assert.equal(hook.searchingConversations, false);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+        assert.equal(
+            hook.conversations.some((c) => c.id === 'c2'),
+            false,
+        );
+
+        // 2. Delete while server search is still inside the 300ms debounce window.
+        hook.setConversationSearchQuery('beta');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        await hook.deleteConversation('c3');
+        assert.equal(betaSearchAttempts, 0);
+
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 360));
+
+        hook = runner.render();
+        assert.equal(betaSearchAttempts, 1);
+        assert.equal(hook.searchingConversations, false);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c4'],
+        );
+        assert.equal(
+            hook.conversations.some((c) => c.id === 'c3'),
+            false,
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant refreshes search pagination when rename changes query membership', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const requestedUrls = [];
+    let searchRows = [
+        {
+            id: 'c9',
+            title: 'Harvest plan',
+            updated_at: '2026-12-20T12:00:00Z',
+        },
+        {
+            id: 'c10',
+            title: 'Late harvest',
+            updated_at: '2026-12-19T12:00:00Z',
+        },
+        {
+            id: 'c11',
+            title: 'Winter harvest',
+            updated_at: '2026-12-18T12:00:00Z',
+        },
+    ];
+    let conversations = [
+        {
+            id: 'c1',
+            title: 'Alpha feed',
+            updated_at: '2026-12-24T12:00:00Z',
+        },
+        {
+            id: 'c2',
+            title: 'Beta budget',
+            updated_at: '2026-12-23T12:00:00Z',
+        },
+    ];
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+        requestedUrls.push(`${method} ${url}`);
+
+        if (method === 'GET' && url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations,
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'PATCH' &&
+            url.startsWith('/test-farm/assistant/conversations/')
+        ) {
+            const id = url.split('/').pop();
+            const body = JSON.parse(String(init.body));
+
+            const updateRow = (item) =>
+                item.id === id ? { ...item, title: body.title } : item;
+            conversations = conversations.map(updateRow);
+            searchRows = searchRows.map(updateRow);
+
+            const target =
+                searchRows.find((item) => item.id === id) ??
+                conversations.find((item) => item.id === id);
+
+            if (
+                target &&
+                !searchRows.some((item) => item.id === id) &&
+                body.title.toLowerCase().includes('harvest')
+            ) {
+                searchRows = [target, ...searchRows];
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversation: target ?? {
+                        id,
+                        title: body.title,
+                        updated_at: '2026-12-20T12:00:00Z',
+                    },
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url.startsWith('/test-farm/assistant/conversations?')
+        ) {
+            const parsed = new URL(url, 'http://localhost');
+            const query = (parsed.searchParams.get('q') ?? '').toLowerCase();
+            const offset = Number(parsed.searchParams.get('offset') ?? '0');
+            const matches = searchRows.filter((item) =>
+                item.title.toLowerCase().includes(query),
+            );
+            const page = matches.slice(offset, offset + 1);
+
+            return new Response(
+                JSON.stringify({
+                    conversations: page,
+                    hasMore: offset + page.length < matches.length,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+        assert.equal(hook.displayedHasMore, true);
+
+        // 1. Renaming while staying a match updates in place with no extra search request.
+        const beforeStayMatch = requestedUrls.filter((entry) =>
+            entry.includes('?q=harvest'),
+        ).length;
+        const stayResult = await hook.renameConversation('c9', 'Harvest 2026');
+        assert.equal(stayResult.ok, true);
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(
+            requestedUrls.filter((entry) => entry.includes('?q=harvest'))
+                .length,
+            beforeStayMatch,
+        );
+        assert.equal(hook.displayedConversations[0]?.title, 'Harvest 2026');
+
+        // 2. Renaming out of the query removes c9 immediately and restarts pagination from offset 0.
+        const leaveResult = await hook.renameConversation(
+            'c9',
+            'Irrigation schedule',
+        );
+        assert.equal(leaveResult.ok, true);
+        hook = runner.render();
+        assert.equal(
+            hook.displayedConversations.some((c) => c.id === 'c9'),
+            false,
+        );
+        assert.equal(hook.searchingConversations, true);
+
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c10'],
+        );
+        assert.equal(hook.displayedHasMore, true);
+
+        await hook.loadMoreConversations();
+        hook = runner.render();
+        assert.ok(
+            requestedUrls.includes(
+                'GET /test-farm/assistant/conversations?offset=1&limit=20&q=harvest',
+            ),
+        );
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c10', 'c11'],
+        );
+        assert.equal(hook.displayedHasMore, false);
+
+        // 3. Renaming a non-matching row into the query refreshes search so it appears.
+        const beforeEnterMatch = requestedUrls.filter(
+            (entry) =>
+                entry ===
+                'GET /test-farm/assistant/conversations?q=harvest&limit=20',
+        ).length;
+        const enterResult = await hook.renameConversation(
+            'c1',
+            'Autumn harvest',
+        );
+        assert.equal(enterResult.ok, true);
+
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(
+            requestedUrls.filter(
+                (entry) =>
+                    entry ===
+                    'GET /test-farm/assistant/conversations?q=harvest&limit=20',
+            ).length,
+            beforeEnterMatch + 1,
+        );
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c1'],
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
