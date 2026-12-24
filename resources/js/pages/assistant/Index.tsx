@@ -98,6 +98,8 @@ export default function AssistantIndex({ initialConversationId }: Props) {
         conversationSearchQuery,
         setConversationSearchQuery,
         searchingConversations,
+        conversationSearchError,
+        retryConversationSearch,
         activeConversationId,
         messages,
         pendingApprovals,
@@ -317,12 +319,14 @@ export default function AssistantIndex({ initialConversationId }: Props) {
             hasMore={displayedHasMore}
             searching={searchingConversations}
             searchQuery={conversationSearchQuery}
+            searchError={conversationSearchError}
             streaming={streaming}
             deleting={deleting}
             renamingConversationId={renamingConversationId}
             isMobileSheet={isMobileSheet}
             idPrefix={isMobileSheet ? 'mobile' : 'desktop'}
             onSearchChange={setConversationSearchQuery}
+            onRetrySearch={retryConversationSearch}
             onSelectConversation={(id) =>
                 handleSelectConversation(id, isMobileSheet)
             }

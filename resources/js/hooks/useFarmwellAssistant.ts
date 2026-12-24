@@ -292,6 +292,9 @@ export function useFarmwellAssistant(
     const [serverSearchActive, setServerSearchActive] = useState(false);
     const [searchingConversations, setSearchingConversations] = useState(false);
     const [searchRevision, setSearchRevision] = useState(0);
+    const [conversationSearchError, setConversationSearchError] = useState<
+        string | null
+    >(null);
 
     const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
         null,
@@ -306,6 +309,7 @@ export function useFarmwellAssistant(
     const renamedConversationsRef = useRef<
         Map<string, { seq: number; title: string }>
     >(new Map());
+    const unreconciledConversationIdsRef = useRef<Set<string>>(new Set());
     const streamAbortControllerRef = useRef<AbortController | null>(null);
     const lastFailedRequestRef = useRef<FailedPromptSnapshot | null>(null);
     const optimisticPreviewUrlsRef = useRef<string[]>([]);
@@ -497,6 +501,7 @@ export function useFarmwellAssistant(
         abortConversationSearch();
         cancelPendingLoadMore();
         conversationsListSeqRef.current += 1;
+        setConversationSearchError(null);
 
         if (
             conversationSearchQueryRef.current.trim() &&
@@ -517,6 +522,17 @@ export function useFarmwellAssistant(
         setSearchResultsSync,
         setServerSearchActiveSync,
     ]);
+
+    const retryConversationSearch = useCallback((): void => {
+        if (
+            !conversationSearchQueryRef.current.trim() ||
+            !hasMoreConversationsRef.current
+        ) {
+            return;
+        }
+
+        refreshActiveServerSearch();
+    }, [refreshActiveServerSearch]);
 
     const applyPendingRenames = useCallback(
         (
@@ -551,9 +567,11 @@ export function useFarmwellAssistant(
         conversationsListSeqRef.current += 1;
         deletedConversationIdsRef.current.clear();
         renamedConversationsRef.current.clear();
+        unreconciledConversationIdsRef.current.clear();
         conversationsWorkspaceSlugRef.current = null;
         conversationSearchQueryRef.current = '';
         setConversationSearchQueryState('');
+        setConversationSearchError(null);
         setConversationsSync([]);
         setHasMoreConversationsSync(false);
         setRenamingConversationIdSync(null);
@@ -1026,17 +1044,73 @@ export function useFarmwellAssistant(
                           )
                         : [];
 
-                conversationsWorkspaceSlugRef.current = slug;
-                setConversationsSync(
+                const prevConversations = conversationsRef.current;
+                const prevHasMore = hasMoreConversationsRef.current;
+                const nextConversations =
                     retainedOlder.length > 0
                         ? [...fresh, ...retainedOlder]
-                        : fresh,
-                );
-                setHasMoreConversationsSync(
+                        : fresh;
+                const nextHasMore =
                     retainedOlder.length > 0
-                        ? hasMoreConversationsRef.current
-                        : Boolean(payload.hasMoreConversations),
-                );
+                        ? prevHasMore
+                        : Boolean(payload.hasMoreConversations);
+                const activeQuery = conversationSearchQueryRef.current
+                    .trim()
+                    .toLowerCase();
+                const unreconciledIds = unreconciledConversationIdsRef.current;
+                let shouldRefreshSearch = false;
+
+                if (activeQuery && nextHasMore) {
+                    if (!sameWorkspaceList || !prevHasMore) {
+                        shouldRefreshSearch = true;
+                    } else {
+                        const prevById = new Map(
+                            prevConversations.map((conv) => [conv.id, conv]),
+                        );
+                        const searchById = new Map(
+                            searchResultsRef.current.map((conv) => [
+                                conv.id,
+                                conv,
+                            ]),
+                        );
+
+                        for (const conv of fresh) {
+                            const prev = prevById.get(conv.id);
+                            const changed =
+                                !prev ||
+                                unreconciledIds.has(conv.id) ||
+                                (prev.title ?? '') !== (conv.title ?? '') ||
+                                (prev.updated_at ?? null) !==
+                                    (conv.updated_at ?? null);
+
+                            if (!changed) {
+                                continue;
+                            }
+
+                            const matchesQuery = (conv.title || '')
+                                .toLowerCase()
+                                .includes(activeQuery);
+
+                            if (matchesQuery || searchById.has(conv.id)) {
+                                shouldRefreshSearch = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                for (const conv of fresh) {
+                    unreconciledIds.delete(conv.id);
+                }
+
+                conversationsWorkspaceSlugRef.current = slug;
+                setConversationsSync(nextConversations);
+                setHasMoreConversationsSync(nextHasMore);
+
+                if (shouldRefreshSearch) {
+                    refreshActiveServerSearch();
+                }
+
                 setActiveConversationIdSync(
                     payload.activeConversationId ?? null,
                 );
@@ -1082,6 +1156,7 @@ export function useFarmwellAssistant(
             applyPendingRenames,
             canUseAssistant,
             isCrossWorkspaceContext,
+            refreshActiveServerSearch,
             revokeOptimisticPreviewUrls,
             scrollDown,
             setActiveConversationIdSync,
@@ -1493,6 +1568,8 @@ export function useFarmwellAssistant(
                             if (prev.some((item) => item.id === convId)) {
                                 return prev;
                             }
+
+                            unreconciledConversationIdsRef.current.add(convId);
 
                             return [
                                 {
@@ -2252,6 +2329,7 @@ export function useFarmwellAssistant(
             setSearchResultsSync([]);
             setSearchHasMoreSync(false);
             setServerSearchActiveSync(false);
+            setConversationSearchError(null);
             setSearchingConversations(
                 Boolean(next.trim() && hasMoreConversationsRef.current),
             );
@@ -2292,6 +2370,7 @@ export function useFarmwellAssistant(
             }
 
             setSearchingConversations(true);
+            setConversationSearchError(null);
             void (async () => {
                 try {
                     const renameSnapshotSeq = renameSeqRef.current;
@@ -2317,7 +2396,37 @@ export function useFarmwellAssistant(
                     }
 
                     if (!response.ok) {
+                        let message =
+                            response.status === 429
+                                ? 'Too many search requests. Wait a moment and try again.'
+                                : 'Unable to search all conversations right now.';
+
+                        if (response.status !== 429) {
+                            try {
+                                const errPayload = (await response.json()) as {
+                                    message?: string;
+                                };
+
+                                if (errPayload.message) {
+                                    message = errPayload.message;
+                                }
+                            } catch {
+                                // Keep default fallback error message
+                            }
+                        }
+
+                        if (
+                            requestSeq !== conversationsListSeqRef.current ||
+                            scope !== scopeKeyRef.current ||
+                            activeTeamRef.current?.slug !== slug
+                        ) {
+                            return;
+                        }
+
+                        setSearchResultsSync([]);
+                        setSearchHasMoreSync(false);
                         setServerSearchActiveSync(false);
+                        setConversationSearchError(message);
 
                         return;
                     }
@@ -2346,13 +2455,19 @@ export function useFarmwellAssistant(
                     );
                     setSearchHasMoreSync(Boolean(payload.hasMore));
                     setServerSearchActiveSync(true);
+                    setConversationSearchError(null);
                 } catch {
                     if (
                         requestSeq === conversationsListSeqRef.current &&
                         scope === scopeKeyRef.current &&
                         !controller.signal.aborted
                     ) {
+                        setSearchResultsSync([]);
+                        setSearchHasMoreSync(false);
                         setServerSearchActiveSync(false);
+                        setConversationSearchError(
+                            'Unable to search all conversations right now.',
+                        );
                     }
                 } finally {
                     if (searchAbortControllerRef.current === controller) {
@@ -2391,6 +2506,10 @@ export function useFarmwellAssistant(
     const effectiveSearchingConversations = Boolean(
         trimmedSearchQuery && hasMoreConversations && searchingConversations,
     );
+    const effectiveConversationSearchError =
+        trimmedSearchQuery && hasMoreConversations
+            ? conversationSearchError
+            : null;
     const displayedConversations = useMemo(() => {
         if (!trimmedSearchQuery) {
             return conversations;
@@ -2735,6 +2854,8 @@ export function useFarmwellAssistant(
         conversationSearchQuery,
         setConversationSearchQuery,
         searchingConversations: effectiveSearchingConversations,
+        conversationSearchError: effectiveConversationSearchError,
+        retryConversationSearch,
         activeConversationId,
         messages,
         pendingApprovals,

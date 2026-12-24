@@ -1675,6 +1675,60 @@ test('AssistantConversationList and AssistantMessageList render Batch 2 sidebar 
     assert.match(emptySearchHtml, /No conversations matching/);
     assert.match(emptySearchHtml, /Clear search/);
 
+    const searchingHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            hasMore: false,
+            searching: true,
+            searchQuery: 'harvest',
+        }),
+    );
+    assert.match(searchingHtml, /data-testid="assistant-searching-status"/);
+    assert.doesNotMatch(searchingHtml, /No past conversations yet/);
+
+    const emptySearchErrorHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            hasMore: false,
+            searching: false,
+            searchQuery: 'harvest',
+            searchError:
+                'Too many search requests. Wait a moment and try again.',
+            onRetrySearch: () => {},
+        }),
+    );
+    assert.match(emptySearchErrorHtml, /data-testid="assistant-search-error"/);
+    assert.match(emptySearchErrorHtml, /data-testid="assistant-retry-search"/);
+    assert.match(emptySearchErrorHtml, /Too many search requests/);
+    assert.doesNotMatch(emptySearchErrorHtml, /No conversations matching/);
+
+    const partialSearchErrorHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [baseProps.conversations[0]],
+            hasMore: false,
+            searching: false,
+            searchQuery: 'harvest',
+            searchError: 'Unable to search all conversations right now.',
+            onRetrySearch: () => {},
+        }),
+    );
+    assert.match(
+        partialSearchErrorHtml,
+        /data-testid="assistant-search-error"/,
+    );
+    assert.match(
+        partialSearchErrorHtml,
+        /Showing matches from loaded conversations only/,
+    );
+    assert.match(
+        partialSearchErrorHtml,
+        /data-testid="assistant-retry-search"/,
+    );
+    assert.match(partialSearchErrorHtml, /Today chat/);
+
     const emptyListHtml = renderToString(
         h(AssistantMessageList, {
             messages: [],
@@ -3071,4 +3125,384 @@ test('useFarmwellAssistant preserves renamed titles against in-flight history an
         globalThis.document = origDocument;
     }
 });
+
+test('useFarmwellAssistant refreshes active server search when post-stream loadHistory adds a matching conversation', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const baseConversations = [
+        {
+            id: 'c1',
+            title: 'Alpha feed',
+            updated_at: '2026-12-24T12:00:00Z',
+        },
+        {
+            id: 'c2',
+            title: 'Beta budget',
+            updated_at: '2026-12-23T12:00:00Z',
+        },
+    ];
+    let created = false;
+    let searchCalls = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+
+        if (
+            method === 'GET' &&
+            (url === '/test-farm/assistant' ||
+                url === '/test-farm/assistant?conversation_id=c9')
+        ) {
+            return new Response(
+                JSON.stringify({
+                    conversations: baseConversations,
+                    hasMoreConversations: true,
+                    activeConversationId: url.includes('c9') ? 'c9' : 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant?conversation_id=c_new'
+        ) {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c_new',
+                            title: 'Show harvest yield',
+                            updated_at: '2026-12-24T12:10:00Z',
+                        },
+                        ...baseConversations,
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c_new',
+                    messages: [
+                        {
+                            id: 'u-1',
+                            role: 'user',
+                            content: 'Show harvest yield',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                        {
+                            id: 'a-1',
+                            role: 'assistant',
+                            content: 'Here is your yield summary.',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                    ],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations/c_new/suggestions'
+        ) {
+            return new Response(JSON.stringify({ suggestions: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+
+        if (method === 'POST' && url === '/test-farm/assistant/messages') {
+            created = true;
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"c_new"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"Here is your yield summary."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations?q=harvest&limit=20'
+        ) {
+            searchCalls += 1;
+            const rows = created
+                ? [
+                      {
+                          id: 'c_new',
+                          title: 'Show harvest yield',
+                          updated_at: '2026-12-24T12:10:00Z',
+                      },
+                      {
+                          id: 'c9',
+                          title: 'Harvest plan',
+                          updated_at: '2026-12-20T12:00:00Z',
+                      },
+                  ]
+                : [
+                      {
+                          id: 'c9',
+                          title: 'Harvest plan',
+                          updated_at: '2026-12-20T12:00:00Z',
+                      },
+                  ];
+
+            return new Response(
+                JSON.stringify({ conversations: rows, hasMore: false }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(searchCalls, 1);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+
+        // Selecting an existing conversation with unchanged history does not rerun server search.
+        await hook.selectConversation('c9');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        hook = runner.render();
+        assert.equal(searchCalls, 1);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+
+        // Creating a new matching conversation refreshes the active search after post-stream loadHistory.
+        hook.startNewConversation();
+        hook = runner.render();
+        await hook.sendPrompt('Show harvest yield');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 360));
+
+        hook = runner.render();
+        assert.equal(searchCalls, 2);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c_new', 'c9'],
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('useFarmwellAssistant surfaces failed server searches and retries cleanly', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    let searchAttempt = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+
+        if (method === 'GET' && url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Alpha feed',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations?q=harvest&limit=20'
+        ) {
+            searchAttempt += 1;
+
+            if (searchAttempt === 1) {
+                return new Response(
+                    JSON.stringify({ message: 'Too many requests.' }),
+                    {
+                        status: 429,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            if (searchAttempt === 2) {
+                throw new Error('Network down');
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c9',
+                            title: 'Harvest report',
+                            updated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    hasMore: true,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        // 1. HTTP 429 surfaces throttle error instead of pretending search completed empty.
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.match(hook.conversationSearchError ?? '', /Too many search/);
+        assert.equal(hook.displayedHasMore, false);
+
+        // 2. Retry hitting network failure surfaces generic search error.
+        hook.retryConversationSearch();
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.equal(
+            hook.conversationSearchError,
+            'Unable to search all conversations right now.',
+        );
+
+        // 3. Retry succeeding clears the error and restores server search results + pagination.
+        hook.retryConversationSearch();
+        hook = runner.render();
+        runner.flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+        assert.equal(hook.conversationSearchError, null);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+        assert.equal(hook.displayedHasMore, true);
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
 
