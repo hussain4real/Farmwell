@@ -3,23 +3,38 @@ import {
     ArrowUpRight,
     Check,
     CheckCircle2,
+    ChevronDown,
     Copy,
     CornerDownRight,
     FileText,
     Loader2,
+    RotateCcw,
     Sparkles,
     Sprout,
+    Wrench,
+    X,
     XCircle,
 } from 'lucide-react';
+import { useState } from 'react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+    Collapsible,
+    CollapsibleContent,
+    CollapsibleTrigger,
+} from '@/components/ui/collapsible';
 import type {
     AssistantApprovalDecision,
     AssistantMessage,
     AssistantWorkspaceOption,
     PendingApprovalItem,
+    ToolCallSummary,
 } from '@/hooks/useFarmwellAssistant';
+import {
+    formatAssistantToolLabel,
+    summarizeToolCalls,
+} from '@/lib/assistantUi';
 import { cn } from '@/lib/utils';
 import { AssistantApprovalCard } from './AssistantApprovalCard';
 import { AssistantInputCard } from './AssistantInputCard';
@@ -36,6 +51,7 @@ export type AssistantMessageListProps = {
     loadingSuggestions: boolean;
     streaming: boolean;
     errorMessage: string | null;
+    canRetry?: boolean;
     copiedMessageId: string | null;
     activeWorkspaceName?: string | null;
     isCrossWorkspace?: boolean;
@@ -48,41 +64,15 @@ export type AssistantMessageListProps = {
         decision: AssistantApprovalDecision,
     ) => void;
     onClearApproval: (id: string) => void;
+    onApproveAll?: () => void;
+    onRetry?: () => void;
+    onDismissError?: () => void;
     onSelectClarificationWorkspace: (
         workspace: AssistantWorkspaceOption,
         originalPrompt: string,
     ) => void;
     onSwitchWorkspace: (workspace: AssistantWorkspaceOption) => void;
 };
-
-const TOOL_DISPLAY_LABELS: Record<string, string> = {
-    ListPendingApprovalsTool: 'Pending approvals',
-    GetFinanceSummaryTool: 'Finance summary',
-    GetInvestorSummaryTool: 'Investor summary',
-    GetWorkspaceOverviewTool: 'Workspace overview',
-    QueryWorkspaceTool: 'Workspace search',
-    RecordExpenseTool: 'Record expense',
-    CorrectExpenseTool: 'Correct expense',
-    RecordFarmActivityTool: 'Record farm activity',
-    RecordDailyLogTool: 'Record daily log',
-    CreateFundingPhaseTool: 'Funding request',
-    RecordFundingReleaseTool: 'Funding release',
-    UpdateAgreementFundingTool: 'Agreement funding',
-    UpdateFundingRequestTool: 'Update funding request',
-    DecideApprovalRequestTool: 'Approval decision',
-    ReplyToClarificationTool: 'Clarification reply',
-};
-
-function formatToolName(name: string): string {
-    if (TOOL_DISPLAY_LABELS[name]) {
-        return TOOL_DISPLAY_LABELS[name];
-    }
-
-    return name
-        .replace(/Tool$/, '')
-        .replace(/([a-z])([A-Z])/g, '$1 $2')
-        .trim();
-}
 
 function activeToolLabel(message: AssistantMessage): string {
     const running = [...message.tool_calls]
@@ -93,7 +83,114 @@ function activeToolLabel(message: AssistantMessage): string {
         return 'Thinking…';
     }
 
-    return `Checking ${formatToolName(running.name).toLowerCase()}…`;
+    return `Checking ${formatAssistantToolLabel(running.name).toLowerCase()}…`;
+}
+
+function ToolCallBadge({
+    call,
+    streaming,
+}: {
+    call: ToolCallSummary;
+    streaming: boolean;
+}) {
+    return (
+        <Badge
+            variant="outline"
+            className={cn(
+                'gap-1 rounded-full border-border/70 bg-muted/40 px-2 py-0 text-[11px] font-normal',
+                call.answered && !call.denied && call.successful
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : call.denied || !call.successful
+                      ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                      : undefined,
+            )}
+        >
+            {streaming && !call.answered ? (
+                <Loader2 className="size-2.5 animate-spin" aria-hidden="true" />
+            ) : call.denied || !call.successful ? (
+                <XCircle className="size-2.5" aria-hidden="true" />
+            ) : (
+                <CheckCircle2 className="size-2.5" aria-hidden="true" />
+            )}
+            <span>{formatAssistantToolLabel(call.name)}</span>
+        </Badge>
+    );
+}
+
+function MessageToolCalls({
+    calls,
+    streaming,
+}: {
+    calls: ToolCallSummary[];
+    streaming: boolean;
+}) {
+    const [expanded, setExpanded] = useState(false);
+
+    if (calls.length === 0) {
+        return null;
+    }
+
+    const summary = summarizeToolCalls(calls, streaming);
+
+    if (summary.shouldCollapse) {
+        const succeededCount = summary.completedCount - summary.failedCount;
+        const label = summary.allSucceeded
+            ? `Used ${summary.completedCount} tools`
+            : `${succeededCount} of ${summary.completedCount} tools succeeded`;
+
+        return (
+            <Collapsible
+                open={expanded}
+                onOpenChange={setExpanded}
+                className="flex flex-col items-start gap-1.5"
+            >
+                <CollapsibleTrigger asChild>
+                    <button
+                        type="button"
+                        data-testid="assistant-tools-toggle"
+                        aria-expanded={expanded}
+                        className={cn(
+                            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none',
+                            summary.allSucceeded
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
+                                : 'border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-200',
+                        )}
+                    >
+                        <Wrench className="size-2.5" aria-hidden="true" />
+                        <span>{label}</span>
+                        <ChevronDown
+                            className={cn(
+                                'size-3 transition-transform duration-150',
+                                expanded && 'rotate-180',
+                            )}
+                            aria-hidden="true"
+                        />
+                    </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="flex flex-wrap gap-1.5">
+                    {calls.map((call) => (
+                        <ToolCallBadge
+                            key={call.id || call.name}
+                            call={call}
+                            streaming={streaming}
+                        />
+                    ))}
+                </CollapsibleContent>
+            </Collapsible>
+        );
+    }
+
+    return (
+        <>
+            {calls.map((call) => (
+                <ToolCallBadge
+                    key={call.id || call.name}
+                    call={call}
+                    streaming={streaming}
+                />
+            ))}
+        </>
+    );
 }
 
 export function AssistantMessageList({
@@ -106,6 +203,7 @@ export function AssistantMessageList({
     loadingSuggestions,
     streaming,
     errorMessage,
+    canRetry = false,
     copiedMessageId,
     activeWorkspaceName = null,
     isCrossWorkspace = false,
@@ -115,6 +213,9 @@ export function AssistantMessageList({
     onCopyMessage,
     onResolveApproval,
     onClearApproval,
+    onApproveAll,
+    onRetry,
+    onDismissError,
     onSelectClarificationWorkspace,
     onSwitchWorkspace,
 }: AssistantMessageListProps) {
@@ -131,12 +232,35 @@ export function AssistantMessageList({
         !latest.input_form &&
         (loadingSuggestions || followUpSuggestions.length > 0);
 
+    const statusAnnouncement = errorMessage
+        ? errorMessage
+        : pendingApprovals.length > 0
+          ? `Approval required for ${pendingApprovals.length} ${pendingApprovals.length === 1 ? 'action' : 'actions'}.`
+          : streaming
+            ? 'Farmwell Assistant is responding.'
+            : '';
+
     return (
-        <div className="space-y-5">
+        <div
+            className="space-y-5"
+            role="log"
+            aria-label="Conversation messages"
+        >
+            <div className="sr-only" aria-live="polite" role="status">
+                {statusAnnouncement}
+            </div>
+
             {loadingHistory && messages.length === 0 ? (
-                <div className="space-y-3">
-                    <div className="h-12 w-3/4 animate-pulse rounded-xl bg-muted" />
-                    <div className="ml-auto h-10 w-2/3 animate-pulse rounded-xl bg-muted" />
+                <div className="space-y-4" aria-hidden="true">
+                    <div className="space-y-2">
+                        <div className="h-3 w-24 animate-pulse rounded bg-muted" />
+                        <div className="h-16 w-4/5 animate-pulse rounded-2xl rounded-tl-sm bg-muted" />
+                    </div>
+                    <div className="ml-auto h-10 w-2/5 animate-pulse rounded-2xl rounded-br-sm bg-muted" />
+                    <div className="space-y-2">
+                        <div className="h-3 w-24 animate-pulse rounded bg-muted" />
+                        <div className="h-28 w-11/12 animate-pulse rounded-2xl rounded-tl-sm bg-muted" />
+                    </div>
                 </div>
             ) : messages.length === 0 ? (
                 <div
@@ -153,7 +277,10 @@ export function AssistantMessageList({
                     >
                         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 font-medium text-foreground">
                             <span className="flex items-center gap-1.5">
-                                <Sparkles className="size-3.5 text-primary" />
+                                <Sparkles
+                                    className="size-3.5 text-primary"
+                                    aria-hidden="true"
+                                />
                                 <span>Workspace Copilot</span>
                             </span>
                             {activeWorkspaceName && (
@@ -201,7 +328,7 @@ export function AssistantMessageList({
                                         type="button"
                                         variant="outline"
                                         size="sm"
-                                        className="group h-auto items-start justify-between gap-2 rounded-xl border-border/80 bg-card/70 px-3.5 py-2.5 text-left text-xs font-medium whitespace-normal transition-colors hover:border-primary/40 hover:bg-primary/[0.06]"
+                                        className="group h-auto min-h-11 items-start justify-between gap-2 rounded-xl border-border/80 bg-card/70 px-3.5 py-2.5 text-left text-xs font-medium whitespace-normal transition-colors hover:border-primary/40 hover:bg-primary/[0.06] sm:min-h-0"
                                         disabled={streaming}
                                         onClick={() => onSelectPrompt(prompt)}
                                     >
@@ -225,6 +352,13 @@ export function AssistantMessageList({
                     message.input_form.fields.length > 0
                         ? message.input_form
                         : null;
+                const isActiveStreamMessage =
+                    streaming &&
+                    messageIndex === messages.length - 1 &&
+                    message.role === 'assistant';
+                const hasRunningTool =
+                    isActiveStreamMessage &&
+                    message.tool_calls.some((call) => !call.answered);
 
                 return (
                     <div
@@ -279,7 +413,10 @@ export function AssistantMessageList({
                                                             className="inline-flex max-w-56 items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-xs transition hover:border-primary/50"
                                                             title={att.name}
                                                         >
-                                                            <FileText className="size-3.5 shrink-0 text-primary" />
+                                                            <FileText
+                                                                className="size-3.5 shrink-0 text-primary"
+                                                                aria-hidden="true"
+                                                            />
                                                             <span className="truncate">
                                                                 {att.name}
                                                             </span>
@@ -292,7 +429,10 @@ export function AssistantMessageList({
                                                         key={key}
                                                         className="inline-flex max-w-56 items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-xs"
                                                     >
-                                                        <FileText className="size-3.5 shrink-0 text-primary" />
+                                                        <FileText
+                                                            className="size-3.5 shrink-0 text-primary"
+                                                            aria-hidden="true"
+                                                        />
                                                         <span className="truncate">
                                                             {att.name}
                                                         </span>
@@ -321,10 +461,13 @@ export function AssistantMessageList({
                             </div>
                         ) : (
                             <>
-                                <div className="flex w-full max-w-[96%] items-center justify-between gap-2 px-0.5">
+                                <div className="flex w-full max-w-[96%] items-start justify-between gap-2 px-0.5">
                                     <div className="flex flex-wrap items-center gap-1.5">
                                         <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-                                            <Sparkles className="size-3 text-primary" />
+                                            <Sparkles
+                                                className="size-3 text-primary"
+                                                aria-hidden="true"
+                                            />
                                             <span>Farmwell AI</span>
                                         </span>
 
@@ -359,35 +502,10 @@ export function AssistantMessageList({
                                             </Badge>
                                         ) : null}
 
-                                        {message.tool_calls.map((call) => (
-                                            <Badge
-                                                key={call.id || call.name}
-                                                variant="outline"
-                                                className={cn(
-                                                    'gap-1 rounded-full border-border/70 bg-muted/40 px-2 py-0 text-[11px] font-normal',
-                                                    call.answered &&
-                                                        !call.denied &&
-                                                        call.successful
-                                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                                        : call.denied ||
-                                                            !call.successful
-                                                          ? 'border-destructive/30 bg-destructive/10 text-destructive'
-                                                          : undefined,
-                                                )}
-                                            >
-                                                {streaming && !call.answered ? (
-                                                    <Loader2 className="size-2.5 animate-spin" />
-                                                ) : call.denied ||
-                                                  !call.successful ? (
-                                                    <XCircle className="size-2.5" />
-                                                ) : (
-                                                    <CheckCircle2 className="size-2.5" />
-                                                )}
-                                                <span>
-                                                    {formatToolName(call.name)}
-                                                </span>
-                                            </Badge>
-                                        ))}
+                                        <MessageToolCalls
+                                            calls={message.tool_calls}
+                                            streaming={isActiveStreamMessage}
+                                        />
                                     </div>
 
                                     {message.content && !streaming && (
@@ -395,7 +513,7 @@ export function AssistantMessageList({
                                             type="button"
                                             variant="ghost"
                                             size="icon-sm"
-                                            className="size-6 rounded-md text-muted-foreground hover:text-foreground"
+                                            className="size-8 shrink-0 rounded-md text-muted-foreground hover:text-foreground sm:size-6"
                                             title={
                                                 copiedMessageId === message.id
                                                     ? 'Copied'
@@ -409,9 +527,15 @@ export function AssistantMessageList({
                                             }
                                         >
                                             {copiedMessageId === message.id ? (
-                                                <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                                                <Check
+                                                    className="size-3 text-emerald-600 dark:text-emerald-400"
+                                                    aria-hidden="true"
+                                                />
                                             ) : (
-                                                <Copy className="size-3" />
+                                                <Copy
+                                                    className="size-3"
+                                                    aria-hidden="true"
+                                                />
                                             )}
                                             <span className="sr-only">
                                                 Copy response
@@ -425,12 +549,40 @@ export function AssistantMessageList({
                                         <AssistantMessageContent
                                             content={message.content}
                                         />
+                                        {isActiveStreamMessage && (
+                                            <div
+                                                className="mt-2 flex items-center gap-1.5 text-[11px] text-muted-foreground"
+                                                data-testid="assistant-streaming-indicator"
+                                            >
+                                                {hasRunningTool ? (
+                                                    <>
+                                                        <Loader2
+                                                            className="size-3 animate-spin text-primary"
+                                                            aria-hidden="true"
+                                                        />
+                                                        <span>
+                                                            {activeToolLabel(
+                                                                message,
+                                                            )}
+                                                        </span>
+                                                    </>
+                                                ) : (
+                                                    <span
+                                                        className="inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-primary/70"
+                                                        aria-hidden="true"
+                                                    />
+                                                )}
+                                            </div>
+                                        )}
                                     </div>
                                 ) : streaming &&
                                   !validInputForm &&
                                   !message.workspace_action ? (
                                     <div className="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs text-muted-foreground">
-                                        <Loader2 className="size-3.5 animate-spin text-primary" />
+                                        <Loader2
+                                            className="size-3.5 animate-spin text-primary"
+                                            aria-hidden="true"
+                                        />
                                         <span>{activeToolLabel(message)}</span>
                                     </div>
                                 ) : null}
@@ -491,7 +643,7 @@ export function AssistantMessageList({
                                 <button
                                     key={chip}
                                     type="button"
-                                    className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-card/90 px-3 py-1.5 text-left text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-primary/50 hover:bg-primary/[0.07] focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none"
+                                    className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-border/80 bg-card/90 px-3 py-1.5 text-left text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-primary/50 hover:bg-primary/[0.07] focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none sm:min-h-0"
                                     onClick={() => onSelectPrompt(chip)}
                                 >
                                     <CornerDownRight
@@ -517,13 +669,36 @@ export function AssistantMessageList({
                                 Review every pending card before Farmwell
                                 submits your decisions.
                             </span>
-                            <Badge
-                                variant="outline"
-                                className="border-amber-500/40 bg-background/80 text-[10.5px] font-medium text-amber-900 dark:text-amber-200"
-                            >
-                                {approvalChoices.size} of{' '}
-                                {pendingApprovals.length} selected
-                            </Badge>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <Badge
+                                    variant="outline"
+                                    className="border-amber-500/40 bg-background/80 text-[10.5px] font-medium text-amber-900 dark:text-amber-200"
+                                >
+                                    {approvalChoices.size} of{' '}
+                                    {pendingApprovals.length} selected
+                                </Badge>
+                                {onApproveAll && (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        className="min-h-9 gap-1 rounded-lg border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-800 hover:bg-emerald-500/20 sm:min-h-7 dark:text-emerald-200"
+                                        disabled={streaming || loadingHistory}
+                                        data-testid="assistant-approve-all"
+                                        onClick={onApproveAll}
+                                    >
+                                        <Check
+                                            className="size-3"
+                                            aria-hidden="true"
+                                        />
+                                        <span>
+                                            {approvalChoices.size > 0
+                                                ? 'Approve remaining'
+                                                : 'Approve all'}
+                                        </span>
+                                    </Button>
+                                )}
+                            </div>
                         </div>
                     )}
                     {pendingApprovals.map((approval) => (
@@ -548,9 +723,43 @@ export function AssistantMessageList({
 
             {errorMessage && (
                 <Alert variant="destructive">
-                    <AlertCircle className="size-4" />
-                    <AlertDescription className="text-xs">
-                        {errorMessage}
+                    <AlertCircle className="size-4" aria-hidden="true" />
+                    <AlertDescription className="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="min-w-0 flex-1">{errorMessage}</span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                            {canRetry && onRetry && !streaming && (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    data-testid="assistant-retry-button"
+                                    className="min-h-9 gap-1 rounded-lg border-destructive/40 bg-background px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:min-h-7"
+                                    onClick={onRetry}
+                                >
+                                    <RotateCcw
+                                        className="size-3"
+                                        aria-hidden="true"
+                                    />
+                                    <span>Retry</span>
+                                </Button>
+                            )}
+                            {onDismissError && (
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label="Dismiss error"
+                                    data-testid="assistant-dismiss-error"
+                                    className="size-8 rounded-lg text-destructive/80 hover:bg-destructive/10 hover:text-destructive sm:size-7"
+                                    onClick={onDismissError}
+                                >
+                                    <X
+                                        className="size-3.5"
+                                        aria-hidden="true"
+                                    />
+                                </Button>
+                            )}
+                        </div>
                     </AlertDescription>
                 </Alert>
             )}

@@ -817,6 +817,8 @@ func streamAgent(
 			}
 
 			hasVisibleOutput := false
+			conversationEmitted := false
+			reactionPersisted := false
 			var convID ai.ConversationID
 			var finishReason string
 			var lastModel string
@@ -852,6 +854,21 @@ func streamAgent(
 
 				if ev.ConversationID != "" {
 					convID = ev.ConversationID
+					if !conversationEmitted {
+						if userReaction != nil && *userReaction != "" && !reactionPersisted {
+							persistUserReaction(ctx, string(convID), *userReaction)
+							reactionPersisted = true
+						}
+						if err := emit(map[string]any{
+							"type":            "conversation",
+							"conversation_id": string(convID),
+							"team_slug":       team.Slug,
+							"team_name":       team.Name,
+						}); err != nil {
+							return err
+						}
+						conversationEmitted = true
+					}
 				}
 
 				switch ev.Kind {
@@ -951,15 +968,17 @@ func streamAgent(
 			}
 
 			if convID != "" {
-				if userReaction != nil && *userReaction != "" {
+				if userReaction != nil && *userReaction != "" && !reactionPersisted {
 					persistUserReaction(ctx, string(convID), *userReaction)
 				}
-				_ = emit(map[string]any{
-					"type":            "conversation",
-					"conversation_id": string(convID),
-					"team_slug":       team.Slug,
-					"team_name":       team.Name,
-				})
+				if !conversationEmitted {
+					_ = emit(map[string]any{
+						"type":            "conversation",
+						"conversation_id": string(convID),
+						"team_slug":       team.Slug,
+						"team_name":       team.Name,
+					})
+				}
 			}
 
 			return send(web.Event{OmitName: true, Data: "[DONE]"})

@@ -1,6 +1,14 @@
 import { router, usePage } from '@inertiajs/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAssistantApprovalDecisions } from '@/hooks/useAssistantApprovalDecisions';
+import {
+    MAX_ASSISTANT_MESSAGE_LENGTH,
+    assistantDraftAuthScope,
+    clearAssistantDrafts,
+    countMessageChars,
+    readAssistantDraft,
+    writeAssistantDraft,
+} from '@/lib/assistantUi';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
 import type {
     AssistantApprovalDecision,
@@ -8,6 +16,7 @@ import type {
     PendingApprovalItem,
 } from '@/types/assistant';
 
+export { MAX_ASSISTANT_MESSAGE_LENGTH };
 export type {
     AssistantApprovalDecision,
     AssistantInputForm,
@@ -108,8 +117,66 @@ const WRITE_TOOLS = new Set([
 
 type UseFarmwellAssistantOptions = {
     onScopeReset?: () => void;
-    scrollToBottom?: () => Promise<void> | void;
+    scrollToBottom?: (options?: { force?: boolean }) => Promise<void> | void;
 };
+
+type FailedPromptSnapshot = {
+    prompt: string;
+    files: File[];
+    workspaceLocked?: boolean;
+};
+
+type LoadHistoryOptions = {
+    silent?: boolean;
+    forceScroll?: boolean;
+};
+
+function isAbortError(error: unknown): boolean {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+        return true;
+    }
+
+    if (error instanceof Error && error.name === 'AbortError') {
+        return true;
+    }
+
+    return false;
+}
+
+function buildOptimisticConversationTitle(text: string): string {
+    const collapsed = text.replace(/\s+/g, ' ').trim();
+
+    if (!collapsed) {
+        return 'New conversation';
+    }
+
+    const chars = Array.from(collapsed);
+
+    if (chars.length <= 60) {
+        return collapsed;
+    }
+
+    return `${chars.slice(0, 57).join('')}…`;
+}
+
+function buildAttachmentItemFromFile(file: File): PendingAssistantAttachment {
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    const isImage =
+        file.type.startsWith('image/') ||
+        ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext);
+
+    return {
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        name: file.name,
+        size: file.size,
+        kind: isImage ? 'image' : 'document',
+        previewUrl:
+            isImage && typeof URL !== 'undefined'
+                ? URL.createObjectURL(file)
+                : null,
+    };
+}
 
 function assistantIndexUrl(slug: string, conversationId?: string | null) {
     const base = `/${encodeURIComponent(slug)}/assistant`;
@@ -149,12 +216,20 @@ export function useFarmwellAssistant(
         !page.props.platformAccess &&
         page.props.currentTeamFeatures?.plan?.allowsAssistant === true,
     );
+    const draftAuthScope = assistantDraftAuthScope({
+        userId: page.props.auth?.user?.id,
+        impersonationId: page.props.platformImpersonation?.id,
+        platformAccessId: page.props.platformAccess?.id,
+    });
 
     const [loadingHistory, setLoadingHistory] = useState(false);
     const [streaming, setStreaming] = useState(false);
     const [deleting, setDeleting] = useState(false);
-    const [promptInput, setPromptInput] = useState('');
+    const [promptInput, setPromptInputState] = useState<string>(() =>
+        readAssistantDraft(currentTeam?.slug, draftAuthScope),
+    );
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [canRetry, setCanRetry] = useState(false);
     const [conversations, setConversations] = useState<AssistantConversation[]>(
         [],
     );
@@ -165,8 +240,12 @@ export function useFarmwellAssistant(
     const [pendingApprovals, setPendingApprovals] = useState<
         PendingApprovalItem[]
     >([]);
-    const { choices: approvalChoices, select: selectApprovalDecision } =
-        useAssistantApprovalDecisions(pendingApprovals);
+    const {
+        choices: approvalChoices,
+        select: selectApprovalDecision,
+        clear: clearApprovalDecision,
+        approveAll: approveAllApprovalDecisions,
+    } = useAssistantApprovalDecisions(pendingApprovals);
     const [starterPrompts, setStarterPrompts] = useState<string[]>([]);
     const [followUpSuggestions, setFollowUpSuggestions] = useState<string[]>(
         [],
@@ -187,6 +266,8 @@ export function useFarmwellAssistant(
     );
     const historyRequestSeqRef = useRef(0);
     const suggestionsRequestSeqRef = useRef(0);
+    const streamAbortControllerRef = useRef<AbortController | null>(null);
+    const lastFailedRequestRef = useRef<FailedPromptSnapshot | null>(null);
     const optimisticPreviewUrlsRef = useRef<string[]>([]);
     const optionsRef = useRef(options);
     const pendingAttachmentsRef = useRef(pendingAttachments);
@@ -200,6 +281,7 @@ export function useFarmwellAssistant(
         (
             conversationId?: string | null,
             allowNotFoundFallback?: boolean,
+            loadOptions?: LoadHistoryOptions,
         ) => Promise<void>
     >(async () => {});
 
@@ -265,6 +347,24 @@ export function useFarmwellAssistant(
         setFollowUpSuggestions(next);
     }, []);
 
+    const setPendingAttachmentsSync = useCallback(
+        (
+            next:
+                | PendingAssistantAttachment[]
+                | ((
+                      prev: PendingAssistantAttachment[],
+                  ) => PendingAssistantAttachment[]),
+        ): void => {
+            const resolved =
+                typeof next === 'function'
+                    ? next(pendingAttachmentsRef.current)
+                    : next;
+            pendingAttachmentsRef.current = resolved;
+            setPendingAttachments(resolved);
+        },
+        [],
+    );
+
     const activeTeam = useMemo<AssistantWorkspaceOption | null>(() => {
         if (scopedTeam) {
             return scopedTeam;
@@ -294,6 +394,7 @@ export function useFarmwellAssistant(
         page.props.platformAccess?.id ?? '',
     ].join(':');
     const scopeKeyRef = useRef(assistantScopeKey);
+    const draftAuthScopeRef = useRef(draftAuthScope);
 
     useEffect(() => {
         optionsRef.current = options;
@@ -311,10 +412,25 @@ export function useFarmwellAssistant(
         scopeKeyRef.current = assistantScopeKey;
     }, [assistantScopeKey]);
 
+    useEffect(() => {
+        draftAuthScopeRef.current = draftAuthScope;
+        clearAssistantDrafts(draftAuthScope);
+    }, [draftAuthScope]);
+
+    const setPromptInput = useCallback((next: string): void => {
+        setPromptInputState(next);
+        writeAssistantDraft(
+            activeTeamRef.current?.slug,
+            draftAuthScopeRef.current,
+            next,
+        );
+    }, []);
+
     const canSend =
         !streaming &&
         !loadingHistory &&
         pendingApprovals.length === 0 &&
+        countMessageChars(promptInput.trim()) <= MAX_ASSISTANT_MESSAGE_LENGTH &&
         (promptInput.trim().length > 0 || pendingAttachments.length > 0);
 
     const revokeOptimisticPreviewUrls = useCallback((): void => {
@@ -334,12 +450,29 @@ export function useFarmwellAssistant(
             }
         }
 
-        setPendingAttachments([]);
+        setPendingAttachmentsSync([]);
+    }, [setPendingAttachmentsSync]);
+
+    const abortActiveStream = useCallback((): void => {
+        if (streamAbortControllerRef.current) {
+            streamAbortControllerRef.current.abort();
+            streamAbortControllerRef.current = null;
+        }
     }, []);
 
-    const scrollDown = useCallback(async (): Promise<void> => {
+    const stopStreaming = useCallback((): void => {
+        abortActiveStream();
+    }, [abortActiveStream]);
+
+    const dismissError = useCallback((): void => {
+        setErrorMessageSync(null);
+        lastFailedRequestRef.current = null;
+        setCanRetry(false);
+    }, [setErrorMessageSync]);
+
+    const scrollDown = useCallback(async (force = false): Promise<void> => {
         await Promise.resolve();
-        await optionsRef.current.scrollToBottom?.();
+        await optionsRef.current.scrollToBottom?.({ force });
     }, []);
 
     const updateMessage = useCallback(
@@ -353,6 +486,8 @@ export function useFarmwellAssistant(
 
     useEffect(() => {
         return () => {
+            abortActiveStream();
+
             if (copyResetTimerRef.current) {
                 clearTimeout(copyResetTimerRef.current);
             }
@@ -365,7 +500,7 @@ export function useFarmwellAssistant(
 
             revokeOptimisticPreviewUrls();
         };
-    }, [revokeOptimisticPreviewUrls]);
+    }, [abortActiveStream, revokeOptimisticPreviewUrls]);
 
     const prevScopeKeyRef = useRef(assistantScopeKey);
 
@@ -375,8 +510,13 @@ export function useFarmwellAssistant(
         }
 
         prevScopeKeyRef.current = assistantScopeKey;
+        draftAuthScopeRef.current = draftAuthScope;
+        clearAssistantDrafts(draftAuthScope);
+        abortActiveStream();
         historyRequestSeqRef.current += 1;
         suggestionsRequestSeqRef.current += 1;
+        lastFailedRequestRef.current = null;
+        setCanRetry(false);
         setLoadingHistory(false);
         setLoadingSuggestions(false);
         setConversations([]);
@@ -394,15 +534,19 @@ export function useFarmwellAssistant(
                   slug: currentTeam.slug,
               }
             : null;
-        setPromptInput('');
+        setPromptInputState(
+            readAssistantDraft(currentTeam?.slug, draftAuthScope),
+        );
         setErrorMessageSync(null);
         clearPendingAttachments();
         revokeOptimisticPreviewUrls();
         optionsRef.current.onScopeReset?.();
     }, [
+        abortActiveStream,
         assistantScopeKey,
         clearPendingAttachments,
         currentTeam,
+        draftAuthScope,
         revokeOptimisticPreviewUrls,
         setActiveConversationIdSync,
         setErrorMessageSync,
@@ -421,7 +565,7 @@ export function useFarmwellAssistant(
 
             setErrorMessageSync(null);
 
-            setPendingAttachments((prev) => {
+            setPendingAttachmentsSync((prev) => {
                 const next = [...prev];
                 let nextError: string | null = null;
 
@@ -464,20 +608,23 @@ export function useFarmwellAssistant(
                 return next;
             });
         },
-        [setErrorMessageSync],
+        [setErrorMessageSync, setPendingAttachmentsSync],
     );
 
-    const removeAttachment = useCallback((id: string): void => {
-        setPendingAttachments((prev) => {
-            const target = prev.find((item) => item.id === id);
+    const removeAttachment = useCallback(
+        (id: string): void => {
+            setPendingAttachmentsSync((prev) => {
+                const target = prev.find((item) => item.id === id);
 
-            if (target?.previewUrl) {
-                URL.revokeObjectURL(target.previewUrl);
-            }
+                if (target?.previewUrl) {
+                    URL.revokeObjectURL(target.previewUrl);
+                }
 
-            return prev.filter((item) => item.id !== id);
-        });
-    }, []);
+                return prev.filter((item) => item.id !== id);
+            });
+        },
+        [setPendingAttachmentsSync],
+    );
 
     const copyMessageContent = useCallback(
         async (id: string, text: string): Promise<void> => {
@@ -577,6 +724,7 @@ export function useFarmwellAssistant(
         async (
             conversationId: string | null = null,
             allowNotFoundFallback = true,
+            loadOptions: LoadHistoryOptions = {},
         ): Promise<void> => {
             const team = activeTeamRef.current;
             const slug = team?.slug;
@@ -585,11 +733,16 @@ export function useFarmwellAssistant(
                 return;
             }
 
+            const silent = loadOptions.silent === true;
+            const shouldScroll = loadOptions.forceScroll ?? !silent;
             const requestSeq = ++historyRequestSeqRef.current;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
-            setLoadingHistory(true);
-            setErrorMessageSync(null);
+
+            if (!silent) {
+                setLoadingHistory(true);
+                setErrorMessageSync(null);
+            }
 
             try {
                 const response = await fetch(
@@ -613,7 +766,7 @@ export function useFarmwellAssistant(
                     setMessagesSync([]);
                     setPendingApprovalsSync([]);
                     setFollowUpSuggestionsSync([]);
-                    await loadHistoryRef.current(null, false);
+                    await loadHistoryRef.current(null, false, loadOptions);
 
                     return;
                 }
@@ -664,15 +817,17 @@ export function useFarmwellAssistant(
                     setAvailableWorkspaces(payload.availableWorkspaces);
                 }
 
-                await scrollDown();
+                if (shouldScroll) {
+                    await scrollDown(true);
+                }
             } catch {
-                if (requestSeq === historyRequestSeqRef.current) {
+                if (requestSeq === historyRequestSeqRef.current && !silent) {
                     setErrorMessageSync(
                         'Unable to load assistant conversations right now.',
                     );
                 }
             } finally {
-                if (requestSeq === historyRequestSeqRef.current) {
+                if (requestSeq === historyRequestSeqRef.current && !silent) {
                     setLoadingHistory(false);
                 }
             }
@@ -695,8 +850,11 @@ export function useFarmwellAssistant(
     }, [loadHistory]);
 
     const startNewConversation = useCallback((): void => {
+        abortActiveStream();
         historyRequestSeqRef.current += 1;
         suggestionsRequestSeqRef.current += 1;
+        lastFailedRequestRef.current = null;
+        setCanRetry(false);
         setLoadingHistory(false);
         setLoadingSuggestions(false);
         setActiveConversationIdSync(null);
@@ -706,6 +864,7 @@ export function useFarmwellAssistant(
         setErrorMessageSync(null);
         clearPendingAttachments();
     }, [
+        abortActiveStream,
         clearPendingAttachments,
         setActiveConversationIdSync,
         setErrorMessageSync,
@@ -724,15 +883,19 @@ export function useFarmwellAssistant(
                 return;
             }
 
+            abortActiveStream();
+            lastFailedRequestRef.current = null;
+            setCanRetry(false);
             setActiveConversationIdSync(id);
             setMessagesSync([]);
             setPendingApprovalsSync([]);
             setFollowUpSuggestionsSync([]);
             setErrorMessageSync(null);
 
-            await loadHistory(id);
+            await loadHistory(id, true, { forceScroll: true });
         },
         [
+            abortActiveStream,
             loadHistory,
             setActiveConversationIdSync,
             setErrorMessageSync,
@@ -846,7 +1009,9 @@ export function useFarmwellAssistant(
             response: Response,
             draftId: string,
             userMessageId?: string,
-        ): Promise<void> => {
+            userPromptText?: string,
+            onWorkspaceResolved?: (team: AssistantWorkspaceOption) => void,
+        ): Promise<{ hadError: boolean }> => {
             if (response.status === 409) {
                 const payload = (await response.json()) as {
                     message?: string;
@@ -864,7 +1029,7 @@ export function useFarmwellAssistant(
                     prev.filter((msg) => msg.id !== draftId),
                 );
 
-                return;
+                return { hadError: false };
             }
 
             if (!response.ok || !response.body) {
@@ -887,7 +1052,7 @@ export function useFarmwellAssistant(
                     prev.filter((msg) => msg.id !== draftId || msg.content),
                 );
 
-                return;
+                return { hadError: true };
             }
 
             const contentType = response.headers.get('content-type') ?? '';
@@ -913,9 +1078,9 @@ export function useFarmwellAssistant(
                                 [],
                         },
                     }));
-                    await scrollDown();
+                    await scrollDown(false);
 
-                    return;
+                    return { hadError: false };
                 }
 
                 if (payload.type === 'workspace_notice') {
@@ -948,9 +1113,9 @@ export function useFarmwellAssistant(
                         setAvailableWorkspaces(available);
                     }
 
-                    await scrollDown();
+                    await scrollDown(false);
 
-                    return;
+                    return { hadError: false };
                 }
             }
 
@@ -959,6 +1124,7 @@ export function useFarmwellAssistant(
             let receivedApprovalRequest = false;
             let completedStream = false;
             let streamError: string | null = null;
+            let retryableError = false;
             let resolvedConversationId = activeConversationIdRef.current;
 
             const reader = response.body.getReader();
@@ -1014,6 +1180,7 @@ export function useFarmwellAssistant(
                                 : resolved,
                         );
                         activeTeamRef.current = resolved;
+                        onWorkspaceResolved?.(resolved);
                         updateMessage(draftId, (msg) => ({
                             ...msg,
                             workspace_name: resolved.name,
@@ -1025,7 +1192,7 @@ export function useFarmwellAssistant(
                         }));
                         resolvedConversationId = null;
                         setActiveConversationIdSync(null);
-                        await scrollDown();
+                        await scrollDown(false);
                     } else if (
                         type === 'user_reaction' &&
                         typeof event.emoji === 'string' &&
@@ -1039,8 +1206,25 @@ export function useFarmwellAssistant(
                         type === 'conversation' &&
                         typeof event.conversation_id === 'string'
                     ) {
-                        resolvedConversationId = event.conversation_id;
-                        setActiveConversationIdSync(event.conversation_id);
+                        const convId = event.conversation_id;
+                        resolvedConversationId = convId;
+                        setActiveConversationIdSync(convId);
+                        setConversations((prev) => {
+                            if (prev.some((item) => item.id === convId)) {
+                                return prev;
+                            }
+
+                            return [
+                                {
+                                    id: convId,
+                                    title: buildOptimisticConversationTitle(
+                                        userPromptText ?? '',
+                                    ),
+                                    updated_at: new Date().toISOString(),
+                                },
+                                ...prev,
+                            ];
+                        });
                     } else if (
                         type === 'text_delta' &&
                         typeof event.delta === 'string'
@@ -1049,7 +1233,7 @@ export function useFarmwellAssistant(
                             ...msg,
                             content: msg.content + (event.delta as string),
                         }));
-                        await scrollDown();
+                        await scrollDown(false);
                     } else if (type === 'tool_call') {
                         const toolName = String(event.tool_name ?? '');
 
@@ -1097,7 +1281,7 @@ export function useFarmwellAssistant(
                                     input_form:
                                         parsed as unknown as AssistantInputForm,
                                 }));
-                                await scrollDown();
+                                await scrollDown(false);
                             }
                         } else if (toolName !== 'AskUserInputTool') {
                             updateMessage(draftId, (msg) => {
@@ -1158,7 +1342,7 @@ export function useFarmwellAssistant(
                         setPendingApprovalsSync(
                             (event.approvals as PendingApprovalItem[]) ?? [],
                         );
-                        await scrollDown();
+                        await scrollDown(false);
                     } else if (type === 'approval_mismatch') {
                         receivedApprovalRequest = true;
                         setPendingApprovalsSync(
@@ -1174,6 +1358,7 @@ export function useFarmwellAssistant(
                             typeof event.message === 'string'
                                 ? event.message
                                 : 'The assistant could not complete this request.';
+                        retryableError = true;
                         setErrorMessageSync(streamError);
                     }
                 }
@@ -1194,11 +1379,14 @@ export function useFarmwellAssistant(
             if (workspaceRedirect) {
                 router.visit(workspaceRedirect);
 
-                return;
+                return { hadError: false };
             }
 
             if (resolvedConversationId) {
-                await loadHistory(resolvedConversationId);
+                await loadHistory(resolvedConversationId, true, {
+                    silent: true,
+                    forceScroll: false,
+                });
 
                 if (streamError) {
                     setErrorMessageSync((curr) => curr ?? streamError);
@@ -1219,6 +1407,8 @@ export function useFarmwellAssistant(
             if (mutatingToolSucceeded) {
                 router.reload();
             }
+
+            return { hadError: retryableError };
         },
         [
             currentTeam?.slug,
@@ -1235,28 +1425,55 @@ export function useFarmwellAssistant(
     const sendPrompt = useCallback(
         async (
             overridePrompt?: string,
-            sendOptions: { workspaceLocked?: boolean } = {},
+            sendOptions: {
+                workspaceLocked?: boolean;
+                retryFiles?: File[];
+            } = {},
         ): Promise<void> => {
             const slug = activeTeamRef.current?.slug;
+            const authScope = draftAuthScopeRef.current;
             const text = (overridePrompt ?? promptInput).trim();
-            const filesToSend = overridePrompt
-                ? []
-                : [...pendingAttachmentsRef.current];
+            const retryItems =
+                sendOptions.retryFiles && sendOptions.retryFiles.length > 0
+                    ? sendOptions.retryFiles.map(buildAttachmentItemFromFile)
+                    : null;
+            const filesToSend = retryItems
+                ? retryItems
+                : overridePrompt
+                  ? []
+                  : [...pendingAttachmentsRef.current];
 
             if (
                 !slug ||
                 (!text && filesToSend.length === 0) ||
+                countMessageChars(text) > MAX_ASSISTANT_MESSAGE_LENGTH ||
                 streamingRef.current ||
                 pendingApprovalsRef.current.length > 0
             ) {
                 return;
             }
 
-            if (!overridePrompt) {
-                setPromptInput('');
-                setPendingAttachments([]);
+            let activeRequestSlug = slug;
+
+            const snapshot: FailedPromptSnapshot = {
+                prompt: text,
+                files: filesToSend.map((item) => item.file),
+                workspaceLocked: sendOptions.workspaceLocked,
+            };
+
+            if (!overridePrompt && !retryItems) {
+                setPromptInputState('');
+                writeAssistantDraft(slug, authScope, '');
+                setPendingAttachmentsSync([]);
             }
 
+            abortActiveStream();
+            const controller = new AbortController();
+            streamAbortControllerRef.current = controller;
+            const scope = scopeKeyRef.current;
+            lastFailedRequestRef.current = null;
+            setCanRetry(false);
+            historyRequestSeqRef.current += 1;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
             setFollowUpSuggestionsSync([]);
@@ -1302,7 +1519,9 @@ export function useFarmwellAssistant(
                     tool_calls: [],
                 },
             ]);
-            await scrollDown();
+            await scrollDown(true);
+
+            let wasAborted = false;
 
             try {
                 let response: Response;
@@ -1332,6 +1551,7 @@ export function useFarmwellAssistant(
                     response = await fetch(assistantMessagesUrl(slug), {
                         method: 'POST',
                         credentials: 'same-origin',
+                        signal: controller.signal,
                         headers: {
                             Accept: 'text/event-stream, application/json',
                             'X-XSRF-TOKEN': readXsrfToken(),
@@ -1342,6 +1562,7 @@ export function useFarmwellAssistant(
                     response = await fetch(assistantMessagesUrl(slug), {
                         method: 'POST',
                         credentials: 'same-origin',
+                        signal: controller.signal,
                         headers: {
                             Accept: 'text/event-stream, application/json',
                             'Content-Type': 'application/json',
@@ -1357,20 +1578,116 @@ export function useFarmwellAssistant(
                     });
                 }
 
-                await handleAssistantResponse(
+                const result = await handleAssistantResponse(
                     response,
                     assistantDraftId,
                     userMessageId,
+                    text,
+                    (resolved) => {
+                        activeRequestSlug = resolved.slug;
+                    },
                 );
-            } catch {
-                setErrorMessageSync(
-                    'Connection lost while talking to Farmwell Assistant.',
-                );
+
+                if (result.hadError) {
+                    lastFailedRequestRef.current = snapshot;
+                    setCanRetry(true);
+                }
+            } catch (error) {
+                if (controller.signal.aborted || isAbortError(error)) {
+                    wasAborted = true;
+
+                    if (activeConversationIdRef.current) {
+                        setMessagesSync((prev) =>
+                            prev.filter(
+                                (msg) =>
+                                    msg.id !== assistantDraftId ||
+                                    msg.content ||
+                                    msg.tool_calls.length > 0 ||
+                                    msg.input_form ||
+                                    msg.workspace_action,
+                            ),
+                        );
+
+                        if (scope === scopeKeyRef.current) {
+                            await loadHistory(
+                                activeConversationIdRef.current,
+                                false,
+                                {
+                                    silent: true,
+                                    forceScroll: false,
+                                },
+                            );
+                        }
+                    } else {
+                        setMessagesSync((prev) =>
+                            prev.filter(
+                                (msg) =>
+                                    msg.id !== assistantDraftId &&
+                                    msg.id !== userMessageId,
+                            ),
+                        );
+
+                        const restoredPreviewUrls = new Set(
+                            filesToSend
+                                .map((item) => item.previewUrl)
+                                .filter((url): url is string => Boolean(url)),
+                        );
+                        const sameContext =
+                            scope === scopeKeyRef.current &&
+                            activeTeamRef.current?.slug === activeRequestSlug;
+
+                        if (sameContext) {
+                            if (
+                                (!overridePrompt || Boolean(retryItems)) &&
+                                snapshot.prompt
+                            ) {
+                                setPromptInputState(snapshot.prompt);
+                                writeAssistantDraft(
+                                    activeRequestSlug,
+                                    authScope,
+                                    snapshot.prompt,
+                                );
+                            }
+
+                            if (filesToSend.length > 0) {
+                                if (restoredPreviewUrls.size > 0) {
+                                    optimisticPreviewUrlsRef.current =
+                                        optimisticPreviewUrlsRef.current.filter(
+                                            (url) =>
+                                                !restoredPreviewUrls.has(url),
+                                        );
+                                }
+
+                                setPendingAttachmentsSync(filesToSend);
+                            }
+                        } else if (restoredPreviewUrls.size > 0) {
+                            optimisticPreviewUrlsRef.current =
+                                optimisticPreviewUrlsRef.current.filter(
+                                    (url) => !restoredPreviewUrls.has(url),
+                                );
+
+                            for (const url of restoredPreviewUrls) {
+                                URL.revokeObjectURL(url);
+                            }
+                        }
+                    }
+                } else {
+                    lastFailedRequestRef.current = snapshot;
+                    setCanRetry(true);
+                    setErrorMessageSync(
+                        'Connection lost while talking to Farmwell Assistant.',
+                    );
+                }
             } finally {
+                if (streamAbortControllerRef.current === controller) {
+                    streamAbortControllerRef.current = null;
+                }
+
                 setStreamingSync(false);
             }
 
             if (
+                !wasAborted &&
                 activeConversationIdRef.current &&
                 pendingApprovalsRef.current.length === 0 &&
                 !errorMessageRef.current &&
@@ -1380,16 +1697,32 @@ export function useFarmwellAssistant(
             }
         },
         [
+            abortActiveStream,
             fetchFollowUpSuggestions,
             handleAssistantResponse,
+            loadHistory,
             promptInput,
             scrollDown,
             setErrorMessageSync,
             setFollowUpSuggestionsSync,
             setMessagesSync,
+            setPendingAttachmentsSync,
             setStreamingSync,
         ],
     );
+
+    const retryLastPrompt = useCallback(async (): Promise<void> => {
+        const snapshot = lastFailedRequestRef.current;
+
+        if (!snapshot || streamingRef.current) {
+            return;
+        }
+
+        await sendPrompt(snapshot.prompt, {
+            workspaceLocked: snapshot.workspaceLocked,
+            retryFiles: snapshot.files,
+        });
+    }, [sendPrompt]);
 
     const switchWorkspaceContext = useCallback(
         async (
@@ -1403,6 +1736,7 @@ export function useFarmwellAssistant(
                 return;
             }
 
+            abortActiveStream();
             const nextScoped =
                 target.slug === currentTeam?.slug ? null : target;
             setScopedTeam(nextScoped);
@@ -1417,6 +1751,8 @@ export function useFarmwellAssistant(
                     : null);
             historyRequestSeqRef.current += 1;
             suggestionsRequestSeqRef.current += 1;
+            lastFailedRequestRef.current = null;
+            setCanRetry(false);
             setLoadingHistory(false);
             setLoadingSuggestions(false);
             setConversations([]);
@@ -1425,6 +1761,9 @@ export function useFarmwellAssistant(
             setPendingApprovalsSync([]);
             setFollowUpSuggestionsSync([]);
             setErrorMessageSync(null);
+            setPromptInputState(
+                readAssistantDraft(target.slug, draftAuthScopeRef.current),
+            );
 
             if (switchOptions.rerunPrompt) {
                 await sendPrompt(switchOptions.rerunPrompt, {
@@ -1434,9 +1773,10 @@ export function useFarmwellAssistant(
                 return;
             }
 
-            await loadHistory(null, false);
+            await loadHistory(null, false, { forceScroll: true });
         },
         [
+            abortActiveStream,
             currentTeam,
             loadHistory,
             sendPrompt,
@@ -1458,10 +1798,9 @@ export function useFarmwellAssistant(
         router.visit(assistantIndexUrl(slug, activeConversationIdRef.current));
     }, []);
 
-    const resolveApproval = useCallback(
+    const submitApprovalDecisions = useCallback(
         async (
-            id: string,
-            decision: AssistantApprovalDecision,
+            decisions: Record<string, AssistantApprovalDecision>,
         ): Promise<void> => {
             const slug = activeTeamRef.current?.slug;
             const conversationId = activeConversationIdRef.current;
@@ -1475,13 +1814,13 @@ export function useFarmwellAssistant(
                 return;
             }
 
-            const decisions = selectApprovalDecision(id, decision);
-
-            if (!decisions) {
-                return;
-            }
-
+            abortActiveStream();
+            const controller = new AbortController();
+            streamAbortControllerRef.current = controller;
             const scope = scopeKeyRef.current;
+            lastFailedRequestRef.current = null;
+            setCanRetry(false);
+            historyRequestSeqRef.current += 1;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
             setFollowUpSuggestionsSync([]);
@@ -1499,7 +1838,9 @@ export function useFarmwellAssistant(
                     tool_calls: [],
                 },
             ]);
-            await scrollDown();
+            await scrollDown(true);
+
+            let wasAborted = false;
 
             try {
                 const response = await fetch(
@@ -1507,6 +1848,7 @@ export function useFarmwellAssistant(
                     {
                         method: 'POST',
                         credentials: 'same-origin',
+                        signal: controller.signal,
                         headers: {
                             Accept: 'text/event-stream, application/json',
                             'Content-Type': 'application/json',
@@ -1519,9 +1861,31 @@ export function useFarmwellAssistant(
                 if (scope === scopeKeyRef.current) {
                     await handleAssistantResponse(response, assistantDraftId);
                 }
-            } catch {
-                if (scope === scopeKeyRef.current) {
-                    await loadHistory(conversationId);
+            } catch (error) {
+                if (controller.signal.aborted || isAbortError(error)) {
+                    wasAborted = true;
+                    setMessagesSync((prev) =>
+                        prev.filter(
+                            (msg) =>
+                                msg.id !== assistantDraftId ||
+                                msg.content ||
+                                msg.tool_calls.length > 0 ||
+                                msg.input_form ||
+                                msg.workspace_action,
+                        ),
+                    );
+
+                    if (scope === scopeKeyRef.current) {
+                        await loadHistory(conversationId, false, {
+                            silent: true,
+                            forceScroll: false,
+                        });
+                    }
+                } else if (scope === scopeKeyRef.current) {
+                    await loadHistory(conversationId, true, {
+                        silent: true,
+                        forceScroll: false,
+                    });
                     setErrorMessageSync(
                         (curr) =>
                             curr ??
@@ -1529,10 +1893,15 @@ export function useFarmwellAssistant(
                     );
                 }
             } finally {
+                if (streamAbortControllerRef.current === controller) {
+                    streamAbortControllerRef.current = null;
+                }
+
                 setStreamingSync(false);
             }
 
             if (
+                !wasAborted &&
                 scope === scopeKeyRef.current &&
                 activeConversationIdRef.current &&
                 pendingApprovalsRef.current.length === 0 &&
@@ -1543,18 +1912,52 @@ export function useFarmwellAssistant(
             }
         },
         [
+            abortActiveStream,
             fetchFollowUpSuggestions,
             handleAssistantResponse,
             loadHistory,
             loadingHistory,
             scrollDown,
-            selectApprovalDecision,
             setErrorMessageSync,
             setFollowUpSuggestionsSync,
             setMessagesSync,
             setStreamingSync,
         ],
     );
+
+    const resolveApproval = useCallback(
+        async (
+            id: string,
+            decision: AssistantApprovalDecision,
+        ): Promise<void> => {
+            if (streamingRef.current || loadingHistory) {
+                return;
+            }
+
+            const decisions = selectApprovalDecision(id, decision);
+
+            if (!decisions) {
+                return;
+            }
+
+            await submitApprovalDecisions(decisions);
+        },
+        [loadingHistory, selectApprovalDecision, submitApprovalDecisions],
+    );
+
+    const approveAllPending = useCallback(async (): Promise<void> => {
+        if (streamingRef.current || loadingHistory) {
+            return;
+        }
+
+        const decisions = approveAllApprovalDecisions();
+
+        if (!decisions) {
+            return;
+        }
+
+        await submitApprovalDecisions(decisions);
+    }, [approveAllApprovalDecisions, loadingHistory, submitApprovalDecisions]);
 
     return {
         currentTeam,
@@ -1568,6 +1971,7 @@ export function useFarmwellAssistant(
         promptInput,
         setPromptInput,
         errorMessage,
+        canRetry,
         conversations,
         activeConversationId,
         messages,
@@ -1586,7 +1990,12 @@ export function useFarmwellAssistant(
         switchWorkspaceContext,
         openActiveWorkspacePage,
         sendPrompt,
+        stopStreaming,
+        retryLastPrompt,
+        dismissError,
         resolveApproval,
+        clearApprovalDecision,
+        approveAllPending,
         addAttachments,
         removeAttachment,
         copyMessageContent,
