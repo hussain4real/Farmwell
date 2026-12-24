@@ -199,17 +199,25 @@ type PendingAttachmentHandoffEntry = {
     teamSlug: string;
     authScope: string;
     files: File[];
+    preserveNewConversation: boolean;
     expiresAt: number;
 };
 
 let pendingAttachmentHandoff: PendingAttachmentHandoffEntry | null = null;
 
-export function stashAssistantAttachmentsHandoff(
+export function stashAssistantNavigationHandoff(
     teamSlug: string | null | undefined,
     authScope: string | null | undefined,
-    files: File[],
+    payload: { files?: File[]; preserveNewConversation?: boolean },
 ): void {
-    if (!teamSlug || !authScope || files.length === 0) {
+    const files = payload.files ?? [];
+    const preserveNewConversation = payload.preserveNewConversation === true;
+
+    if (
+        !teamSlug ||
+        !authScope ||
+        (files.length === 0 && !preserveNewConversation)
+    ) {
         pendingAttachmentHandoff = null;
 
         return;
@@ -219,43 +227,62 @@ export function stashAssistantAttachmentsHandoff(
         teamSlug,
         authScope,
         files: [...files],
+        preserveNewConversation,
         expiresAt: Date.now() + PENDING_ATTACHMENT_HANDOFF_TTL_MS,
     };
+}
+
+export function consumeAssistantNavigationHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+): { files: File[]; preserveNewConversation: boolean } {
+    const entry = pendingAttachmentHandoff;
+
+    if (!entry) {
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (Date.now() > entry.expiresAt) {
+        pendingAttachmentHandoff = null;
+
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (!teamSlug || !authScope) {
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (entry.authScope !== authScope) {
+        pendingAttachmentHandoff = null;
+
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (entry.teamSlug !== teamSlug) {
+        return { files: [], preserveNewConversation: false };
+    }
+
+    pendingAttachmentHandoff = null;
+
+    return {
+        files: entry.files,
+        preserveNewConversation: entry.preserveNewConversation,
+    };
+}
+
+export function stashAssistantAttachmentsHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+    files: File[],
+): void {
+    stashAssistantNavigationHandoff(teamSlug, authScope, { files });
 }
 
 export function consumeAssistantAttachmentsHandoff(
     teamSlug: string | null | undefined,
     authScope: string | null | undefined,
 ): File[] {
-    const entry = pendingAttachmentHandoff;
-
-    if (!entry) {
-        return [];
-    }
-
-    if (Date.now() > entry.expiresAt) {
-        pendingAttachmentHandoff = null;
-
-        return [];
-    }
-
-    if (!teamSlug || !authScope) {
-        return [];
-    }
-
-    if (entry.authScope !== authScope) {
-        pendingAttachmentHandoff = null;
-
-        return [];
-    }
-
-    if (entry.teamSlug !== teamSlug) {
-        return [];
-    }
-
-    pendingAttachmentHandoff = null;
-
-    return entry.files;
+    return consumeAssistantNavigationHandoff(teamSlug, authScope).files;
 }
 
 export function clearAssistantAttachmentsHandoff(

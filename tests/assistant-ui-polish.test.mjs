@@ -185,6 +185,7 @@ const {
     clearAssistantAttachmentsHandoff,
     clearAssistantDrafts,
     consumeAssistantAttachmentsHandoff,
+    consumeAssistantNavigationHandoff,
     countMessageChars,
     filterConversationsByQuery,
     formatMessageDayDivider,
@@ -203,6 +204,7 @@ const {
     serializeMarkdownTableToCsv,
     serializeMarkdownTableToTsv,
     stashAssistantAttachmentsHandoff,
+    stashAssistantNavigationHandoff,
     stripInlineMarkdownForExport,
     summarizeToolCalls,
     validateApprovalEditField,
@@ -4534,5 +4536,298 @@ test('pending attachment handoff preserves files across quick drawer expansion a
         Date.now = origDateNow;
         globalThis.fetch = origFetch;
         globalThis.window = origWindow;
+    }
+});
+
+test('expanding quick drawer preserves new-conversation state and disables expand while streaming', async () => {
+    const { AssistantQuickDrawerBody } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+    const { AssistantConversationList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantConversationList.tsx',
+    );
+    const { default: AssistantIndex } = await server.ssrLoadModule(
+        '/resources/js/pages/assistant/Index.tsx',
+    );
+
+    const findElement = (node, predicate) => {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = findElement(item, predicate);
+
+                if (found) {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (predicate(node)) {
+            return node;
+        }
+
+        return findElement(node.props?.children, predicate);
+    };
+
+    const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) {
+            await Promise.resolve();
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 15));
+    };
+
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (cb) => {
+        cb(0);
+
+        return 0;
+    };
+    globalThis.document = { cookie: '' };
+    globalThis.window = {
+        sessionStorage: null,
+        location: {
+            href: 'http://localhost/test-farm/assistant',
+            pathname: '/test-farm/assistant',
+            search: '',
+            hash: '',
+        },
+        history: {
+            state: null,
+            replaceState() {},
+        },
+    };
+
+    let abortStream = null;
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url.includes('/assistant/messages')) {
+            return await new Promise((_, reject) => {
+                abortStream = () => {
+                    const err = new Error('Aborted');
+                    err.name = 'AbortError';
+                    reject(err);
+                };
+                init?.signal?.addEventListener('abort', abortStream);
+            });
+        }
+
+        return new Response(
+            JSON.stringify({
+                conversations: [
+                    {
+                        id: 'conv-1',
+                        title: 'Existing chat',
+                        updated_at: '2026-12-24T10:00:00Z',
+                    },
+                ],
+                hasMoreConversations: false,
+                activeConversationId: 'conv-1',
+                messages: [
+                    {
+                        id: 'm1',
+                        role: 'user',
+                        content: 'Old message',
+                        attachments: [],
+                        tool_calls: [],
+                    },
+                ],
+                pendingApprovals: [],
+                followUpSuggestions: [],
+                starterPrompts: ['Check expenses'],
+                availableWorkspaces: [
+                    { id: 1, name: 'Test Farm', slug: 'test-farm' },
+                ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+    };
+
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Farm Owner' } },
+            platformAccess: null,
+            platformImpersonation: null,
+            currentTeam: {
+                id: 1,
+                name: 'Test Farm',
+                slug: 'test-farm',
+            },
+            currentTeamFeatures: {
+                plan: { allowsAssistant: true },
+            },
+        },
+    };
+
+    try {
+        // Pure helper allows zero-file new-conversation handoff.
+        const scopeA = assistantDraftAuthScope({ userId: 1 });
+        stashAssistantNavigationHandoff('test-farm', scopeA, {
+            files: [],
+            preserveNewConversation: true,
+        });
+        assert.deepEqual(
+            consumeAssistantNavigationHandoff('test-farm', scopeA),
+            { files: [], preserveNewConversation: true },
+        );
+
+        // Drawer loads existing conversation conv-1, user clicks New conversation, attaches file, expands.
+        let closeCount = 0;
+        const drawerRunner = createHookRunner(
+            () =>
+                AssistantQuickDrawerBody({
+                    onClose: () => {
+                        closeCount += 1;
+                    },
+                }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let drawerTree = drawerRunner.render();
+        drawerRunner.flushEffects();
+        await flushMicrotasks();
+        drawerTree = drawerRunner.render();
+
+        const loadedList = findElement(
+            drawerTree,
+            (el) => el.type === AssistantMessageList,
+        );
+        assert.equal(loadedList.props.messages.length, 1);
+
+        const newChatBtn = findElement(
+            drawerTree,
+            (el) => el.props?.['aria-label'] === 'New conversation',
+        );
+        assert.ok(newChatBtn, 'expected New conversation button in drawer');
+        newChatBtn.props.onClick();
+        drawerTree = drawerRunner.render();
+
+        const receiptFile = new globalThis.File(['img-bytes'], 'receipt.png', {
+            type: 'image/png',
+        });
+        const drawerComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        drawerComposer.props.onAddFiles([receiptFile]);
+        drawerTree = drawerRunner.render();
+
+        const expandLink = findElement(
+            drawerTree,
+            (el) => el.props?.['data-testid'] === 'assistant-drawer-expand',
+        );
+        assert.ok(expandLink, 'expected expand link when not streaming');
+        expandLink.props.onClick({
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            button: 0,
+        });
+        assert.equal(closeCount, 1);
+        drawerRunner.unmount();
+
+        // Full-page AssistantIndex keeps conversations list, stays on blank new conversation, and restores receipt.
+        const indexRunner = createHookRunner(
+            () => AssistantIndex({ initialConversationId: null }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let indexTree = indexRunner.render();
+        indexRunner.flushEffects();
+        await flushMicrotasks();
+        indexTree = indexRunner.render();
+
+        const convList = findElement(
+            indexTree,
+            (el) => el.type === AssistantConversationList,
+        );
+        assert.ok(convList, 'expected AssistantConversationList');
+        assert.equal(convList.props.conversations.length, 1);
+        assert.equal(convList.props.conversations[0].id, 'conv-1');
+        assert.equal(convList.props.activeConversationId, null);
+
+        const indexMessages = findElement(
+            indexTree,
+            (el) => el.type === AssistantMessageList,
+        );
+        assert.equal(indexMessages.props.messages.length, 0);
+        assert.deepEqual(indexMessages.props.starterPrompts, [
+            'Check expenses',
+        ]);
+
+        const indexComposer = findElement(
+            indexTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.equal(indexComposer.props.pendingAttachments.length, 1);
+        assert.equal(
+            indexComposer.props.pendingAttachments[0].name,
+            'receipt.png',
+        );
+        indexRunner.unmount();
+
+        // While streaming, expand control renders as a disabled button with no href.
+        const streamDrawer = createHookRunner(
+            () =>
+                AssistantQuickDrawerBody({
+                    onClose: () => {
+                        throw new Error('must not close while streaming');
+                    },
+                }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let streamTree = streamDrawer.render();
+        streamRunnerFlush(streamDrawer);
+        await flushMicrotasks();
+        streamTree = streamDrawer.render();
+
+        const streamComposer = findElement(
+            streamTree,
+            (el) => el.type === AssistantComposer,
+        );
+        streamComposer.props.onChange('Hello farm assistant');
+        streamTree = streamDrawer.render();
+        const readyComposer = findElement(
+            streamTree,
+            (el) => el.type === AssistantComposer,
+        );
+        readyComposer.props.onSubmit();
+        await flushMicrotasks();
+        streamTree = streamDrawer.render();
+
+        const disabledExpand = findElement(
+            streamTree,
+            (el) => el.props?.['data-testid'] === 'assistant-drawer-expand',
+        );
+        assert.ok(disabledExpand, 'expected expand control while streaming');
+        assert.equal(disabledExpand.props.disabled, true);
+        assert.equal(disabledExpand.props.href, undefined);
+
+        streamDrawer.unmount();
+    } finally {
+        clearAssistantAttachmentsHandoff();
+        abortStream?.();
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.fetch = origFetch;
+        globalThis.window = origWindow;
+        globalThis.document = origDocument;
+    }
+
+    function streamRunnerFlush(runner) {
+        runner.flushEffects();
     }
 });

@@ -6,12 +6,12 @@ import {
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     clearAssistantDrafts,
-    consumeAssistantAttachmentsHandoff,
+    consumeAssistantNavigationHandoff,
     countMessageChars,
     filterConversationsByQuery,
     normalizeConversationTitle,
     readAssistantDraft,
-    stashAssistantAttachmentsHandoff,
+    stashAssistantNavigationHandoff,
     writeAssistantDraft,
 } from '@/lib/assistantUi';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
@@ -142,6 +142,7 @@ type FailedPromptSnapshot = {
 type LoadHistoryOptions = {
     silent?: boolean;
     forceScroll?: boolean;
+    preserveNewConversation?: boolean;
 };
 
 function isAbortError(error: unknown): boolean {
@@ -328,6 +329,8 @@ export function useFarmwellAssistant(
     const searchHasMoreRef = useRef(searchHasMore);
     const serverSearchActiveRef = useRef(serverSearchActive);
     const activeConversationIdRef = useRef(activeConversationId);
+    const startedNewConversationRef = useRef(false);
+    const preserveNewConversationOnNextHistoryLoadRef = useRef(false);
     const messagesRef = useRef(messages);
     const pendingApprovalsRef = useRef(pendingApprovals);
     const streamingRef = useRef(streaming);
@@ -755,6 +758,8 @@ export function useFarmwellAssistant(
         setLoadingHistory(false);
         setLoadingSuggestions(false);
         resetConversationListState();
+        startedNewConversationRef.current = false;
+        preserveNewConversationOnNextHistoryLoadRef.current = false;
         setActiveConversationIdSync(null);
         setMessagesSync([]);
         setPendingApprovalsSync([]);
@@ -848,28 +853,35 @@ export function useFarmwellAssistant(
     );
 
     useEffect(() => {
-        const handedOffFiles = consumeAssistantAttachmentsHandoff(
+        const handoff = consumeAssistantNavigationHandoff(
             currentTeam?.slug,
             draftAuthScope,
         );
 
-        if (handedOffFiles.length > 0) {
-            addAttachments(handedOffFiles);
+        if (handoff.preserveNewConversation) {
+            startedNewConversationRef.current = true;
+            preserveNewConversationOnNextHistoryLoadRef.current = true;
+        }
+
+        if (handoff.files.length > 0) {
+            addAttachments(handoff.files);
         }
     }, [addAttachments, currentTeam?.slug, draftAuthScope]);
 
-    const stashPendingAttachmentsForNavigation = useCallback(
+    const stashNavigationHandoff = useCallback(
         (targetTeamSlug?: string | null): void => {
             const slug = targetTeamSlug ?? activeTeamRef.current?.slug;
             const files = pendingAttachmentsRef.current.map(
                 (item) => item.file,
             );
+            const preserveNewConversation =
+                activeConversationIdRef.current === null &&
+                startedNewConversationRef.current;
 
-            stashAssistantAttachmentsHandoff(
-                slug,
-                draftAuthScopeRef.current,
+            stashAssistantNavigationHandoff(slug, draftAuthScopeRef.current, {
                 files,
-            );
+                preserveNewConversation,
+            });
         },
         [],
     );
@@ -996,6 +1008,11 @@ export function useFarmwellAssistant(
                 return;
             }
 
+            const shouldPreserveNew =
+                conversationId === null &&
+                (loadOptions.preserveNewConversation === true ||
+                    preserveNewConversationOnNextHistoryLoadRef.current);
+            preserveNewConversationOnNextHistoryLoadRef.current = false;
             const silent = loadOptions.silent === true;
             const shouldScroll = loadOptions.forceScroll ?? !silent;
             const requestSeq = ++historyRequestSeqRef.current;
@@ -1141,27 +1158,39 @@ export function useFarmwellAssistant(
                     refreshActiveServerSearch();
                 }
 
-                setActiveConversationIdSync(
-                    payload.activeConversationId ?? null,
-                );
-                setMessagesSync(
-                    (payload.messages ?? []).map((msg) => ({
-                        ...msg,
-                        attachments: msg.attachments ?? [],
-                        tool_calls: msg.tool_calls ?? [],
-                        created_at: msg.created_at ?? null,
-                        ...(isCrossWorkspaceContext &&
-                        msg.role === 'assistant' &&
-                        team
-                            ? {
-                                  workspace_name: team.name,
-                                  workspace_slug: team.slug,
-                              }
-                            : {}),
-                    })),
-                );
-                setPendingApprovalsSync(payload.pendingApprovals ?? []);
-                setFollowUpSuggestionsSync(payload.followUpSuggestions ?? []);
+                if (shouldPreserveNew) {
+                    startedNewConversationRef.current = true;
+                    setActiveConversationIdSync(null);
+                    setMessagesSync([]);
+                    setPendingApprovalsSync([]);
+                    setFollowUpSuggestionsSync([]);
+                } else {
+                    startedNewConversationRef.current = false;
+                    setActiveConversationIdSync(
+                        payload.activeConversationId ?? null,
+                    );
+                    setMessagesSync(
+                        (payload.messages ?? []).map((msg) => ({
+                            ...msg,
+                            attachments: msg.attachments ?? [],
+                            tool_calls: msg.tool_calls ?? [],
+                            created_at: msg.created_at ?? null,
+                            ...(isCrossWorkspaceContext &&
+                            msg.role === 'assistant' &&
+                            team
+                                ? {
+                                      workspace_name: team.name,
+                                      workspace_slug: team.slug,
+                                  }
+                                : {}),
+                        })),
+                    );
+                    setPendingApprovalsSync(payload.pendingApprovals ?? []);
+                    setFollowUpSuggestionsSync(
+                        payload.followUpSuggestions ?? [],
+                    );
+                }
+
                 setStarterPrompts(payload.starterPrompts ?? []);
 
                 if (payload.availableWorkspaces) {
@@ -1212,6 +1241,8 @@ export function useFarmwellAssistant(
         setCanRetry(false);
         setLoadingHistory(false);
         setLoadingSuggestions(false);
+        startedNewConversationRef.current = true;
+        preserveNewConversationOnNextHistoryLoadRef.current = false;
         setActiveConversationIdSync(null);
         setMessagesSync([]);
         setPendingApprovalsSync([]);
@@ -1241,6 +1272,8 @@ export function useFarmwellAssistant(
             abortActiveStream();
             lastFailedRequestRef.current = null;
             setCanRetry(false);
+            startedNewConversationRef.current = false;
+            preserveNewConversationOnNextHistoryLoadRef.current = false;
             setActiveConversationIdSync(id);
             setMessagesSync([]);
             setPendingApprovalsSync([]);
@@ -1588,6 +1621,8 @@ export function useFarmwellAssistant(
                     ) {
                         const convId = event.conversation_id;
                         resolvedConversationId = convId;
+                        startedNewConversationRef.current = false;
+                        preserveNewConversationOnNextHistoryLoadRef.current = false;
                         setActiveConversationIdSync(convId);
 
                         if (conversationsWorkspaceSlugRef.current === null) {
@@ -2149,6 +2184,8 @@ export function useFarmwellAssistant(
             setLoadingHistory(false);
             setLoadingSuggestions(false);
             resetConversationListState();
+            startedNewConversationRef.current = false;
+            preserveNewConversationOnNextHistoryLoadRef.current = false;
             setActiveConversationIdSync(null);
             setMessagesSync([]);
             setPendingApprovalsSync([]);
@@ -2185,13 +2222,13 @@ export function useFarmwellAssistant(
     const openActiveWorkspacePage = useCallback((): void => {
         const slug = activeTeamRef.current?.slug;
 
-        if (!slug) {
+        if (!slug || streamingRef.current) {
             return;
         }
 
-        stashPendingAttachmentsForNavigation(slug);
+        stashNavigationHandoff(slug);
         router.visit(assistantIndexUrl(slug, activeConversationIdRef.current));
-    }, [stashPendingAttachmentsForNavigation]);
+    }, [stashNavigationHandoff]);
 
     const submitApprovalDecisions = useCallback(
         async (
@@ -2919,7 +2956,7 @@ export function useFarmwellAssistant(
         approveAllPending,
         addAttachments,
         removeAttachment,
-        stashPendingAttachmentsForNavigation,
+        stashNavigationHandoff,
         copyMessageContent,
     };
 }
