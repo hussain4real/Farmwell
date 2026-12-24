@@ -291,9 +291,15 @@ export function AssistantApprovalCard({
         }
 
         if (
-            typeof previous === 'string' &&
+            (typeof previous === 'string' ||
+                previous === null ||
+                previous === undefined) &&
             /(?:^|\.)(?:amount|.*_amount)$/i.test(field.path)
         ) {
+            if (trimmed === '') {
+                return previous === null ? null : '';
+            }
+
             return trimmed.replace(/,/g, '');
         }
 

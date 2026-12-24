@@ -1010,6 +1010,7 @@ export function useFarmwellAssistant(
             draftId: string,
             userMessageId?: string,
             userPromptText?: string,
+            onWorkspaceResolved?: (team: AssistantWorkspaceOption) => void,
         ): Promise<{ hadError: boolean }> => {
             if (response.status === 409) {
                 const payload = (await response.json()) as {
@@ -1179,6 +1180,7 @@ export function useFarmwellAssistant(
                                 : resolved,
                         );
                         activeTeamRef.current = resolved;
+                        onWorkspaceResolved?.(resolved);
                         updateMessage(draftId, (msg) => ({
                             ...msg,
                             workspace_name: resolved.name,
@@ -1451,6 +1453,8 @@ export function useFarmwellAssistant(
                 return;
             }
 
+            let activeRequestSlug = slug;
+
             const snapshot: FailedPromptSnapshot = {
                 prompt: text,
                 files: filesToSend.map((item) => item.file),
@@ -1579,6 +1583,9 @@ export function useFarmwellAssistant(
                     assistantDraftId,
                     userMessageId,
                     text,
+                    (resolved) => {
+                        activeRequestSlug = resolved.slug;
+                    },
                 );
 
                 if (result.hadError) {
@@ -1627,7 +1634,7 @@ export function useFarmwellAssistant(
                         );
                         const sameContext =
                             scope === scopeKeyRef.current &&
-                            activeTeamRef.current?.slug === slug;
+                            activeTeamRef.current?.slug === activeRequestSlug;
 
                         if (sameContext) {
                             if (
@@ -1636,7 +1643,7 @@ export function useFarmwellAssistant(
                             ) {
                                 setPromptInputState(snapshot.prompt);
                                 writeAssistantDraft(
-                                    slug,
+                                    activeRequestSlug,
                                     authScope,
                                     snapshot.prompt,
                                 );

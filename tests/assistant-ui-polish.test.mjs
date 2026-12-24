@@ -270,6 +270,69 @@ test('assistantUi pure helpers compute character counts, scroll proximity, URL s
         ) ?? '',
         /valid calendar date/,
     );
+    assert.equal(
+        validateApprovalEditField(
+            { path: 'amount', label: 'amount', value: null, reference: false },
+            '',
+            false,
+        ),
+        undefined,
+    );
+    assert.equal(
+        validateApprovalEditField(
+            { path: 'amount', label: 'amount', value: '', reference: false },
+            '',
+            false,
+        ),
+        undefined,
+    );
+    assert.equal(
+        validateApprovalEditField(
+            {
+                path: 'amount',
+                label: 'amount',
+                value: '5000',
+                reference: false,
+            },
+            '',
+            false,
+        ),
+        undefined,
+    );
+    assert.equal(
+        validateApprovalEditField(
+            {
+                path: 'approved_amount',
+                label: 'approved amount',
+                value: '',
+                reference: false,
+            },
+            '',
+            false,
+        ),
+        undefined,
+    );
+    assert.match(
+        validateApprovalEditField(
+            { path: 'amount', label: 'amount', value: null, reference: false },
+            'abc',
+            false,
+        ) ?? '',
+        /valid number/,
+    );
+    assert.match(
+        validateApprovalEditField(
+            {
+                path: 'mortality_count',
+                label: 'mortality count',
+                value: 2,
+                reference: false,
+            },
+            '',
+            false,
+        ) ?? '',
+        /valid number/,
+    );
 });
 
 test('useAssistantApprovalDecisions clear removes stale choice and approveAll fills remaining undecided cards', () => {
@@ -1263,3 +1326,130 @@ test('useFarmwellAssistant restores image attachments and preview URLs on pre-co
         globalThis.URL.revokeObjectURL = origRevokeObjectURL;
     }
 });
+
+test('useFarmwellAssistant restores draft and attachments in resolved workspace when stopping after workspace_resolved before conversation', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const store = new Map();
+    const mockSessionStorage = {
+        get length() {
+            return store.size;
+        },
+        key(index) {
+            return Array.from(store.keys())[index] ?? null;
+        },
+        getItem(key) {
+            return store.get(key) ?? null;
+        },
+        setItem(key, value) {
+            store.set(key, String(value));
+        },
+        removeItem(key) {
+            store.delete(key);
+        },
+    };
+    const origWindow = globalThis.window;
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    const origCreateObjectURL = globalThis.URL.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+    const revokedUrls = [];
+    let createdCount = 0;
+
+    globalThis.window = { sessionStorage: mockSessionStorage };
+    globalThis.document = { cookie: '' };
+    globalThis.URL.createObjectURL = () => `blob:resolved-preview-${++createdCount}`;
+    globalThis.URL.revokeObjectURL = (url) => {
+        revokedUrls.push(url);
+    };
+
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant/messages') {
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"workspace_resolved","team":{"id":2,"name":"Second Farm","slug":"second-farm"},"previous_team_name":"Test Farm"}\n\n',
+                        ),
+                    );
+                    init.signal?.addEventListener('abort', () => {
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        controller.error(err);
+                    });
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+
+        for (const fn of runner.effects) {
+            fn();
+        }
+
+        const promptText = 'Log feed expense for Second Farm';
+        const receipt = new globalThis.File(['img-bytes'], 'receipt.png', {
+            type: 'image/png',
+        });
+
+        hook.setPromptInput(promptText);
+        hook.addAttachments([receipt]);
+        hook = runner.render();
+        assert.equal(hook.pendingAttachments.length, 1);
+        const originalPreviewUrl = hook.pendingAttachments[0].previewUrl;
+
+        const sendPromise = hook.sendPrompt();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        hook = runner.render();
+        assert.equal(hook.activeTeam?.slug, 'second-farm');
+
+        hook.stopStreaming();
+        await sendPromise;
+
+        hook = runner.render();
+        assert.equal(hook.messages.length, 0);
+        assert.equal(hook.errorMessage, null);
+        assert.equal(hook.activeTeam?.slug, 'second-farm');
+        assert.equal(hook.promptInput, promptText);
+        assert.equal(readAssistantDraft('second-farm', '1::'), promptText);
+        assert.equal(readAssistantDraft('test-farm', '1::'), '');
+        assert.equal(hook.pendingAttachments.length, 1);
+        assert.equal(hook.pendingAttachments[0].file, receipt);
+        assert.equal(hook.pendingAttachments[0].previewUrl, originalPreviewUrl);
+        assert.equal(revokedUrls.includes(originalPreviewUrl), false);
+    } finally {
+        globalThis.window = origWindow;
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+        globalThis.URL.createObjectURL = origCreateObjectURL;
+        globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+});
+
