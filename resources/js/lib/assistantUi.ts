@@ -352,10 +352,7 @@ export function validateApprovalEditField(
 
     if (isNumericField(field.path, field.value)) {
         if (trimmed === '') {
-            if (
-                typeof field.value === 'number' ||
-                /(?:^amount$|_amount$)/i.test(lastPathSegment(field.path))
-            ) {
+            if (typeof field.value === 'number') {
                 return `Enter a valid number for ${field.label.toLowerCase()}.`;
             }
 
