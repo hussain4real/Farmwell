@@ -115,10 +115,17 @@ function createHookRunner(hookFn, options = {}) {
 }
 
 const server = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
+    configFile: false,
     logLevel: 'error',
     plugins: [react()],
-    server: { middlewareMode: true },
+    resolve: {
+        alias: {
+            '@': fileURLToPath(new URL('../resources/js', import.meta.url)),
+        },
+    },
+    server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    appType: 'custom',
 });
 
 after(async () => {
