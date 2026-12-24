@@ -2,19 +2,18 @@ import { Head, resetLayoutProps, setLayoutProps } from '@inertiajs/react';
 import {
     ArrowDown,
     ExternalLink,
-    MessageSquare,
     MessageSquarePlus,
     PanelLeft,
     Paperclip,
     ShieldAlert,
     Sparkles,
     Sprout,
-    Trash2,
 } from 'lucide-react';
 import type { DragEvent } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
     AssistantComposer,
+    AssistantConversationList,
     AssistantMessageList,
 } from '@/components/assistant';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -39,29 +38,11 @@ import {
     buildConversationPageUrl,
     isViewportNearBottom,
 } from '@/lib/assistantUi';
-import { cn } from '@/lib/utils';
 import { routes } from '@/routes';
 
 type Props = {
     initialConversationId?: string | null;
 };
-
-function formatUpdatedAt(iso: string | null): string {
-    if (!iso) {
-        return '';
-    }
-
-    const date = new Date(iso);
-
-    if (Number.isNaN(date.getTime())) {
-        return '';
-    }
-
-    return date.toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-    });
-}
 
 function hasDraggedFiles(event: DragEvent<HTMLElement>): boolean {
     return Array.from(event.dataTransfer?.types ?? []).includes('Files');
@@ -110,6 +91,13 @@ export default function AssistantIndex({ initialConversationId }: Props) {
         errorMessage,
         canRetry,
         conversations,
+        displayedConversations,
+        displayedHasMore,
+        loadingMoreConversations,
+        renamingConversationId,
+        conversationSearchQuery,
+        setConversationSearchQuery,
+        searchingConversations,
         activeConversationId,
         messages,
         pendingApprovals,
@@ -121,8 +109,10 @@ export default function AssistantIndex({ initialConversationId }: Props) {
         copiedMessageId,
         canSend,
         loadHistory,
+        loadMoreConversations,
         startNewConversation,
         selectConversation,
+        renameConversation,
         deleteConversation,
         switchWorkspaceContext,
         openActiveWorkspacePage,
@@ -152,7 +142,7 @@ export default function AssistantIndex({ initialConversationId }: Props) {
                         : '/',
                 },
                 {
-                    title: 'AI Assistant',
+                    title: 'Farmwell Assistant',
                     href: currentTeamSlug
                         ? routes.assistant.index(currentTeamSlug)
                         : '/',
@@ -319,77 +309,27 @@ export default function AssistantIndex({ initialConversationId }: Props) {
     };
 
     const renderConversationList = (isMobileSheet: boolean) => (
-        <div className="flex-1 space-y-1 overflow-y-auto p-2">
-            {!loadingHistory && conversations.length === 0 && (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                    No past conversations yet.
-                </p>
-            )}
-
-            {conversations.map((conversation) => {
-                const isActive = conversation.id === activeConversationId;
-
-                return (
-                    <div
-                        key={conversation.id}
-                        className={cn(
-                            'group flex items-center gap-1 rounded-lg transition-colors',
-                            isActive
-                                ? 'bg-primary/10 text-foreground'
-                                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-                        )}
-                    >
-                        <button
-                            type="button"
-                            className={cn(
-                                'flex min-w-0 flex-1 items-center gap-2 px-2.5 text-left text-xs',
-                                isMobileSheet ? 'min-h-11 py-2.5' : 'py-2',
-                            )}
-                            disabled={streaming || loadingHistory || deleting}
-                            onClick={() =>
-                                handleSelectConversation(
-                                    conversation.id,
-                                    isMobileSheet,
-                                )
-                            }
-                        >
-                            <MessageSquare
-                                className="size-3.5 shrink-0 opacity-70"
-                                aria-hidden="true"
-                            />
-                            <span className="min-w-0 flex-1 truncate font-medium">
-                                {conversation.title || 'Untitled conversation'}
-                            </span>
-                            {conversation.updated_at && (
-                                <span className="shrink-0 text-[10px] opacity-65">
-                                    {formatUpdatedAt(conversation.updated_at)}
-                                </span>
-                            )}
-                        </button>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            className={cn(
-                                'mr-1 shrink-0 text-muted-foreground transition-opacity hover:text-destructive focus-visible:opacity-100',
-                                isMobileSheet
-                                    ? 'size-10 opacity-100'
-                                    : 'size-6 opacity-0 group-hover:opacity-100',
-                            )}
-                            title="Delete conversation"
-                            aria-label="Delete conversation"
-                            disabled={streaming || deleting}
-                            onClick={() => setDeleteTargetId(conversation.id)}
-                        >
-                            <Trash2
-                                className={isMobileSheet ? 'size-4' : 'size-3'}
-                                aria-hidden="true"
-                            />
-                        </Button>
-                    </div>
-                );
-            })}
-        </div>
+        <AssistantConversationList
+            conversations={displayedConversations}
+            activeConversationId={activeConversationId}
+            loadingConversations={loadingHistory && conversations.length === 0}
+            loadingMore={loadingMoreConversations}
+            hasMore={displayedHasMore}
+            searching={searchingConversations}
+            searchQuery={conversationSearchQuery}
+            streaming={streaming}
+            deleting={deleting}
+            renamingConversationId={renamingConversationId}
+            isMobileSheet={isMobileSheet}
+            idPrefix={isMobileSheet ? 'mobile' : 'desktop'}
+            onSearchChange={setConversationSearchQuery}
+            onSelectConversation={(id) =>
+                handleSelectConversation(id, isMobileSheet)
+            }
+            onRenameConversation={renameConversation}
+            onRequestDelete={(id) => setDeleteTargetId(id)}
+            onLoadMore={() => void loadMoreConversations()}
+        />
     );
 
     return (
@@ -397,7 +337,7 @@ export default function AssistantIndex({ initialConversationId }: Props) {
             className="flex h-[calc(100dvh-4rem)] min-h-0 flex-1 flex-col lg:flex-row"
             data-testid="farmwell-assistant-page"
         >
-            <Head title="AI Assistant" />
+            <Head title="Farmwell Assistant" />
 
             <aside
                 className="hidden w-72 shrink-0 flex-col border-r border-border/80 bg-muted/20 lg:flex"
@@ -410,7 +350,7 @@ export default function AssistantIndex({ initialConversationId }: Props) {
                         </div>
                         <div className="min-w-0">
                             <h1 className="truncate text-sm font-semibold">
-                                Farmwell AI
+                                Farmwell Assistant
                             </h1>
                             <p className="truncate text-[11px] text-muted-foreground">
                                 {activeTeam?.name ?? currentTeam?.name}
@@ -443,7 +383,7 @@ export default function AssistantIndex({ initialConversationId }: Props) {
                 >
                     <SheetHeader className="border-b border-border/80 px-4 pt-4 pr-11 pb-3">
                         <SheetTitle className="text-sm font-semibold">
-                            Conversations
+                            Farmwell Assistant
                         </SheetTitle>
                         <SheetDescription className="truncate text-xs">
                             {activeTeam?.name ?? currentTeam?.name}

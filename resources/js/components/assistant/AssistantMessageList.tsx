@@ -281,7 +281,7 @@ export function AssistantMessageList({
                                     className="size-3.5 text-primary"
                                     aria-hidden="true"
                                 />
-                                <span>Workspace Copilot</span>
+                                <span>Farmwell Assistant</span>
                             </span>
                             {activeWorkspaceName && (
                                 <Badge
@@ -468,7 +468,7 @@ export function AssistantMessageList({
                                                 className="size-3 text-primary"
                                                 aria-hidden="true"
                                             />
-                                            <span>Farmwell AI</span>
+                                            <span>Farmwell Assistant</span>
                                         </span>
 
                                         {message.switched_from &&

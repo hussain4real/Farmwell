@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	permission "github.com/spatie/laravel-permission-go"
 	"go.laravel.com/ai"
@@ -54,7 +55,7 @@ func Index(r *web.Request) *web.Response {
 	}
 
 	owner := OwnerForMembership(membership)
-	conversations, err := ai.Conversations().ListFor(r, owner, 15)
+	conversations, hasMoreConversations, err := listConversationsPage(r, owner, 0, DefaultConversationsPerPage, "")
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -233,19 +234,7 @@ func Index(r *web.Request) *web.Response {
 		}
 	}
 
-	convsPayload := make([]map[string]any, 0, len(conversations))
-	for _, conv := range conversations {
-		var updatedAt *string
-		if !conv.UpdatedAt.IsZero() {
-			ts := conv.UpdatedAt.UTC().Format(time.RFC3339)
-			updatedAt = &ts
-		}
-		convsPayload = append(convsPayload, map[string]any{
-			"id":         string(conv.ID),
-			"title":      conv.Title,
-			"updated_at": updatedAt,
-		})
-	}
+	convsPayload := presentConversations(conversations)
 
 	var activeOut any
 	if activeID != "" {
@@ -254,6 +243,7 @@ func Index(r *web.Request) *web.Response {
 
 	return web.JSON(map[string]any{
 		"conversations":        convsPayload,
+		"hasMoreConversations": hasMoreConversations,
 		"activeConversationId": activeOut,
 		"messages":             messagesPayload,
 		"pendingApprovals":     pendingApprovals,
@@ -261,6 +251,155 @@ func Index(r *web.Request) *web.Response {
 		"starterPrompts":       starterPromptsFor(r, team, user),
 		"availableWorkspaces":  AvailableWorkspacesFor(r, user),
 	})
+}
+
+// Conversations serves GET /{current_team}/assistant/conversations for paginated sidebar history and search.
+func Conversations(r *web.Request) *web.Response {
+	user, team, errResp := resolveTeamContext(r)
+	if errResp != nil {
+		return errResp
+	}
+	membership, errResp := membershipFor(r, user, team)
+	if errResp != nil {
+		return errResp
+	}
+
+	type conversationsFilter struct {
+		Offset int    `json:"offset"`
+		Limit  int    `json:"limit"`
+		Query  string `json:"q"`
+	}
+
+	filters := conversationsFilter{Limit: DefaultConversationsPerPage}
+	if err := r.QueryInto(&filters); err != nil {
+		return web.Fail(err)
+	}
+
+	owner := OwnerForMembership(membership)
+	conversations, hasMore, err := listConversationsPage(r, owner, filters.Offset, filters.Limit, filters.Query)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(map[string]any{
+		"conversations": presentConversations(conversations),
+		"hasMore":       hasMore,
+	})
+}
+
+// Update serves PATCH /{current_team}/assistant/conversations/{conversation} to rename a conversation.
+func Update(r *web.Request) *web.Response {
+	user, team, errResp := resolveTeamContext(r)
+	if errResp != nil {
+		return errResp
+	}
+	membership, errResp := membershipFor(r, user, team)
+	if errResp != nil {
+		return errResp
+	}
+
+	conversationID := strings.TrimSpace(r.PathValue("conversation"))
+	if conversationID == "" {
+		return web.Abort(http.StatusNotFound)
+	}
+
+	owner := OwnerForMembership(membership)
+	conv, err := verifyConversationOwnership(r, conversationID, owner)
+	if err != nil {
+		if isNotFound(err) {
+			return web.Abort(http.StatusNotFound)
+		}
+		return web.Fail(err)
+	}
+
+	var body struct {
+		Title string `json:"title"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		return web.Invalid("title", "The title field is required.")
+	}
+
+	title := strings.TrimSpace(whitespaceCollapsePattern.ReplaceAllString(body.Title, " "))
+	if title == "" {
+		return web.Invalid("title", "The title field is required.")
+	}
+	if utf8.RuneCountInString(title) > MaxConversationTitleLength {
+		return web.Invalid("title", fmt.Sprintf("The title must not be greater than %d characters.", MaxConversationTitleLength))
+	}
+
+	if title != conv.Title {
+		affected, err := db.Table("agent_conversations").
+			WhereEq("id", string(conv.ID)).
+			WhereEq("user_id", owner.UserID).
+			Update(r, db.Values{"title": title})
+		if err != nil {
+			return web.Fail(err)
+		}
+		if affected == 0 {
+			return web.Abort(http.StatusNotFound)
+		}
+		conv.Title = title
+	}
+
+	return web.JSON(map[string]any{
+		"conversation": presentConversation(conv),
+	})
+}
+
+func listConversationsPage(ctx context.Context, owner ai.Owner, offset, limit int, search string) ([]ai.Conversation, bool, error) {
+	if limit <= 0 {
+		limit = DefaultConversationsPerPage
+	} else if limit > MaxConversationsPerPage {
+		limit = MaxConversationsPerPage
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	q := db.Table("agent_conversations").
+		WhereEq("user_id", owner.UserID)
+
+	if trimmed := limitRunes(strings.TrimSpace(search), 200); trimmed != "" {
+		q = q.WhereContains("title", trimmed)
+	}
+
+	rows, err := q.
+		OrderByDesc("updated_at").
+		OrderByDesc("id").
+		Limit(limit + 1).
+		Offset(offset).
+		Get[ai.Conversation](ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	return rows, hasMore, nil
+}
+
+func presentConversation(conv ai.Conversation) map[string]any {
+	var updatedAt *string
+	if !conv.UpdatedAt.IsZero() {
+		ts := conv.UpdatedAt.UTC().Format(time.RFC3339)
+		updatedAt = &ts
+	}
+	return map[string]any{
+		"id":         string(conv.ID),
+		"title":      conv.Title,
+		"updated_at": updatedAt,
+	}
+}
+
+func presentConversations(conversations []ai.Conversation) []map[string]any {
+	out := make([]map[string]any, 0, len(conversations))
+	for _, conv := range conversations {
+		out = append(out, presentConversation(conv))
+	}
+	return out
 }
 
 // Send serves POST /{current_team}/assistant/messages and streams SSE events.

@@ -1099,3 +1099,212 @@ func TestAssistantSuggestionsRegeneratesEmptyCacheAndUsesOverriddenFastModel(t *
 		t.Fatalf("expected cached suggestions without extra call (calls=%d), got %#v", calls, sugBody.Suggestions)
 	}
 }
+
+func TestAssistantConversationsPaginationSearchAndRename(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	other := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Alpha Farm", "alpha-farm", enums.WorkspacePlanInvestor, owner)
+
+	otherMembership := models.Membership{
+		TeamID: team.ID,
+		UserID: other.ID,
+		Role:   enums.TeamRoleMember.String(),
+	}
+	if err := model.Create(client.Context(), &otherMembership); err != nil {
+		t.Fatalf("create other membership: %v", err)
+	}
+
+	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
+
+	// Unauthenticated requests are rejected; starter plan is forbidden.
+	client.GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations")).AssertUnauthorized()
+	client.ActingAs(&owner).GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant/conversations")).AssertForbidden()
+
+	ownerUserID := assistant.OwnerForMembership(ownerMembership).UserID
+	otherUserID := assistant.OwnerForMembership(otherMembership).UserID
+	baseTime := date.Now(client.Context()).UTC().Truncate(time.Second)
+
+	seedConversation := func(id, userID, title string, updatedAt time.Time) {
+		t.Helper()
+		if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+			"id":         id,
+			"user_id":    userID,
+			"agent":      agents.FarmwellAssistantName,
+			"title":      title,
+			"created_at": updatedAt,
+			"updated_at": updatedAt,
+		}); err != nil {
+			t.Fatalf("insert conversation %s: %v", id, err)
+		}
+	}
+
+	var firstID string
+	var oldestID string
+	var percentID string
+	for i := range 25 {
+		id := string(ai.NewConversationID())
+		updatedAt := baseTime.Add(-time.Duration(i) * time.Minute)
+		title := fmt.Sprintf("Farm update #%02d", i+1)
+		if i == 0 {
+			firstID = id
+		}
+		if i == 22 {
+			title = "Feed discount 50% review"
+			percentID = id
+		}
+		if i == 24 {
+			oldestID = id
+		}
+		seedConversation(id, ownerUserID, title, updatedAt)
+	}
+
+	otherConvID := string(ai.NewConversationID())
+	seedConversation(otherConvID, otherUserID, "Feed discount 50% secret", baseTime.Add(time.Minute))
+
+	// GET /{slug}/assistant returns first 20 conversations and hasMoreConversations=true.
+	var indexPayload struct {
+		Conversations []struct {
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			UpdatedAt *string `json:"updated_at"`
+		} `json:"conversations"`
+		HasMoreConversations bool `json:"hasMoreConversations"`
+	}
+	indexRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant")).
+		AssertOK()
+	if err := json.Unmarshal([]byte(indexRes.Body), &indexPayload); err != nil {
+		t.Fatalf("decode index payload: %v", err)
+	}
+	if len(indexPayload.Conversations) != assistant.DefaultConversationsPerPage || !indexPayload.HasMoreConversations {
+		t.Fatalf("expected %d conversations with hasMoreConversations=true, got %d (hasMore=%v)", assistant.DefaultConversationsPerPage, len(indexPayload.Conversations), indexPayload.HasMoreConversations)
+	}
+	if indexPayload.Conversations[0].ID != firstID {
+		t.Fatalf("expected newest conversation %s first, got %s", firstID, indexPayload.Conversations[0].ID)
+	}
+
+	seen := map[string]bool{}
+	for _, conv := range indexPayload.Conversations {
+		if conv.ID == otherConvID {
+			t.Fatalf("leaked other member's conversation %s", otherConvID)
+		}
+		seen[conv.ID] = true
+	}
+
+	// Second page returns remaining 5 conversations with hasMore=false and no overlap.
+	var pagePayload struct {
+		Conversations []struct {
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			UpdatedAt *string `json:"updated_at"`
+		} `json:"conversations"`
+		HasMore bool `json:"hasMore"`
+	}
+	page2Res := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations?offset=20&limit=20")).
+		AssertOK()
+	if err := json.Unmarshal([]byte(page2Res.Body), &pagePayload); err != nil {
+		t.Fatalf("decode page 2 payload: %v", err)
+	}
+	if len(pagePayload.Conversations) != 5 || pagePayload.HasMore {
+		t.Fatalf("expected 5 conversations with hasMore=false on page 2, got %d (hasMore=%v)", len(pagePayload.Conversations), pagePayload.HasMore)
+	}
+	for _, conv := range pagePayload.Conversations {
+		if seen[conv.ID] {
+			t.Fatalf("duplicate conversation %s across pages", conv.ID)
+		}
+		if conv.ID == otherConvID {
+			t.Fatalf("leaked other member's conversation %s on page 2", otherConvID)
+		}
+	}
+	if pagePayload.Conversations[len(pagePayload.Conversations)-1].ID != oldestID {
+		t.Fatalf("expected oldest conversation %s last, got %s", oldestID, pagePayload.Conversations[len(pagePayload.Conversations)-1].ID)
+	}
+
+	// Negative offset and oversized limit clamp safely.
+	clampRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations?offset=-5&limit=999")).
+		AssertOK()
+	if err := json.Unmarshal([]byte(clampRes.Body), &pagePayload); err != nil {
+		t.Fatalf("decode clamped payload: %v", err)
+	}
+	if len(pagePayload.Conversations) != 25 || pagePayload.HasMore {
+		t.Fatalf("expected clamped limit to return all 25 conversations with hasMore=false, got %d (hasMore=%v)", len(pagePayload.Conversations), pagePayload.HasMore)
+	}
+
+	// Search escapes literal '%' and enforces owner isolation.
+	searchRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations?q="+url.QueryEscape("50%"))).
+		AssertOK()
+	if err := json.Unmarshal([]byte(searchRes.Body), &pagePayload); err != nil {
+		t.Fatalf("decode search payload: %v", err)
+	}
+	if len(pagePayload.Conversations) != 1 || pagePayload.Conversations[0].ID != percentID {
+		t.Fatalf("expected only %s for literal 50%% search, got %#v", percentID, pagePayload.Conversations)
+	}
+
+	// Rename validation: blank/whitespace title and >120 rune title fail with 422.
+	client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "   \t\n  ",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": strings.Repeat("a", assistant.MaxConversationTitleLength+1),
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	// Cross-user rename returns 404.
+	client.ActingAs(&other).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "Stolen title",
+		}).
+		AssertNotFound()
+
+	beforeRename, err := ai.Conversations().Find(client.Context(), ai.ConversationID(percentID), assistant.OwnerForMembership(ownerMembership))
+	if err != nil {
+		t.Fatalf("load conversation before rename: %v", err)
+	}
+
+	// Valid rename collapses whitespace and preserves updated_at unchanged.
+	var renamePayload struct {
+		Conversation struct {
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			UpdatedAt *string `json:"updated_at"`
+		} `json:"conversation"`
+	}
+	renameRes := client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "  Renamed   feed\n\treview  ",
+		}).
+		AssertOK()
+	if err := json.Unmarshal([]byte(renameRes.Body), &renamePayload); err != nil {
+		t.Fatalf("decode rename payload: %v", err)
+	}
+	if renamePayload.Conversation.Title != "Renamed feed review" {
+		t.Fatalf("expected collapsed title, got %q", renamePayload.Conversation.Title)
+	}
+
+	afterRename, err := ai.Conversations().Find(client.Context(), ai.ConversationID(percentID), assistant.OwnerForMembership(ownerMembership))
+	if err != nil {
+		t.Fatalf("load conversation after rename: %v", err)
+	}
+	if afterRename.Title != "Renamed feed review" {
+		t.Fatalf("expected persisted title, got %q", afterRename.Title)
+	}
+	if !afterRename.UpdatedAt.Equal(beforeRename.UpdatedAt) {
+		t.Fatalf("expected updated_at preserved (%s), got %s", beforeRename.UpdatedAt, afterRename.UpdatedAt)
+	}
+
+	// Repeating the same title is idempotent.
+	client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "Renamed feed review",
+		}).
+		AssertOK()
+}
+
