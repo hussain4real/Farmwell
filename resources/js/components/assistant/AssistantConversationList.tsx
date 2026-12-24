@@ -1,8 +1,10 @@
 import {
+    AlertCircle,
     Check,
     Loader2,
     MessageSquare,
     Pencil,
+    RotateCcw,
     Search,
     Trash2,
     X,
@@ -32,12 +34,14 @@ export type AssistantConversationListProps = {
     hasMore: boolean;
     searching: boolean;
     searchQuery: string;
+    searchError?: string | null;
     streaming: boolean;
     deleting: boolean;
     renamingConversationId: string | null;
     isMobileSheet: boolean;
     idPrefix: string;
     onSearchChange: (value: string) => void;
+    onRetrySearch?: () => void;
     onSelectConversation: (id: string) => void;
     onRenameConversation: (
         id: string,
@@ -72,12 +76,14 @@ export function AssistantConversationList({
     hasMore,
     searching,
     searchQuery,
+    searchError = null,
     streaming,
     deleting,
     renamingConversationId,
     isMobileSheet,
     idPrefix,
     onSearchChange,
+    onRetrySearch,
     onSelectConversation,
     onRenameConversation,
     onRequestDelete,
@@ -288,7 +294,62 @@ export function AssistantConversationList({
                             <div className="h-8 w-4/5 animate-pulse rounded-lg bg-muted" />
                         </div>
                     </div>
-                ) : trimmedQuery && conversations.length === 0 && !searching ? (
+                ) : trimmedQuery && searching && conversations.length === 0 ? (
+                    <p
+                        role="status"
+                        data-testid="assistant-searching-status"
+                        className="px-2 py-6 text-center text-xs text-muted-foreground"
+                    >
+                        Searching conversations…
+                    </p>
+                ) : trimmedQuery &&
+                  searchError &&
+                  !searching &&
+                  conversations.length === 0 ? (
+                    <div
+                        role="alert"
+                        data-testid="assistant-search-error"
+                        className="flex flex-col items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-5 text-center"
+                    >
+                        <AlertCircle
+                            className="size-4 text-destructive"
+                            aria-hidden="true"
+                        />
+                        <p className="text-xs text-destructive">
+                            {searchError}
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                            {onRetrySearch && (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    data-testid="assistant-retry-search"
+                                    className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+                                    onClick={onRetrySearch}
+                                >
+                                    <RotateCcw
+                                        className="size-3"
+                                        aria-hidden="true"
+                                    />
+                                    Retry search
+                                </Button>
+                            )}
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 rounded-lg px-3 text-xs"
+                                onClick={() => handleSearchChange('')}
+                            >
+                                Clear search
+                            </Button>
+                        </div>
+                    </div>
+                ) : trimmedQuery &&
+                  !searching &&
+                  !searchError &&
+                  conversations.length === 0 ? (
                     <div className="flex flex-col items-center gap-2 px-2 py-6 text-center">
                         <p className="text-xs text-muted-foreground">
                             No conversations matching &ldquo;{trimmedQuery}
@@ -304,258 +365,303 @@ export function AssistantConversationList({
                             Clear search
                         </Button>
                     </div>
-                ) : !loadingConversations && conversations.length === 0 ? (
+                ) : !trimmedQuery &&
+                  !loadingConversations &&
+                  conversations.length === 0 ? (
                     <p className="px-2 py-6 text-center text-xs text-muted-foreground">
                         No past conversations yet.
                     </p>
                 ) : (
-                    groupedConversations.map((group) => (
-                        <section
-                            key={group.key}
-                            data-testid={`assistant-date-group-${group.key}`}
-                            aria-label={group.label}
-                            className="space-y-1"
-                        >
-                            <h2 className="px-2.5 pt-1 text-[10.5px] font-semibold tracking-wide text-muted-foreground/80 uppercase">
-                                {group.label}
-                            </h2>
+                    <>
+                        {trimmedQuery && searchError && !searching && (
+                            <div
+                                role="alert"
+                                data-testid="assistant-search-error"
+                                className="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-xs text-destructive"
+                            >
+                                <div className="flex items-start gap-1.5">
+                                    <AlertCircle
+                                        className="mt-0.5 size-3.5 shrink-0"
+                                        aria-hidden="true"
+                                    />
+                                    <span>
+                                        {searchError} Showing matches from
+                                        loaded conversations only.
+                                    </span>
+                                </div>
+                                {onRetrySearch && (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        data-testid="assistant-retry-search"
+                                        className="h-7 w-fit gap-1.5 rounded-md border-destructive/30 bg-background px-2.5 text-xs text-foreground hover:bg-muted"
+                                        onClick={onRetrySearch}
+                                    >
+                                        <RotateCcw
+                                            className="size-3"
+                                            aria-hidden="true"
+                                        />
+                                        Retry search
+                                    </Button>
+                                )}
+                            </div>
+                        )}
+                        {groupedConversations.map((group) => (
+                            <section
+                                key={group.key}
+                                data-testid={`assistant-date-group-${group.key}`}
+                                aria-label={group.label}
+                                className="space-y-1"
+                            >
+                                <h2 className="px-2.5 pt-1 text-[10.5px] font-semibold tracking-wide text-muted-foreground/80 uppercase">
+                                    {group.label}
+                                </h2>
 
-                            {group.items.map((conversation) => {
-                                const isActive =
-                                    conversation.id === activeConversationId;
-                                const isEditing =
-                                    activeEditingId === conversation.id;
-                                const isSaving =
-                                    renamingConversationId === conversation.id;
+                                {group.items.map((conversation) => {
+                                    const isActive =
+                                        conversation.id ===
+                                        activeConversationId;
+                                    const isEditing =
+                                        activeEditingId === conversation.id;
+                                    const isSaving =
+                                        renamingConversationId ===
+                                        conversation.id;
 
-                                if (isEditing) {
-                                    return (
-                                        <form
-                                            key={conversation.id}
-                                            onSubmit={(event) =>
-                                                void submitRename(
-                                                    conversation.id,
-                                                    event,
-                                                )
-                                            }
-                                            className="rounded-lg border border-primary/40 bg-background p-1.5 shadow-xs"
-                                        >
-                                            <div className="flex items-center gap-1">
-                                                <label
-                                                    htmlFor={renameInputId}
-                                                    className="sr-only"
-                                                >
-                                                    Conversation title
-                                                </label>
-                                                <Input
-                                                    ref={renameInputRef}
-                                                    id={renameInputId}
-                                                    type="text"
-                                                    aria-label="Conversation title"
-                                                    value={draftTitle}
-                                                    maxLength={
-                                                        MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH
-                                                    }
-                                                    disabled={isSaving}
-                                                    aria-invalid={Boolean(
-                                                        renameError,
-                                                    )}
-                                                    aria-describedby={
-                                                        renameError
-                                                            ? renameErrorId
-                                                            : undefined
-                                                    }
-                                                    onChange={(event) => {
-                                                        setDraftTitle(
-                                                            event.target.value,
-                                                        );
-
-                                                        if (renameError) {
-                                                            setRenameError(
-                                                                null,
-                                                            );
+                                    if (isEditing) {
+                                        return (
+                                            <form
+                                                key={conversation.id}
+                                                onSubmit={(event) =>
+                                                    void submitRename(
+                                                        conversation.id,
+                                                        event,
+                                                    )
+                                                }
+                                                className="rounded-lg border border-primary/40 bg-background p-1.5 shadow-xs"
+                                            >
+                                                <div className="flex items-center gap-1">
+                                                    <label
+                                                        htmlFor={renameInputId}
+                                                        className="sr-only"
+                                                    >
+                                                        Conversation title
+                                                    </label>
+                                                    <Input
+                                                        ref={renameInputRef}
+                                                        id={renameInputId}
+                                                        type="text"
+                                                        aria-label="Conversation title"
+                                                        value={draftTitle}
+                                                        maxLength={
+                                                            MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH
                                                         }
-                                                    }}
-                                                    onKeyDown={(event) =>
-                                                        handleRenameKeyDown(
-                                                            conversation.id,
-                                                            event,
-                                                        )
-                                                    }
-                                                    className={cn(
-                                                        'min-w-0 flex-1 rounded-md px-2 text-base lg:text-xs',
-                                                        isMobileSheet
-                                                            ? 'min-h-10'
-                                                            : 'h-7',
-                                                    )}
-                                                />
-                                                <Button
-                                                    type="submit"
-                                                    variant="ghost"
-                                                    size="icon-sm"
-                                                    disabled={isSaving}
-                                                    aria-label="Save conversation title"
-                                                    title="Save title"
-                                                    className={cn(
-                                                        'shrink-0 text-primary hover:bg-primary/10',
-                                                        isMobileSheet
-                                                            ? 'size-10'
-                                                            : 'size-7',
-                                                    )}
-                                                >
-                                                    {isSaving ? (
-                                                        <Loader2
-                                                            className="size-3.5 animate-spin"
-                                                            aria-hidden="true"
-                                                        />
-                                                    ) : (
-                                                        <Check
+                                                        disabled={isSaving}
+                                                        aria-invalid={Boolean(
+                                                            renameError,
+                                                        )}
+                                                        aria-describedby={
+                                                            renameError
+                                                                ? renameErrorId
+                                                                : undefined
+                                                        }
+                                                        onChange={(event) => {
+                                                            setDraftTitle(
+                                                                event.target
+                                                                    .value,
+                                                            );
+
+                                                            if (renameError) {
+                                                                setRenameError(
+                                                                    null,
+                                                                );
+                                                            }
+                                                        }}
+                                                        onKeyDown={(event) =>
+                                                            handleRenameKeyDown(
+                                                                conversation.id,
+                                                                event,
+                                                            )
+                                                        }
+                                                        className={cn(
+                                                            'min-w-0 flex-1 rounded-md px-2 text-base lg:text-xs',
+                                                            isMobileSheet
+                                                                ? 'min-h-10'
+                                                                : 'h-7',
+                                                        )}
+                                                    />
+                                                    <Button
+                                                        type="submit"
+                                                        variant="ghost"
+                                                        size="icon-sm"
+                                                        disabled={isSaving}
+                                                        aria-label="Save conversation title"
+                                                        title="Save title"
+                                                        className={cn(
+                                                            'shrink-0 text-primary hover:bg-primary/10',
+                                                            isMobileSheet
+                                                                ? 'size-10'
+                                                                : 'size-7',
+                                                        )}
+                                                    >
+                                                        {isSaving ? (
+                                                            <Loader2
+                                                                className="size-3.5 animate-spin"
+                                                                aria-hidden="true"
+                                                            />
+                                                        ) : (
+                                                            <Check
+                                                                className="size-3.5"
+                                                                aria-hidden="true"
+                                                            />
+                                                        )}
+                                                    </Button>
+                                                    <Button
+                                                        type="button"
+                                                        variant="ghost"
+                                                        size="icon-sm"
+                                                        disabled={isSaving}
+                                                        aria-label="Cancel rename"
+                                                        title="Cancel rename"
+                                                        onClick={cancelEditing}
+                                                        className={cn(
+                                                            'shrink-0 text-muted-foreground hover:text-foreground',
+                                                            isMobileSheet
+                                                                ? 'size-10'
+                                                                : 'size-7',
+                                                        )}
+                                                    >
+                                                        <X
                                                             className="size-3.5"
                                                             aria-hidden="true"
                                                         />
-                                                    )}
-                                                </Button>
-                                                <Button
-                                                    type="button"
-                                                    variant="ghost"
-                                                    size="icon-sm"
-                                                    disabled={isSaving}
-                                                    aria-label="Cancel rename"
-                                                    title="Cancel rename"
-                                                    onClick={cancelEditing}
-                                                    className={cn(
-                                                        'shrink-0 text-muted-foreground hover:text-foreground',
-                                                        isMobileSheet
-                                                            ? 'size-10'
-                                                            : 'size-7',
-                                                    )}
-                                                >
-                                                    <X
-                                                        className="size-3.5"
-                                                        aria-hidden="true"
-                                                    />
-                                                </Button>
-                                            </div>
-                                            {renameError && (
-                                                <p
-                                                    id={renameErrorId}
-                                                    role="alert"
-                                                    className="mt-1 px-1 text-[11px] font-medium text-destructive"
-                                                >
-                                                    {renameError}
-                                                </p>
-                                            )}
-                                        </form>
-                                    );
-                                }
+                                                    </Button>
+                                                </div>
+                                                {renameError && (
+                                                    <p
+                                                        id={renameErrorId}
+                                                        role="alert"
+                                                        className="mt-1 px-1 text-[11px] font-medium text-destructive"
+                                                    >
+                                                        {renameError}
+                                                    </p>
+                                                )}
+                                            </form>
+                                        );
+                                    }
 
-                                return (
-                                    <div
-                                        key={conversation.id}
-                                        className={cn(
-                                            'group flex items-center gap-0.5 rounded-lg transition-colors',
-                                            isActive
-                                                ? 'bg-primary/10 text-foreground'
-                                                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-                                        )}
-                                    >
-                                        <button
-                                            type="button"
+                                    return (
+                                        <div
+                                            key={conversation.id}
                                             className={cn(
-                                                'flex min-w-0 flex-1 items-center gap-2 px-2.5 text-left text-xs focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none',
-                                                isMobileSheet
-                                                    ? 'min-h-11 py-2.5'
-                                                    : 'py-2',
+                                                'group flex items-center gap-0.5 rounded-lg transition-colors',
+                                                isActive
+                                                    ? 'bg-primary/10 text-foreground'
+                                                    : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
                                             )}
-                                            disabled={
-                                                streaming ||
-                                                loadingConversations ||
-                                                deleting
-                                            }
-                                            onClick={() =>
-                                                onSelectConversation(
-                                                    conversation.id,
-                                                )
-                                            }
                                         >
-                                            <MessageSquare
-                                                className="size-3.5 shrink-0 opacity-70"
-                                                aria-hidden="true"
-                                            />
-                                            <span className="min-w-0 flex-1 truncate font-medium">
-                                                {conversation.title ||
-                                                    'Untitled conversation'}
-                                            </span>
-                                            {conversation.updated_at && (
-                                                <span className="shrink-0 text-[10px] opacity-65">
-                                                    {formatUpdatedAt(
-                                                        conversation.updated_at,
-                                                    )}
+                                            <button
+                                                type="button"
+                                                className={cn(
+                                                    'flex min-w-0 flex-1 items-center gap-2 px-2.5 text-left text-xs focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none',
+                                                    isMobileSheet
+                                                        ? 'min-h-11 py-2.5'
+                                                        : 'py-2',
+                                                )}
+                                                disabled={
+                                                    streaming ||
+                                                    loadingConversations ||
+                                                    deleting
+                                                }
+                                                onClick={() =>
+                                                    onSelectConversation(
+                                                        conversation.id,
+                                                    )
+                                                }
+                                            >
+                                                <MessageSquare
+                                                    className="size-3.5 shrink-0 opacity-70"
+                                                    aria-hidden="true"
+                                                />
+                                                <span className="min-w-0 flex-1 truncate font-medium">
+                                                    {conversation.title ||
+                                                        'Untitled conversation'}
                                                 </span>
-                                            )}
-                                        </button>
-                                        <Button
-                                            type="button"
-                                            variant="ghost"
-                                            size="icon-sm"
-                                            className={cn(
-                                                'shrink-0 text-muted-foreground transition-opacity hover:text-foreground focus-visible:opacity-100',
-                                                actionVisibilityClass,
-                                            )}
-                                            title="Rename conversation"
-                                            aria-label="Rename conversation"
-                                            disabled={
-                                                streaming ||
-                                                deleting ||
-                                                Boolean(renamingConversationId)
-                                            }
-                                            onClick={() =>
-                                                startEditing(conversation)
-                                            }
-                                        >
-                                            <Pencil
-                                                className={
-                                                    isMobileSheet
-                                                        ? 'size-4'
-                                                        : 'size-3'
+                                                {conversation.updated_at && (
+                                                    <span className="shrink-0 text-[10px] opacity-65">
+                                                        {formatUpdatedAt(
+                                                            conversation.updated_at,
+                                                        )}
+                                                    </span>
+                                                )}
+                                            </button>
+                                            <Button
+                                                type="button"
+                                                variant="ghost"
+                                                size="icon-sm"
+                                                className={cn(
+                                                    'shrink-0 text-muted-foreground transition-opacity hover:text-foreground focus-visible:opacity-100',
+                                                    actionVisibilityClass,
+                                                )}
+                                                title="Rename conversation"
+                                                aria-label="Rename conversation"
+                                                disabled={
+                                                    streaming ||
+                                                    deleting ||
+                                                    Boolean(
+                                                        renamingConversationId,
+                                                    )
                                                 }
-                                                aria-hidden="true"
-                                            />
-                                        </Button>
-                                        <Button
-                                            type="button"
-                                            variant="ghost"
-                                            size="icon-sm"
-                                            className={cn(
-                                                'mr-1 shrink-0 text-muted-foreground transition-opacity hover:text-destructive focus-visible:opacity-100',
-                                                actionVisibilityClass,
-                                            )}
-                                            title="Delete conversation"
-                                            aria-label="Delete conversation"
-                                            disabled={
-                                                streaming ||
-                                                deleting ||
-                                                renamingConversationId ===
-                                                    conversation.id
-                                            }
-                                            onClick={() =>
-                                                onRequestDelete(conversation.id)
-                                            }
-                                        >
-                                            <Trash2
-                                                className={
-                                                    isMobileSheet
-                                                        ? 'size-4'
-                                                        : 'size-3'
+                                                onClick={() =>
+                                                    startEditing(conversation)
                                                 }
-                                                aria-hidden="true"
-                                            />
-                                        </Button>
-                                    </div>
-                                );
-                            })}
-                        </section>
-                    ))
+                                            >
+                                                <Pencil
+                                                    className={
+                                                        isMobileSheet
+                                                            ? 'size-4'
+                                                            : 'size-3'
+                                                    }
+                                                    aria-hidden="true"
+                                                />
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                variant="ghost"
+                                                size="icon-sm"
+                                                className={cn(
+                                                    'mr-1 shrink-0 text-muted-foreground transition-opacity hover:text-destructive focus-visible:opacity-100',
+                                                    actionVisibilityClass,
+                                                )}
+                                                title="Delete conversation"
+                                                aria-label="Delete conversation"
+                                                disabled={
+                                                    streaming ||
+                                                    deleting ||
+                                                    renamingConversationId ===
+                                                        conversation.id
+                                                }
+                                                onClick={() =>
+                                                    onRequestDelete(
+                                                        conversation.id,
+                                                    )
+                                                }
+                                            >
+                                                <Trash2
+                                                    className={
+                                                        isMobileSheet
+                                                            ? 'size-4'
+                                                            : 'size-3'
+                                                    }
+                                                    aria-hidden="true"
+                                                />
+                                            </Button>
+                                        </div>
+                                    );
+                                })}
+                            </section>
+                        ))}
+                    </>
                 )}
 
                 {hasMore && !loadingConversations && (
