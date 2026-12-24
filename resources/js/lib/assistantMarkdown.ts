@@ -55,6 +55,32 @@ function isSafeUrl(rawHref: string): boolean {
     }
 }
 
+const NON_INERTIA_APP_PATH_PATTERNS = [
+    /^\/(?:api|webhooks|storage)(?:\/|$)/i,
+    /^\/app-version\/?$/i,
+    /\/attachments\/\d+\/?$/i,
+    /\/(?:investor-)?evidence\/\d+\/?$/i,
+    /\/(?:exports|statements)\/\d+(?:\/download)?\/?$/i,
+    /\/(?:summary-pdf|export|download)\/?$/i,
+    /\/assistant\/conversations(?:\/|$)/i,
+    /\/notifications\/(?:count|recent)\/?$/i,
+    /\.(?:pdf|csv|xlsx?|docx?|png|jpe?g|webp|gif|svg|txt|zip)$/i,
+];
+
+export function isInternalAppHref(href: string): boolean {
+    const trimmed = href.trim();
+
+    if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+        return false;
+    }
+
+    const pathname = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
+
+    return !NON_INERTIA_APP_PATH_PATTERNS.some((pattern) =>
+        pattern.test(pathname),
+    );
+}
+
 function splitTableRow(line: string): string[] {
     let working = line.trim();
 

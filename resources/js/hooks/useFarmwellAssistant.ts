@@ -6,10 +6,12 @@ import {
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     clearAssistantDrafts,
+    consumeAssistantAttachmentsHandoff,
     countMessageChars,
     filterConversationsByQuery,
     normalizeConversationTitle,
     readAssistantDraft,
+    stashAssistantAttachmentsHandoff,
     writeAssistantDraft,
 } from '@/lib/assistantUi';
 import { readXsrfToken } from '@/lib/offlineLogQueue';
@@ -84,6 +86,7 @@ export type AssistantMessage = {
     workspace_slug?: string | null;
     switched_from?: string | null;
     workspace_action?: AssistantWorkspaceAction | null;
+    created_at?: string | null;
 };
 
 export type AssistantConversation = {
@@ -844,6 +847,33 @@ export function useFarmwellAssistant(
         [setErrorMessageSync, setPendingAttachmentsSync],
     );
 
+    useEffect(() => {
+        const handedOffFiles = consumeAssistantAttachmentsHandoff(
+            currentTeam?.slug,
+            draftAuthScope,
+        );
+
+        if (handedOffFiles.length > 0) {
+            addAttachments(handedOffFiles);
+        }
+    }, [addAttachments, currentTeam?.slug, draftAuthScope]);
+
+    const stashPendingAttachmentsForNavigation = useCallback(
+        (targetTeamSlug?: string | null): void => {
+            const slug = targetTeamSlug ?? activeTeamRef.current?.slug;
+            const files = pendingAttachmentsRef.current.map(
+                (item) => item.file,
+            );
+
+            stashAssistantAttachmentsHandoff(
+                slug,
+                draftAuthScopeRef.current,
+                files,
+            );
+        },
+        [],
+    );
+
     const removeAttachment = useCallback(
         (id: string): void => {
             setPendingAttachmentsSync((prev) => {
@@ -1119,6 +1149,7 @@ export function useFarmwellAssistant(
                         ...msg,
                         attachments: msg.attachments ?? [],
                         tool_calls: msg.tool_calls ?? [],
+                        created_at: msg.created_at ?? null,
                         ...(isCrossWorkspaceContext &&
                         msg.role === 'assistant' &&
                         team
@@ -1855,6 +1886,7 @@ export function useFarmwellAssistant(
 
             const userMessageId = `user-${Date.now()}`;
             const assistantDraftId = `assistant-${Date.now()}`;
+            const nowIso = new Date().toISOString();
 
             setMessagesSync((prev) => [
                 ...prev,
@@ -1869,6 +1901,7 @@ export function useFarmwellAssistant(
                     attachments: optimisticAttachments,
                     tool_calls: [],
                     reaction: null,
+                    created_at: nowIso,
                 },
                 {
                     id: assistantDraftId,
@@ -1876,6 +1909,7 @@ export function useFarmwellAssistant(
                     content: '',
                     attachments: [],
                     tool_calls: [],
+                    created_at: nowIso,
                 },
             ]);
             await scrollDown(true);
@@ -2155,8 +2189,9 @@ export function useFarmwellAssistant(
             return;
         }
 
+        stashPendingAttachmentsForNavigation(slug);
         router.visit(assistantIndexUrl(slug, activeConversationIdRef.current));
-    }, []);
+    }, [stashPendingAttachmentsForNavigation]);
 
     const submitApprovalDecisions = useCallback(
         async (
@@ -2196,6 +2231,7 @@ export function useFarmwellAssistant(
                     content: '',
                     attachments: [],
                     tool_calls: [],
+                    created_at: new Date().toISOString(),
                 },
             ]);
             await scrollDown(true);
@@ -2883,6 +2919,7 @@ export function useFarmwellAssistant(
         approveAllPending,
         addAttachments,
         removeAttachment,
+        stashPendingAttachmentsForNavigation,
         copyMessageContent,
     };
 }
