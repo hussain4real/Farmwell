@@ -2813,3 +2813,262 @@ test('useFarmwellAssistant refreshes search pagination when rename changes query
         globalThis.document = origDocument;
     }
 });
+
+test('useFarmwellAssistant preserves renamed titles against in-flight history and pagination reads', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        trackEffectDeps: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const patchRequests = [];
+    let historyMode = 'initial';
+    let resolveDeferredHistory;
+    let resolveDeferredLoadMore;
+
+    globalThis.fetch = async (input, init) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+
+        if (method === 'GET' && url === '/test-farm/assistant') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Original title',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Second chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant?conversation_id=c2'
+        ) {
+            if (historyMode === 'deferred_stale') {
+                return await new Promise((resolve) => {
+                    resolveDeferredHistory = () =>
+                        resolve(
+                            new Response(
+                                JSON.stringify({
+                                    conversations: [
+                                        {
+                                            id: 'c1',
+                                            title: 'Original title',
+                                            updated_at: '2026-12-24T12:00:00Z',
+                                        },
+                                        {
+                                            id: 'c2',
+                                            title: 'Second chat',
+                                            updated_at: '2026-12-23T12:00:00Z',
+                                        },
+                                    ],
+                                    hasMoreConversations: true,
+                                    activeConversationId: 'c2',
+                                    messages: [],
+                                    pendingApprovals: [],
+                                    followUpSuggestions: [],
+                                    starterPrompts: [],
+                                }),
+                                {
+                                    status: 200,
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                    },
+                                },
+                            ),
+                        );
+                });
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c1',
+                            title: 'Server updated title',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                        {
+                            id: 'c2',
+                            title: 'Second chat',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                    ],
+                    hasMoreConversations: true,
+                    activeConversationId: 'c2',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            method === 'GET' &&
+            url === '/test-farm/assistant/conversations?offset=2&limit=20'
+        ) {
+            return await new Promise((resolve) => {
+                resolveDeferredLoadMore = () =>
+                    resolve(
+                        new Response(
+                            JSON.stringify({
+                                conversations: [
+                                    {
+                                        id: 'c3',
+                                        title: 'Old page 2',
+                                        updated_at: '2026-12-20T12:00:00Z',
+                                    },
+                                ],
+                                hasMore: false,
+                            }),
+                            {
+                                status: 200,
+                                headers: { 'Content-Type': 'application/json' },
+                            },
+                        ),
+                    );
+            });
+        }
+
+        if (
+            method === 'PATCH' &&
+            url.startsWith('/test-farm/assistant/conversations/')
+        ) {
+            const id = url.split('/').pop();
+            const body = JSON.parse(String(init.body));
+            patchRequests.push({ id, title: body.title });
+
+            return new Response(
+                JSON.stringify({
+                    conversation: {
+                        id,
+                        title: body.title,
+                        updated_at: '2026-12-24T12:00:00Z',
+                    },
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        throw new Error(`Unexpected URL: ${method} ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+        runner.flushEffects();
+
+        await hook.loadHistory();
+        hook = runner.render();
+        runner.flushEffects();
+
+        // 1. Rename c1 while selectConversation('c2') history response is pending.
+        historyMode = 'deferred_stale';
+        const pendingHistory = hook.selectConversation('c2');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const firstRename = await hook.renameConversation(
+            'c1',
+            'Renamed title',
+        );
+        assert.equal(firstRename.ok, true);
+
+        resolveDeferredHistory();
+        await pendingHistory;
+
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Renamed title',
+        );
+
+        // 2. Restoring the original title sends a real PATCH instead of short-circuiting.
+        const restoreRename = await hook.renameConversation(
+            'c1',
+            'Original title',
+        );
+        assert.equal(restoreRename.ok, true);
+        assert.equal(patchRequests.length, 2);
+        assert.deepEqual(patchRequests[1], {
+            id: 'c1',
+            title: 'Original title',
+        });
+
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Original title',
+        );
+
+        // 3. A history read started after the rename reflects fresh server state.
+        historyMode = 'fresh';
+        await hook.loadHistory('c2');
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Server updated title',
+        );
+
+        // 4. Rename c3 while loadMoreConversations() is in-flight.
+        const pendingLoadMore = hook.loadMoreConversations();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const page2Rename = await hook.renameConversation('c3', 'Fresh page 2');
+        assert.equal(page2Rename.ok, true);
+
+        resolveDeferredLoadMore();
+        await pendingLoadMore;
+
+        hook = runner.render();
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c3')?.title,
+            'Fresh page 2',
+        );
+    } finally {
+        runner.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+

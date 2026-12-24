@@ -302,6 +302,10 @@ export function useFarmwellAssistant(
     const searchAbortControllerRef = useRef<AbortController | null>(null);
     const loadMoreAbortControllerRef = useRef<AbortController | null>(null);
     const deletedConversationIdsRef = useRef<Set<string>>(new Set());
+    const renameSeqRef = useRef(0);
+    const renamedConversationsRef = useRef<
+        Map<string, { seq: number; title: string }>
+    >(new Map());
     const streamAbortControllerRef = useRef<AbortController | null>(null);
     const lastFailedRequestRef = useRef<FailedPromptSnapshot | null>(null);
     const optimisticPreviewUrlsRef = useRef<string[]>([]);
@@ -514,11 +518,39 @@ export function useFarmwellAssistant(
         setServerSearchActiveSync,
     ]);
 
+    const applyPendingRenames = useCallback(
+        (
+            items: AssistantConversation[],
+            snapshotSeq: number,
+        ): AssistantConversation[] => {
+            const renamed = renamedConversationsRef.current;
+
+            if (renamed.size === 0) {
+                return items;
+            }
+
+            return items.map((conv) => {
+                const override = renamed.get(conv.id);
+
+                if (!override || override.seq <= snapshotSeq) {
+                    return conv;
+                }
+
+                return {
+                    ...conv,
+                    title: override.title,
+                };
+            });
+        },
+        [],
+    );
+
     const resetConversationListState = useCallback((): void => {
         abortConversationSearch();
         cancelPendingLoadMore();
         conversationsListSeqRef.current += 1;
         deletedConversationIdsRef.current.clear();
+        renamedConversationsRef.current.clear();
         conversationsWorkspaceSlugRef.current = null;
         conversationSearchQueryRef.current = '';
         setConversationSearchQueryState('');
@@ -919,6 +951,7 @@ export function useFarmwellAssistant(
             const silent = loadOptions.silent === true;
             const shouldScroll = loadOptions.forceScroll ?? !silent;
             const requestSeq = ++historyRequestSeqRef.current;
+            const renameSnapshotSeq = renameSeqRef.current;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
 
@@ -975,8 +1008,11 @@ export function useFarmwellAssistant(
 
                 revokeOptimisticPreviewUrls();
                 const deletedIds = deletedConversationIdsRef.current;
-                const fresh = (payload.conversations ?? []).filter(
-                    (conv) => !deletedIds.has(conv.id),
+                const fresh = applyPendingRenames(
+                    (payload.conversations ?? []).filter(
+                        (conv) => !deletedIds.has(conv.id),
+                    ),
+                    renameSnapshotSeq,
                 );
                 const freshIds = new Set(fresh.map((conv) => conv.id));
                 const sameWorkspaceList =
@@ -1043,6 +1079,7 @@ export function useFarmwellAssistant(
             }
         },
         [
+            applyPendingRenames,
             canUseAssistant,
             isCrossWorkspaceContext,
             revokeOptimisticPreviewUrls,
@@ -1154,6 +1191,7 @@ export function useFarmwellAssistant(
 
                 if (response.status === 404) {
                     deletedConversationIdsRef.current.add(conversationId);
+                    renamedConversationsRef.current.delete(conversationId);
                     refreshActiveServerSearch();
                     setConversationsSync((prev) =>
                         prev.filter((c) => c.id !== conversationId),
@@ -1198,6 +1236,7 @@ export function useFarmwellAssistant(
                 }
 
                 deletedConversationIdsRef.current.add(conversationId);
+                renamedConversationsRef.current.delete(conversationId);
                 refreshActiveServerSearch();
                 setConversationsSync((prev) =>
                     prev.filter((c) => c.id !== conversationId),
@@ -2255,6 +2294,7 @@ export function useFarmwellAssistant(
             setSearchingConversations(true);
             void (async () => {
                 try {
+                    const renameSnapshotSeq = renameSeqRef.current;
                     const params = new URLSearchParams({
                         q: trimmed,
                         limit: String(CONVERSATIONS_PAGE_SIZE),
@@ -2297,8 +2337,11 @@ export function useFarmwellAssistant(
 
                     const deletedIds = deletedConversationIdsRef.current;
                     setSearchResultsSync(
-                        (payload.conversations ?? []).filter(
-                            (conv) => !deletedIds.has(conv.id),
+                        applyPendingRenames(
+                            (payload.conversations ?? []).filter(
+                                (conv) => !deletedIds.has(conv.id),
+                            ),
+                            renameSnapshotSeq,
                         ),
                     );
                     setSearchHasMoreSync(Boolean(payload.hasMore));
@@ -2331,6 +2374,7 @@ export function useFarmwellAssistant(
     }, [
         abortConversationSearch,
         activeTeam?.slug,
+        applyPendingRenames,
         canUseAssistant,
         conversationSearchQuery,
         hasMoreConversations,
@@ -2394,6 +2438,7 @@ export function useFarmwellAssistant(
             ? searchResultsRef.current.length
             : conversationsRef.current.length;
         const requestSeq = ++conversationsListSeqRef.current;
+        const renameSnapshotSeq = renameSeqRef.current;
         const scope = scopeKeyRef.current;
         const controller = new AbortController();
         loadMoreAbortControllerRef.current = controller;
@@ -2444,8 +2489,11 @@ export function useFarmwellAssistant(
             }
 
             const deletedIds = deletedConversationIdsRef.current;
-            const incoming = (payload.conversations ?? []).filter(
-                (conv) => !deletedIds.has(conv.id),
+            const incoming = applyPendingRenames(
+                (payload.conversations ?? []).filter(
+                    (conv) => !deletedIds.has(conv.id),
+                ),
+                renameSnapshotSeq,
             );
 
             const appendUnique = (
@@ -2488,6 +2536,7 @@ export function useFarmwellAssistant(
             }
         }
     }, [
+        applyPendingRenames,
         canUseAssistant,
         setConversationsSync,
         setErrorMessageSync,
@@ -2559,6 +2608,7 @@ export function useFarmwellAssistant(
 
                 if (response.status === 404) {
                     deletedConversationIdsRef.current.add(id);
+                    renamedConversationsRef.current.delete(id);
                     refreshActiveServerSearch();
                     setConversationsSync((prev) =>
                         prev.filter((item) => item.id !== id),
@@ -2598,6 +2648,11 @@ export function useFarmwellAssistant(
                     conversation?: AssistantConversation;
                 };
                 const updatedTitle = payload.conversation?.title ?? normalized;
+                const renameSeq = ++renameSeqRef.current;
+                renamedConversationsRef.current.set(id, {
+                    seq: renameSeq,
+                    title: updatedTitle,
+                });
                 const applyTitle = (prev: AssistantConversation[]) =>
                     prev.map((item) =>
                         item.id === id
