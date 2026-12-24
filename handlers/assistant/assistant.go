@@ -166,6 +166,12 @@ func Index(r *web.Request) *web.Response {
 				}
 			}
 
+			var createdAt *string
+			if !msg.CreatedAt.IsZero() {
+				ts := msg.CreatedAt.UTC().Format(time.RFC3339)
+				createdAt = &ts
+			}
+
 			if msg.Role == ai.RoleAssistant && !hasEmbeddedResults && len(messagesPayload) > 0 && messagesPayload[len(messagesPayload)-1]["role"] == string(ai.RoleAssistant) {
 				prev := messagesPayload[len(messagesPayload)-1]
 				prevContent, _ := prev["content"].(string)
@@ -191,6 +197,9 @@ func Index(r *web.Request) *web.Response {
 					if inputForm != nil {
 						prev["input_form"] = inputForm
 					}
+					if createdAt != nil {
+						prev["created_at"] = createdAt
+					}
 					latestInputForm = prev["input_form"]
 					latestMeta = meta
 					latestRole = string(ai.RoleAssistant)
@@ -207,6 +216,7 @@ func Index(r *web.Request) *web.Response {
 				"tool_calls":  visibleCalls,
 				"input_form":  inputForm,
 				"reaction":    reaction,
+				"created_at":  createdAt,
 			})
 
 			latestInputForm = inputForm

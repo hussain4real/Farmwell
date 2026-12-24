@@ -6,4 +6,5 @@ export * from './AssistantInputCard';
 export * from './AssistantInputField';
 export * from './AssistantMessageContent';
 export * from './AssistantMessageList';
+export * from './AssistantQuickDrawer';
 export * from './AssistantWorkspaceCard';

@@ -1,3 +1,5 @@
+import { parseInlineMarkdown } from '@/lib/assistantMarkdown';
+
 export const MAX_ASSISTANT_MESSAGE_LENGTH = 2000;
 
 export const ASSISTANT_TOOL_DISPLAY_LABELS: Record<string, string> = {
@@ -191,7 +193,113 @@ export function writeAssistantDraft(
     }
 }
 
+const PENDING_ATTACHMENT_HANDOFF_TTL_MS = 30_000;
+
+type PendingAttachmentHandoffEntry = {
+    teamSlug: string;
+    authScope: string;
+    files: File[];
+    preserveNewConversation: boolean;
+    expiresAt: number;
+};
+
+let pendingAttachmentHandoff: PendingAttachmentHandoffEntry | null = null;
+
+export function stashAssistantNavigationHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+    payload: { files?: File[]; preserveNewConversation?: boolean },
+): void {
+    const files = payload.files ?? [];
+    const preserveNewConversation = payload.preserveNewConversation === true;
+
+    if (
+        !teamSlug ||
+        !authScope ||
+        (files.length === 0 && !preserveNewConversation)
+    ) {
+        pendingAttachmentHandoff = null;
+
+        return;
+    }
+
+    pendingAttachmentHandoff = {
+        teamSlug,
+        authScope,
+        files: [...files],
+        preserveNewConversation,
+        expiresAt: Date.now() + PENDING_ATTACHMENT_HANDOFF_TTL_MS,
+    };
+}
+
+export function consumeAssistantNavigationHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+): { files: File[]; preserveNewConversation: boolean } {
+    const entry = pendingAttachmentHandoff;
+
+    if (!entry) {
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (Date.now() > entry.expiresAt) {
+        pendingAttachmentHandoff = null;
+
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (!teamSlug || !authScope) {
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (entry.authScope !== authScope) {
+        pendingAttachmentHandoff = null;
+
+        return { files: [], preserveNewConversation: false };
+    }
+
+    if (entry.teamSlug !== teamSlug) {
+        return { files: [], preserveNewConversation: false };
+    }
+
+    pendingAttachmentHandoff = null;
+
+    return {
+        files: entry.files,
+        preserveNewConversation: entry.preserveNewConversation,
+    };
+}
+
+export function stashAssistantAttachmentsHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+    files: File[],
+): void {
+    stashAssistantNavigationHandoff(teamSlug, authScope, { files });
+}
+
+export function consumeAssistantAttachmentsHandoff(
+    teamSlug: string | null | undefined,
+    authScope: string | null | undefined,
+): File[] {
+    return consumeAssistantNavigationHandoff(teamSlug, authScope).files;
+}
+
+export function clearAssistantAttachmentsHandoff(
+    keepAuthScope?: string | null,
+): void {
+    if (
+        !keepAuthScope ||
+        (pendingAttachmentHandoff &&
+            pendingAttachmentHandoff.authScope !== keepAuthScope)
+    ) {
+        pendingAttachmentHandoff = null;
+    }
+}
+
 export function clearAssistantDrafts(keepAuthScope?: string | null): void {
+    clearAssistantAttachmentsHandoff(keepAuthScope);
+
     if (typeof window === 'undefined') {
         return;
     }
@@ -489,4 +597,206 @@ export function isImeComposingKeyEvent(event: {
         event.keyCode === 229 ||
         event.nativeEvent?.keyCode === 229,
     );
+}
+
+export function messageDayKey(iso: string | null | undefined): string | null {
+    if (!iso) {
+        return null;
+    }
+
+    const date = new Date(iso);
+
+    if (Number.isNaN(date.getTime())) {
+        return null;
+    }
+
+    const year = String(date.getFullYear());
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+
+    return `${year}-${month}-${day}`;
+}
+
+export function formatMessageDayDivider(
+    iso: string | null | undefined,
+    now: Date = new Date(),
+): string | null {
+    if (!iso) {
+        return null;
+    }
+
+    const date = new Date(iso);
+
+    if (Number.isNaN(date.getTime())) {
+        return null;
+    }
+
+    const startOfToday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+    );
+    const startOfYesterday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 1,
+    );
+    const startOfTarget = new Date(
+        date.getFullYear(),
+        date.getMonth(),
+        date.getDate(),
+    );
+
+    if (startOfTarget.getTime() === startOfToday.getTime()) {
+        return 'Today';
+    }
+
+    if (startOfTarget.getTime() === startOfYesterday.getTime()) {
+        return 'Yesterday';
+    }
+
+    if (date.getFullYear() === now.getFullYear()) {
+        return date.toLocaleDateString(undefined, {
+            month: 'short',
+            day: 'numeric',
+        });
+    }
+
+    return date.toLocaleDateString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+    });
+}
+
+export function formatMessageTime(iso: string | null | undefined): string {
+    if (!iso) {
+        return '';
+    }
+
+    const date = new Date(iso);
+
+    if (Number.isNaN(date.getTime())) {
+        return '';
+    }
+
+    return date.toLocaleTimeString(undefined, {
+        hour: 'numeric',
+        minute: '2-digit',
+    });
+}
+
+export function stripInlineMarkdownForExport(cell: string): string {
+    return parseInlineMarkdown(cell)
+        .map((token) => (token.type === 'link' ? token.label : token.content))
+        .join('')
+        .trim();
+}
+
+export function neutralizeSpreadsheetCell(value: string): string {
+    if (!value) {
+        return '';
+    }
+
+    const trimmedStart = value.trimStart();
+
+    if (/^[=+@\t\r]/.test(trimmedStart)) {
+        return `'${value}`;
+    }
+
+    if (
+        trimmedStart.startsWith('-') &&
+        !/^-\d[\d,]*(?:\.\d+)?%?$/.test(trimmedStart.trim())
+    ) {
+        return `'${value}`;
+    }
+
+    return value;
+}
+
+function escapeCsvCell(raw: string): string {
+    const safe = neutralizeSpreadsheetCell(stripInlineMarkdownForExport(raw));
+
+    if (/[",\r\n]/.test(safe)) {
+        return `"${safe.replace(/"/g, '""')}"`;
+    }
+
+    return safe;
+}
+
+export function serializeMarkdownTableToCsv(
+    headers: string[],
+    rows: ReadonlyArray<{ cells: string[] }>,
+): string {
+    const lines = [
+        headers.map((header) => escapeCsvCell(header)).join(','),
+        ...rows.map((row) =>
+            headers
+                .map((_, colIndex) => escapeCsvCell(row.cells[colIndex] ?? ''))
+                .join(','),
+        ),
+    ];
+
+    return lines.join('\r\n');
+}
+
+export function serializeMarkdownTableToTsv(
+    headers: string[],
+    rows: ReadonlyArray<{ cells: string[] }>,
+): string {
+    const formatCell = (raw: string): string => {
+        const plain = stripInlineMarkdownForExport(raw)
+            .replace(/[\t\r\n]+/g, ' ')
+            .trim();
+
+        return neutralizeSpreadsheetCell(plain);
+    };
+
+    const lines = [
+        headers.map((header) => formatCell(header)).join('\t'),
+        ...rows.map((row) =>
+            headers
+                .map((_, colIndex) => formatCell(row.cells[colIndex] ?? ''))
+                .join('\t'),
+        ),
+    ];
+
+    return lines.join('\n');
+}
+
+export function mergeDictationTranscript(
+    baseText: string,
+    spokenText: string,
+): string {
+    const spoken = spokenText.trim();
+
+    if (!spoken) {
+        return baseText;
+    }
+
+    if (!baseText) {
+        return spoken;
+    }
+
+    return /\s$/.test(baseText)
+        ? `${baseText}${spoken}`
+        : `${baseText} ${spoken}`;
+}
+
+export function mapVoiceDictationError(errorCode: string): string | null {
+    switch (errorCode) {
+        case 'aborted':
+            return null;
+        case 'no-speech':
+            return 'No speech detected. Try again.';
+        case 'not-allowed':
+        case 'service-not-allowed':
+            return 'Microphone access was blocked. Allow microphone permission to dictate.';
+        case 'audio-capture':
+            return 'No microphone was found on this device.';
+        case 'network':
+            return 'Voice dictation needs an internet connection.';
+        default:
+            return 'Voice dictation stopped unexpectedly. Try again.';
+    }
 }

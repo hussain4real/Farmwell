@@ -1,31 +1,15 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createInertiaApp } from '@inertiajs/react';
 import react from '@vitejs/plugin-react';
 import React, { createElement as h } from 'react';
 import { renderToString } from 'react-dom/server';
 import { createServer } from 'vite';
 
 import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
-import {
-    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
-    MAX_ASSISTANT_MESSAGE_LENGTH,
-    assistantDraftAuthScope,
-    buildConversationPageUrl,
-    clearAssistantDrafts,
-    countMessageChars,
-    filterConversationsByQuery,
-    groupConversationsByDate,
-    isDateField,
-    isImeComposingKeyEvent,
-    isNumericField,
-    isViewportNearBottom,
-    normalizeConversationTitle,
-    readAssistantDraft,
-    summarizeToolCalls,
-    validateApprovalEditField,
-    writeAssistantDraft,
-} from '../resources/js/lib/assistantUi.ts';
+import { isInternalAppHref } from '../resources/js/lib/assistantMarkdown.ts';
+import { routes } from '../resources/js/routes.ts';
 
 function depsEqual(prev, next) {
     if (!prev || !next || prev.length !== next.length) {
@@ -161,6 +145,9 @@ function createHookRunner(hookFn, options = {}) {
                         effects.push(create);
                     }
                 },
+                useSyncExternalStore(_subscribe, getSnapshot) {
+                    return getSnapshot();
+                },
             };
 
             try {
@@ -189,6 +176,40 @@ const server = await createServer({
 after(async () => {
     await server.close();
 });
+
+const {
+    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
+    MAX_ASSISTANT_MESSAGE_LENGTH,
+    assistantDraftAuthScope,
+    buildConversationPageUrl,
+    clearAssistantAttachmentsHandoff,
+    clearAssistantDrafts,
+    consumeAssistantAttachmentsHandoff,
+    consumeAssistantNavigationHandoff,
+    countMessageChars,
+    filterConversationsByQuery,
+    formatMessageDayDivider,
+    formatMessageTime,
+    groupConversationsByDate,
+    isDateField,
+    isImeComposingKeyEvent,
+    isNumericField,
+    isViewportNearBottom,
+    mapVoiceDictationError,
+    mergeDictationTranscript,
+    messageDayKey,
+    neutralizeSpreadsheetCell,
+    normalizeConversationTitle,
+    readAssistantDraft,
+    serializeMarkdownTableToCsv,
+    serializeMarkdownTableToTsv,
+    stashAssistantAttachmentsHandoff,
+    stashAssistantNavigationHandoff,
+    stripInlineMarkdownForExport,
+    summarizeToolCalls,
+    validateApprovalEditField,
+    writeAssistantDraft,
+} = await server.ssrLoadModule('/resources/js/lib/assistantUi.ts');
 
 test('assistantUi pure helpers compute character counts, scroll proximity, URL sync, tool summaries, and edit validation', () => {
     assert.equal(countMessageChars('hello'), 5);
@@ -284,7 +305,12 @@ test('assistantUi pure helpers compute character counts, scroll proximity, URL s
 
     assert.equal(
         validateApprovalEditField(
-            { path: 'amount', label: 'amount', value: '5000', reference: false },
+            {
+                path: 'amount',
+                label: 'amount',
+                value: '5000',
+                reference: false,
+            },
             '1,250.50',
             false,
         ),
@@ -1136,8 +1162,7 @@ test('useFarmwellAssistant handles pre-conversation abort, awaits mid-stream Tur
         }
 
         if (
-            url ===
-            '/test-farm/assistant/conversations/conv-new-1/suggestions'
+            url === '/test-farm/assistant/conversations/conv-new-1/suggestions'
         ) {
             return new Response(JSON.stringify({ suggestions: [] }), {
                 status: 200,
@@ -1208,7 +1233,10 @@ test('useFarmwellAssistant handles pre-conversation abort, awaits mid-stream Tur
         await Promise.all([staleLoadPromise, followUpPromise]);
 
         hook = runner.render();
-        assert.equal(sentBodies[sentBodies.length - 1].conversation_id, 'conv-new-1');
+        assert.equal(
+            sentBodies[sentBodies.length - 1].conversation_id,
+            'conv-new-1',
+        );
         assert.equal(
             hook.messages.some((m) => m.content === 'STALE OVERWRITE'),
             false,
@@ -1245,7 +1273,8 @@ test('useFarmwellAssistant restores image attachments and preview URLs on pre-co
     let createdCount = 0;
 
     globalThis.document = { cookie: '' };
-    globalThis.URL.createObjectURL = () => `blob:test-preview-${++createdCount}`;
+    globalThis.URL.createObjectURL = () =>
+        `blob:test-preview-${++createdCount}`;
     globalThis.URL.revokeObjectURL = (url) => {
         revokedUrls.push(url);
     };
@@ -1413,7 +1442,8 @@ test('useFarmwellAssistant restores draft and attachments in resolved workspace 
 
     globalThis.window = { sessionStorage: mockSessionStorage };
     globalThis.document = { cookie: '' };
-    globalThis.URL.createObjectURL = () => `blob:resolved-preview-${++createdCount}`;
+    globalThis.URL.createObjectURL = () =>
+        `blob:resolved-preview-${++createdCount}`;
     globalThis.URL.revokeObjectURL = (url) => {
         revokedUrls.push(url);
     };
@@ -1562,7 +1592,10 @@ test('Batch 2 pure helpers group conversations by local date buckets, filter que
         ['2'],
     );
 
-    assert.equal(normalizeConversationTitle('  Hello\n\t  world  '), 'Hello world');
+    assert.equal(
+        normalizeConversationTitle('  Hello\n\t  world  '),
+        'Hello world',
+    );
 
     assert.equal(isImeComposingKeyEvent({ isComposing: true }), true);
     assert.equal(
@@ -1574,7 +1607,10 @@ test('Batch 2 pure helpers group conversations by local date buckets, filter que
         isImeComposingKeyEvent({ nativeEvent: { keyCode: 229 } }),
         true,
     );
-    assert.equal(isImeComposingKeyEvent({ isComposing: false, keyCode: 13 }), false);
+    assert.equal(
+        isImeComposingKeyEvent({ isComposing: false, keyCode: 13 }),
+        false,
+    );
 });
 
 test('AssistantConversationList and AssistantMessageList render Batch 2 sidebar polish and unified branding', async () => {
@@ -1826,8 +1862,7 @@ test('useFarmwellAssistant supports pagination merging, rename responses, local 
                 JSON.stringify({
                     conversations: historyList,
                     hasMoreConversations: historyHasMore,
-                    activeConversationId:
-                        url.includes('c3') ? 'c3' : 'c1',
+                    activeConversationId: url.includes('c3') ? 'c3' : 'c1',
                     messages: [],
                     pendingApprovals: [],
                     followUpSuggestions: [],
@@ -2042,7 +2077,10 @@ test('useFarmwellAssistant supports pagination merging, rename responses, local 
         assert.equal(hook.searchingConversations, false);
 
         // 7. renameConversation updates title on 200, surfaces 422 error, and removes on 404.
-        const okResult = await hook.renameConversation('c1', '  Renamed   Alpha ');
+        const okResult = await hook.renameConversation(
+            'c1',
+            '  Renamed   Alpha ',
+        );
         hook = runner.render();
         assert.equal(okResult.ok, true);
         assert.equal(
@@ -3505,4 +3543,1291 @@ test('useFarmwellAssistant surfaces failed server searches and retries cleanly',
     }
 });
 
+test('Batch 3 pure helpers handle message timestamps, internal hrefs, formula-safe CSV/TSV export, and dictation', () => {
+    const now = new Date(2026, 11, 24, 15, 30, 0);
+    const todayIso = new Date(2026, 11, 24, 9, 15, 0).toISOString();
+    const yesterdayIso = new Date(2026, 11, 23, 18, 0, 0).toISOString();
+    const sameYearIso = new Date(2026, 9, 5, 12, 0, 0).toISOString();
+    const priorYearIso = new Date(2025, 0, 12, 12, 0, 0).toISOString();
 
+    assert.equal(messageDayKey(todayIso), '2026-12-24');
+    assert.equal(messageDayKey(null), null);
+    assert.equal(messageDayKey('not-a-date'), null);
+
+    assert.equal(formatMessageDayDivider(todayIso, now), 'Today');
+    assert.equal(formatMessageDayDivider(yesterdayIso, now), 'Yesterday');
+    assert.match(formatMessageDayDivider(sameYearIso, now) ?? '', /Oct\s*5/);
+    assert.doesNotMatch(
+        formatMessageDayDivider(sameYearIso, now) ?? '',
+        /2026/,
+    );
+    assert.match(formatMessageDayDivider(priorYearIso, now) ?? '', /2025/);
+    assert.equal(formatMessageDayDivider('invalid', now), null);
+
+    assert.ok(formatMessageTime(todayIso).length > 0);
+    assert.equal(formatMessageTime(null), '');
+    assert.equal(formatMessageTime('invalid'), '');
+
+    assert.equal(isInternalAppHref('/test-farm/dashboard'), true);
+    assert.equal(isInternalAppHref('/test-farm/cycles/1?tab=logs#top'), true);
+    assert.equal(isInternalAppHref('/test-farm/field-diary/exports'), true);
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/budgets/5/exports'),
+        true,
+    );
+    assert.equal(isInternalAppHref('/test-farm/harvests/exports'), true);
+    assert.equal(
+        isInternalAppHref('/test-farm/investor-portal/7/statements'),
+        true,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/assistant?conversation_id=abc'),
+        true,
+    );
+    assert.equal(isInternalAppHref('//evil.example/path'), false);
+    assert.equal(isInternalAppHref('https://example.com/page'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/assistant/messages/m1/attachments/0'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/test-farm/field-diary/exports/42'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/field-diary/exports/42?download=1'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/budgets/5/exports/42'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/budgets/5/exports/42/download'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/test-farm/harvests/exports/12'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/harvests/sales/exports/12'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/harvests/distributions/exports/12'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/investor-portal/7/statements/99'),
+        false,
+    );
+    assert.equal(
+        isInternalAppHref('/test-farm/farms/1/production-cycles/2/summary-pdf'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/platform/ai-usage/export'), false);
+    assert.equal(isInternalAppHref('/test-farm/evidence/15'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/finance/evidence/15?variant=thumb'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/test-farm/investor-evidence/15'), false);
+    assert.equal(isInternalAppHref('/storage/private/local/report'), false);
+    assert.equal(isInternalAppHref('/test-farm/reports/summary.pdf'), false);
+    assert.equal(isInternalAppHref('/test-farm/exports/data.csv?dl=1'), false);
+    assert.equal(isInternalAppHref('/test-farm/exports/data.xlsx?dl=1'), false);
+
+    assert.equal(
+        stripInlineMarkdownForExport('**Feed** [Cycle 1](/test-farm/cycles/1)'),
+        'Feed Cycle 1',
+    );
+    assert.equal(neutralizeSpreadsheetCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+    assert.equal(neutralizeSpreadsheetCell('+1+2'), "'+1+2");
+    assert.equal(neutralizeSpreadsheetCell('@cmd'), "'@cmd");
+    assert.equal(neutralizeSpreadsheetCell('-cmd'), "'-cmd");
+    assert.equal(neutralizeSpreadsheetCell('-1,250.50'), '-1,250.50');
+    assert.equal(neutralizeSpreadsheetCell('-12%'), '-12%');
+
+    const csv = serializeMarkdownTableToCsv(
+        ['Item', 'Notes', 'Delta'],
+        [
+            {
+                cells: [
+                    '[Feed, Layer](/test-farm/expenses)',
+                    '=HYPERLINK("http://x")',
+                    '-1,250.50',
+                ],
+            },
+            { cells: ['Quoted "item"', 'line\nbreak', '+200'] },
+        ],
+    );
+    assert.equal(
+        csv,
+        [
+            'Item,Notes,Delta',
+            '"Feed, Layer","\'=HYPERLINK(""http://x"")",-1,250.50'.replace(
+                ',-1,250.50',
+                ',"-1,250.50"',
+            ),
+            '"Quoted ""item""","line\nbreak",\'+200',
+        ].join('\r\n'),
+    );
+
+    const tsv = serializeMarkdownTableToTsv(
+        ['Item', 'Formula'],
+        [{ cells: ['**Broilers**', '=1+1'] }],
+    );
+    assert.equal(tsv, "Item\tFormula\nBroilers\t'=1+1");
+
+    assert.equal(mergeDictationTranscript('', 'Hello world'), 'Hello world');
+    assert.equal(
+        mergeDictationTranscript('Check feed', 'costs'),
+        'Check feed costs',
+    );
+    assert.equal(
+        mergeDictationTranscript('Check feed ', 'costs'),
+        'Check feed costs',
+    );
+    assert.equal(mergeDictationTranscript('Existing', '   '), 'Existing');
+
+    assert.equal(mapVoiceDictationError('aborted'), null);
+    assert.match(mapVoiceDictationError('no-speech') ?? '', /No speech/);
+    assert.match(
+        mapVoiceDictationError('not-allowed') ?? '',
+        /Microphone access/,
+    );
+    assert.match(
+        mapVoiceDictationError('audio-capture') ?? '',
+        /No microphone/,
+    );
+    assert.match(mapVoiceDictationError('network') ?? '', /internet/);
+    assert.match(mapVoiceDictationError('other') ?? '', /stopped unexpectedly/);
+});
+
+test('AssistantMessageContent and AssistantInlineTokens render internal links, table actions, column-0 links, and code headers', async () => {
+    const { AssistantMessageContent } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageContent.tsx',
+    );
+
+    const markdown = [
+        '| Cycle | Total |',
+        '|---|---:|',
+        '| [Cycle A](/test-farm/cycles/1) | ₦50,000 |',
+        '',
+        'See [Dashboard](/test-farm/dashboard), [Exports Page](/test-farm/field-diary/exports), [Activity Export](/test-farm/field-diary/exports/42), [Receipt](/test-farm/assistant/messages/m1/attachments/0), and [Docs](https://example.com/docs).',
+        '',
+        '```sql',
+        'SELECT * FROM expenses LIMIT 5;',
+        '```',
+        '',
+        '```',
+        'plain snippet',
+        '```',
+    ].join('\n');
+
+    const html = renderToString(
+        h(AssistantMessageContent, { content: markdown }),
+    );
+
+    assert.match(html, /data-testid="assistant-table-copy"/);
+    assert.match(html, /data-testid="assistant-table-csv"/);
+    assert.match(html, /role="region"/);
+    assert.match(html, /tabindex="0"/);
+
+    // Table column 0 internal link rendered without target="_blank".
+    const cycleLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/cycles\/1"[^>]*>/,
+    );
+    assert.ok(cycleLinkMatch, 'expected column-0 internal link to render');
+    assert.doesNotMatch(cycleLinkMatch[0], /target="_blank"/);
+
+    const dashboardLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/dashboard"[^>]*>/,
+    );
+    assert.ok(dashboardLinkMatch, 'expected internal dashboard link to render');
+    assert.doesNotMatch(dashboardLinkMatch[0], /target="_blank"/);
+
+    const exportsIndexMatch = html.match(
+        /<a[^>]*href="\/test-farm\/field-diary\/exports"[^>]*>/,
+    );
+    assert.ok(
+        exportsIndexMatch,
+        'expected internal exports index link to render',
+    );
+    assert.doesNotMatch(exportsIndexMatch[0], /target="_blank"/);
+
+    const exportDownloadMatch = html.match(
+        /<a[^>]*href="\/test-farm\/field-diary\/exports\/42"[^>]*>/,
+    );
+    assert.ok(exportDownloadMatch, 'expected export download link to render');
+    assert.match(exportDownloadMatch[0], /target="_blank"/);
+    assert.match(exportDownloadMatch[0], /rel="noopener noreferrer"/);
+
+    // Attachment and external links open in a new tab with rel="noopener noreferrer".
+    const attachmentLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/assistant\/messages\/m1\/attachments\/0"[^>]*>/,
+    );
+    assert.ok(attachmentLinkMatch, 'expected attachment link to render');
+    assert.match(attachmentLinkMatch[0], /target="_blank"/);
+    assert.match(attachmentLinkMatch[0], /rel="noopener noreferrer"/);
+
+    const externalLinkMatch = html.match(
+        /<a[^>]*href="https:\/\/example\.com\/docs"[^>]*>/,
+    );
+    assert.ok(externalLinkMatch, 'expected external link to render');
+    assert.match(externalLinkMatch[0], /target="_blank"/);
+    assert.match(externalLinkMatch[0], /rel="noopener noreferrer"/);
+
+    // Code blocks render language header and copy button.
+    const codeBlockMatches = html.match(/data-testid="assistant-code-block"/g);
+    assert.equal(codeBlockMatches?.length, 2);
+    const codeCopyMatches = html.match(/data-testid="assistant-code-copy"/g);
+    assert.equal(codeCopyMatches?.length, 2);
+    assert.match(html, />sql</);
+    assert.match(html, />code</);
+    assert.match(html, /aria-label="Copy sql code"/);
+    assert.match(html, /aria-label="Copy code"/);
+});
+
+test('AssistantMessageList renders day dividers, timestamps, and lightbox button thumbnails for images', async () => {
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+
+    const now = new Date();
+    const yesterday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 1,
+        10,
+        30,
+    ).toISOString();
+    const today = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        14,
+        15,
+    ).toISOString();
+
+    const html = renderToString(
+        h(AssistantMessageList, {
+            messages: [
+                {
+                    id: 'm1',
+                    role: 'user',
+                    content: 'Uploaded receipt and summary PDF.',
+                    created_at: yesterday,
+                    attachments: [
+                        {
+                            index: 0,
+                            name: 'feed-receipt.jpg',
+                            kind: 'image',
+                            url: '/test-farm/assistant/messages/m1/attachments/0',
+                        },
+                        {
+                            index: 1,
+                            name: 'invoice.pdf',
+                            kind: 'document',
+                            url: '/test-farm/assistant/messages/m1/attachments/1',
+                        },
+                    ],
+                    tool_calls: [],
+                },
+                {
+                    id: 'm2',
+                    role: 'assistant',
+                    content: 'Recorded your receipt details.',
+                    created_at: today,
+                    attachments: [],
+                    tool_calls: [],
+                },
+            ],
+            pendingApprovals: [],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: null,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+
+    const dividerMatches = html.match(/data-testid="assistant-day-divider"/g);
+    assert.equal(dividerMatches?.length, 2);
+    assert.match(html, /aria-label="Yesterday"/);
+    assert.match(html, /aria-label="Today"/);
+
+    const timeMatches = html.match(/data-testid="assistant-message-time"/g);
+    assert.equal(timeMatches?.length, 2);
+    assert.match(html, /<time datetime="/i);
+
+    // Image attachment renders a lightbox button thumbnail, not a target="_blank" link.
+    assert.match(html, /<button[^>]*data-testid="assistant-image-thumbnail"/);
+    assert.match(html, /aria-label="View feed-receipt\.jpg"/);
+    assert.doesNotMatch(
+        html,
+        /<a[^>]*href="\/test-farm\/assistant\/messages\/m1\/attachments\/0"/,
+    );
+
+    // PDF attachment keeps direct new-tab download link.
+    const pdfLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/assistant\/messages\/m1\/attachments\/1"[^>]*>/,
+    );
+    assert.ok(pdfLinkMatch, 'expected PDF attachment link to render');
+    assert.match(pdfLinkMatch[0], /target="_blank"/);
+    assert.match(pdfLinkMatch[0], /rel="noopener noreferrer"/);
+});
+
+test('AssistantLauncher renders closed quick drawer trigger and respects eligibility guards', async () => {
+    const { AssistantLauncher } = await server.ssrLoadModule(
+        '/resources/js/components/shell/AssistantLauncher.tsx',
+    );
+    await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+
+    const renderLauncher = async ({
+        component = 'Dashboard',
+        allowsAssistant = true,
+        platformAccess = null,
+    } = {}) =>
+        createInertiaApp({
+            page: {
+                component,
+                url: '/test-farm/dashboard',
+                props: {
+                    auth: { user: { id: 1, name: 'Farm Owner' } },
+                    platformAccess,
+                    platformImpersonation: null,
+                    currentTeam: {
+                        id: 1,
+                        name: 'Test Farm',
+                        slug: 'test-farm',
+                    },
+                    currentTeamFeatures: {
+                        plan: { allowsAssistant },
+                    },
+                },
+                clearHistory: false,
+                encryptHistory: false,
+            },
+            resolve: () => () => h(AssistantLauncher),
+            setup: ({ App, props }) => h(App, props),
+            render: renderToString,
+        });
+
+    const openTriggerPage = await renderLauncher();
+    assert.match(openTriggerPage.body, /data-testid="open-farmwell-assistant"/);
+    assert.match(openTriggerPage.body, /aria-label="Ask Farmwell"/);
+    assert.match(openTriggerPage.body, /aria-expanded="false"/);
+    assert.doesNotMatch(
+        openTriggerPage.body,
+        /data-testid="assistant-quick-drawer"/,
+    );
+
+    const assistantPage = await renderLauncher({
+        component: 'assistant/Index',
+    });
+    assert.doesNotMatch(
+        assistantPage.body,
+        /data-testid="open-farmwell-assistant"/,
+    );
+
+    const starterPage = await renderLauncher({ allowsAssistant: false });
+    assert.doesNotMatch(
+        starterPage.body,
+        /data-testid="open-farmwell-assistant"/,
+    );
+
+    const adminPage = await renderLauncher({
+        platformAccess: { team_name: 'Test Farm' },
+    });
+    assert.doesNotMatch(
+        adminPage.body,
+        /data-testid="open-farmwell-assistant"/,
+    );
+
+    assert.equal(
+        buildConversationPageUrl(
+            routes.assistant.index('test-farm'),
+            'test-farm',
+            'conv-42',
+        ),
+        '/test-farm/assistant?conversation_id=conv-42',
+    );
+});
+
+test('useVoiceDictation aborts and invalidates active recognition on unmount and when disabled', async () => {
+    const { useVoiceDictation } = await server.ssrLoadModule(
+        '/resources/js/hooks/useVoiceDictation.ts',
+    );
+
+    const instances = [];
+
+    class FakeSpeechRecognition {
+        constructor() {
+            this.lang = '';
+            this.interimResults = false;
+            this.continuous = false;
+            this.onresult = null;
+            this.onerror = null;
+            this.onend = null;
+            this.aborted = false;
+            this.stopped = false;
+            instances.push(this);
+        }
+
+        start() {}
+
+        stop() {
+            this.stopped = true;
+        }
+
+        abort() {
+            this.aborted = true;
+        }
+    }
+
+    const origWindow = globalThis.window;
+    globalThis.window = { SpeechRecognition: FakeSpeechRecognition };
+
+    try {
+        const transcripts = [];
+        const runner = createHookRunner((opts) => useVoiceDictation(opts), {
+            trackEffectDeps: true,
+        });
+
+        let hook = runner.render({
+            value: 'Farm A draft',
+            disabled: false,
+            onTranscript: (next) => transcripts.push(next),
+        });
+        runner.flushEffects();
+        assert.equal(hook.isSupported, true);
+
+        hook.start();
+        hook = runner.render({
+            value: 'Farm A draft',
+            disabled: false,
+            onTranscript: (next) => transcripts.push(next),
+        });
+        runner.flushEffects();
+        assert.equal(hook.isListening, true);
+        assert.equal(instances.length, 1);
+
+        const firstRecognition = instances[0];
+        const savedFirstOnResult = firstRecognition.onresult;
+        assert.equal(typeof savedFirstOnResult, 'function');
+
+        savedFirstOnResult({
+            results: [[{ transcript: 'feed cost' }]],
+        });
+        assert.deepEqual(transcripts, ['Farm A draft feed cost']);
+
+        // Unmount (e.g. composer remounts on workspace switch): detaches handlers and aborts.
+        runner.unmount();
+        assert.equal(firstRecognition.aborted, true);
+        assert.equal(firstRecognition.onresult, null);
+        assert.equal(firstRecognition.onerror, null);
+        assert.equal(firstRecognition.onend, null);
+
+        // Even invoking a retained onresult reference after unmount must not overwrite the draft.
+        savedFirstOnResult({
+            results: [[{ transcript: 'stale farm A text' }]],
+        });
+        assert.deepEqual(transcripts, ['Farm A draft feed cost']);
+
+        // Toggling disabled=true while listening detaches onresult/onerror, aborts, ignores late results, and clears listening on onend.
+        const disabledTranscripts = [];
+        const runner2 = createHookRunner((opts) => useVoiceDictation(opts), {
+            trackEffectDeps: true,
+        });
+        let hook2 = runner2.render({
+            value: 'Current draft',
+            disabled: false,
+            onTranscript: (next) => disabledTranscripts.push(next),
+        });
+        runner2.flushEffects();
+        hook2.start();
+
+        const secondRecognition = instances[1];
+        const savedSecondOnResult = secondRecognition.onresult;
+        assert.equal(typeof savedSecondOnResult, 'function');
+
+        hook2 = runner2.render({
+            value: 'Current draft',
+            disabled: true,
+            onTranscript: (next) => disabledTranscripts.push(next),
+        });
+        runner2.flushEffects();
+
+        assert.equal(secondRecognition.aborted, true);
+        assert.equal(secondRecognition.onresult, null);
+        assert.equal(secondRecognition.onerror, null);
+        assert.equal(typeof secondRecognition.onend, 'function');
+
+        savedSecondOnResult({
+            results: [[{ transcript: 'late result' }]],
+        });
+        assert.deepEqual(disabledTranscripts, []);
+
+        secondRecognition.onend();
+        hook2 = runner2.render({
+            value: 'Current draft',
+            disabled: true,
+            onTranscript: (next) => disabledTranscripts.push(next),
+        });
+        assert.equal(hook2.isListening, false);
+        runner2.unmount();
+    } finally {
+        globalThis.window = origWindow;
+    }
+});
+
+test('AssistantQuickDrawerBody deduplicates composer file drops and keys AssistantComposer by workspace like AssistantIndex', async () => {
+    const { AssistantQuickDrawerBody } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { default: AssistantIndex } = await server.ssrLoadModule(
+        '/resources/js/pages/assistant/Index.tsx',
+    );
+
+    const findElement = (node, predicate) => {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = findElement(item, predicate);
+
+                if (found) {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (predicate(node)) {
+            return node;
+        }
+
+        return findElement(node.props?.children, predicate);
+    };
+
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Farm Owner' } },
+            platformAccess: null,
+            platformImpersonation: null,
+            currentTeam: {
+                id: 1,
+                name: 'Test Farm',
+                slug: 'test-farm',
+            },
+            currentTeamFeatures: {
+                plan: { allowsAssistant: true },
+            },
+        },
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+        new Response(
+            JSON.stringify({
+                conversations: [],
+                messages: [],
+                pending_approvals: [],
+                starter_prompts: [],
+                workspaces: [
+                    { id: 1, name: 'Test Farm', slug: 'test-farm' },
+                    { id: 2, name: 'North Farm', slug: 'north-farm' },
+                ],
+                has_more: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+    try {
+        const drawerRunner = createHookRunner(
+            () => AssistantQuickDrawerBody({ onClose: () => {} }),
+            { pageValue, collectEffects: true },
+        );
+        let drawerTree = drawerRunner.render();
+
+        const outerDropDiv = findElement(
+            drawerTree,
+            (el) => el.type === 'div' && typeof el.props?.onDrop === 'function',
+        );
+        const drawerComposerEl = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+
+        assert.ok(outerDropDiv, 'expected drawer outer drop container');
+        assert.ok(drawerComposerEl, 'expected drawer AssistantComposer');
+        assert.equal(drawerComposerEl.key, 'test-farm');
+
+        const composerRunner = createHookRunner(
+            (props) => AssistantComposer(props),
+            { pageValue },
+        );
+        const composerForm = composerRunner.render(drawerComposerEl.props);
+        assert.equal(composerForm.type, 'form');
+        assert.equal(typeof composerForm.props?.onDrop, 'function');
+
+        const receiptFile = new globalThis.File(
+            ['png-bytes'],
+            'feed-receipt.png',
+            {
+                type: 'image/png',
+            },
+        );
+        const bubbledDropEvent = {
+            defaultPrevented: false,
+            preventDefault() {
+                this.defaultPrevented = true;
+            },
+            dataTransfer: {
+                types: ['Files'],
+                files: [receiptFile],
+            },
+        };
+
+        // Simulate bubbling from composer <form onDrop> to drawer outer <div onDrop>.
+        composerForm.props.onDrop(bubbledDropEvent);
+        assert.equal(bubbledDropEvent.defaultPrevented, true);
+        outerDropDiv.props.onDrop(bubbledDropEvent);
+
+        drawerTree = drawerRunner.render();
+        const afterBubbledComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.equal(afterBubbledComposer.props.pendingAttachments.length, 1);
+
+        // Fresh drop directly on the drawer outside the composer still adds the file once.
+        const directDropEvent = {
+            defaultPrevented: false,
+            preventDefault() {
+                this.defaultPrevented = true;
+            },
+            dataTransfer: {
+                types: ['Files'],
+                files: [
+                    new globalThis.File(['png-bytes-2'], 'second-receipt.png', {
+                        type: 'image/png',
+                    }),
+                ],
+            },
+        };
+        const latestOuterDropDiv = findElement(
+            drawerTree,
+            (el) => el.type === 'div' && typeof el.props?.onDrop === 'function',
+        );
+        latestOuterDropDiv.props.onDrop(directDropEvent);
+        assert.equal(directDropEvent.defaultPrevented, true);
+
+        drawerTree = drawerRunner.render();
+        const afterDirectComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.equal(afterDirectComposer.props.pendingAttachments.length, 2);
+
+        // Verify workspace switch updates the composer key so React remounts AssistantComposer.
+        const selectEl = findElement(
+            drawerTree,
+            (el) => typeof el.props?.onValueChange === 'function',
+        );
+
+        if (selectEl) {
+            selectEl.props.onValueChange('north-farm');
+            drawerTree = drawerRunner.render();
+            const switchedComposer = findElement(
+                drawerTree,
+                (el) => el.type === AssistantComposer,
+            );
+            assert.equal(switchedComposer.key, 'north-farm');
+        } else {
+            // Workspaces populate after loadHistory resolves; verify AssistantComposer key tracks activeTeam via onSelectClarificationWorkspace.
+            const msgList = findElement(
+                drawerTree,
+                (el) => typeof el.props?.onSwitchWorkspace === 'function',
+            );
+            assert.ok(msgList, 'expected AssistantMessageList in drawer');
+            msgList.props.onSwitchWorkspace({
+                id: 2,
+                name: 'North Farm',
+                slug: 'north-farm',
+            });
+            drawerTree = drawerRunner.render();
+            const switchedComposer = findElement(
+                drawerTree,
+                (el) => el.type === AssistantComposer,
+            );
+            assert.equal(switchedComposer.key, 'north-farm');
+        }
+
+        // Verify AssistantIndex also keys AssistantComposer by active workspace slug.
+        const indexRunner = createHookRunner(
+            () => AssistantIndex({ initialConversationId: null }),
+            { pageValue, collectEffects: true },
+        );
+        const indexTree = indexRunner.render();
+        const indexComposer = findElement(
+            indexTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.ok(indexComposer, 'expected AssistantIndex AssistantComposer');
+        assert.equal(indexComposer.key, 'test-farm');
+
+        drawerRunner.unmount();
+        indexRunner.unmount();
+        composerRunner.unmount();
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test('pending attachment handoff preserves files across quick drawer expansion and clears on auth/TTL boundaries', async () => {
+    const { AssistantQuickDrawerBody } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { default: AssistantIndex } = await server.ssrLoadModule(
+        '/resources/js/pages/assistant/Index.tsx',
+    );
+
+    const findElement = (node, predicate) => {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = findElement(item, predicate);
+
+                if (found) {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (predicate(node)) {
+            return node;
+        }
+
+        return findElement(node.props?.children, predicate);
+    };
+
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    const origWindow = globalThis.window;
+    globalThis.window = {
+        sessionStorage: null,
+        location: {
+            href: 'http://localhost/test-farm/assistant',
+            pathname: '/test-farm/assistant',
+            search: '',
+            hash: '',
+        },
+        history: {
+            state: null,
+            replaceState() {},
+        },
+    };
+    globalThis.fetch = async () =>
+        new Response(
+            JSON.stringify({
+                conversations: [],
+                messages: [],
+                pending_approvals: [],
+                starter_prompts: [],
+                workspaces: [
+                    { id: 1, name: 'Test Farm', slug: 'test-farm' },
+                    { id: 2, name: 'North Farm', slug: 'north-farm' },
+                ],
+                has_more: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+    try {
+        clearAssistantAttachmentsHandoff();
+
+        const fileA = new globalThis.File(['bytes-a'], 'receipt-a.png', {
+            type: 'image/png',
+        });
+        const scopeA = assistantDraftAuthScope({ userId: 1 });
+        const scopeB = assistantDraftAuthScope({ userId: 2 });
+
+        // Matching (teamSlug, authScope) consumes once and clears.
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('north-farm', scopeA),
+            [],
+        );
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [fileA],
+        );
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // Mismatched authScope clears and returns empty.
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeB),
+            [],
+        );
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // clearAssistantDrafts preserves matching authScope, clears different scope and unconditional clear.
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        clearAssistantDrafts(scopeA);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [fileA],
+        );
+
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        clearAssistantDrafts(scopeB);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        clearAssistantDrafts();
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // Expired handoff clears and returns empty.
+        let nowMs = 1_000_000;
+        Date.now = () => nowMs;
+        stashAssistantAttachmentsHandoff('test-farm', scopeA, [fileA]);
+        nowMs += 31_000;
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+        Date.now = origDateNow;
+
+        // End-to-end drawer -> expand -> unmount -> full page mount handoff.
+        const pageValue = {
+            props: {
+                auth: { user: { id: 1, name: 'Farm Owner' } },
+                platformAccess: null,
+                platformImpersonation: null,
+                currentTeam: {
+                    id: 1,
+                    name: 'Test Farm',
+                    slug: 'test-farm',
+                },
+                currentTeamFeatures: {
+                    plan: { allowsAssistant: true },
+                },
+            },
+        };
+
+        let closeCount = 0;
+        const drawerRunner = createHookRunner(
+            () =>
+                AssistantQuickDrawerBody({
+                    onClose: () => {
+                        closeCount += 1;
+                    },
+                }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let drawerTree = drawerRunner.render();
+        drawerRunner.flushEffects();
+
+        const drawerComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.ok(drawerComposer, 'expected drawer AssistantComposer');
+
+        const receiptFile = new globalThis.File(['img-bytes'], 'receipt.png', {
+            type: 'image/png',
+        });
+        drawerComposer.props.onAddFiles([receiptFile]);
+        drawerTree = drawerRunner.render();
+
+        const expandLink = findElement(
+            drawerTree,
+            (el) => el.props?.['data-testid'] === 'assistant-drawer-expand',
+        );
+        assert.ok(expandLink, 'expected expand link in drawer');
+
+        // Cmd+click neither closes drawer nor stashes attachments.
+        expandLink.props.onClick({
+            metaKey: true,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            button: 0,
+        });
+        assert.equal(closeCount, 0);
+        assert.deepEqual(
+            consumeAssistantAttachmentsHandoff('test-farm', scopeA),
+            [],
+        );
+
+        // Unmodified left-click stashes attachments and closes drawer.
+        expandLink.props.onClick({
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            button: 0,
+        });
+        assert.equal(closeCount, 1);
+        drawerRunner.unmount();
+
+        // Mounting full-page AssistantIndex consumes the stashed receipt with a fresh preview URL.
+        const indexRunner = createHookRunner(
+            () => AssistantIndex({ initialConversationId: null }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let indexTree = indexRunner.render();
+        indexRunner.flushEffects();
+        indexTree = indexRunner.render();
+
+        const indexComposer = findElement(
+            indexTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.ok(indexComposer, 'expected AssistantIndex AssistantComposer');
+        assert.equal(indexComposer.props.pendingAttachments.length, 1);
+        assert.equal(
+            indexComposer.props.pendingAttachments[0].name,
+            'receipt.png',
+        );
+        assert.ok(
+            Boolean(indexComposer.props.pendingAttachments[0].previewUrl),
+            'expected previewUrl to be regenerated on full page',
+        );
+
+        indexRunner.unmount();
+    } finally {
+        clearAssistantAttachmentsHandoff();
+        Date.now = origDateNow;
+        globalThis.fetch = origFetch;
+        globalThis.window = origWindow;
+    }
+});
+
+test('expanding quick drawer preserves new-conversation state and disables expand while streaming', async () => {
+    const { AssistantQuickDrawerBody } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+    const { AssistantConversationList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantConversationList.tsx',
+    );
+    const { default: AssistantIndex } = await server.ssrLoadModule(
+        '/resources/js/pages/assistant/Index.tsx',
+    );
+
+    const findElement = (node, predicate) => {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = findElement(item, predicate);
+
+                if (found) {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (predicate(node)) {
+            return node;
+        }
+
+        return findElement(node.props?.children, predicate);
+    };
+
+    const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) {
+            await Promise.resolve();
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 15));
+    };
+
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (cb) => {
+        cb(0);
+
+        return 0;
+    };
+    globalThis.document = { cookie: '' };
+    globalThis.window = {
+        sessionStorage: null,
+        location: {
+            href: 'http://localhost/test-farm/assistant',
+            pathname: '/test-farm/assistant',
+            search: '',
+            hash: '',
+        },
+        history: {
+            state: null,
+            replaceState() {},
+        },
+    };
+
+    let abortStream = null;
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url.includes('/assistant/messages')) {
+            return await new Promise((_, reject) => {
+                abortStream = () => {
+                    const err = new Error('Aborted');
+                    err.name = 'AbortError';
+                    reject(err);
+                };
+                init?.signal?.addEventListener('abort', abortStream);
+            });
+        }
+
+        return new Response(
+            JSON.stringify({
+                conversations: [
+                    {
+                        id: 'conv-1',
+                        title: 'Existing chat',
+                        updated_at: '2026-12-24T10:00:00Z',
+                    },
+                ],
+                hasMoreConversations: false,
+                activeConversationId: 'conv-1',
+                messages: [
+                    {
+                        id: 'm1',
+                        role: 'user',
+                        content: 'Old message',
+                        attachments: [],
+                        tool_calls: [],
+                    },
+                ],
+                pendingApprovals: [],
+                followUpSuggestions: [],
+                starterPrompts: ['Check expenses'],
+                availableWorkspaces: [
+                    { id: 1, name: 'Test Farm', slug: 'test-farm' },
+                ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+    };
+
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Farm Owner' } },
+            platformAccess: null,
+            platformImpersonation: null,
+            currentTeam: {
+                id: 1,
+                name: 'Test Farm',
+                slug: 'test-farm',
+            },
+            currentTeamFeatures: {
+                plan: { allowsAssistant: true },
+            },
+        },
+    };
+
+    try {
+        // Pure helper allows zero-file new-conversation handoff.
+        const scopeA = assistantDraftAuthScope({ userId: 1 });
+        stashAssistantNavigationHandoff('test-farm', scopeA, {
+            files: [],
+            preserveNewConversation: true,
+        });
+        assert.deepEqual(
+            consumeAssistantNavigationHandoff('test-farm', scopeA),
+            { files: [], preserveNewConversation: true },
+        );
+
+        // Drawer loads existing conversation conv-1, user clicks New conversation, attaches file, expands.
+        let closeCount = 0;
+        const drawerRunner = createHookRunner(
+            () =>
+                AssistantQuickDrawerBody({
+                    onClose: () => {
+                        closeCount += 1;
+                    },
+                }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let drawerTree = drawerRunner.render();
+        drawerRunner.flushEffects();
+        await flushMicrotasks();
+        drawerTree = drawerRunner.render();
+
+        const loadedList = findElement(
+            drawerTree,
+            (el) => el.type === AssistantMessageList,
+        );
+        assert.equal(loadedList.props.messages.length, 1);
+
+        const newChatBtn = findElement(
+            drawerTree,
+            (el) => el.props?.['aria-label'] === 'New conversation',
+        );
+        assert.ok(newChatBtn, 'expected New conversation button in drawer');
+        newChatBtn.props.onClick();
+        drawerTree = drawerRunner.render();
+
+        const receiptFile = new globalThis.File(['img-bytes'], 'receipt.png', {
+            type: 'image/png',
+        });
+        const drawerComposer = findElement(
+            drawerTree,
+            (el) => el.type === AssistantComposer,
+        );
+        drawerComposer.props.onAddFiles([receiptFile]);
+        drawerTree = drawerRunner.render();
+
+        const expandLink = findElement(
+            drawerTree,
+            (el) => el.props?.['data-testid'] === 'assistant-drawer-expand',
+        );
+        assert.ok(expandLink, 'expected expand link when not streaming');
+        expandLink.props.onClick({
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            button: 0,
+        });
+        assert.equal(closeCount, 1);
+        drawerRunner.unmount();
+
+        // Full-page AssistantIndex keeps conversations list, stays on blank new conversation, and restores receipt.
+        const indexRunner = createHookRunner(
+            () => AssistantIndex({ initialConversationId: null }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let indexTree = indexRunner.render();
+        indexRunner.flushEffects();
+        await flushMicrotasks();
+        indexTree = indexRunner.render();
+
+        const convList = findElement(
+            indexTree,
+            (el) => el.type === AssistantConversationList,
+        );
+        assert.ok(convList, 'expected AssistantConversationList');
+        assert.equal(convList.props.conversations.length, 1);
+        assert.equal(convList.props.conversations[0].id, 'conv-1');
+        assert.equal(convList.props.activeConversationId, null);
+
+        const indexMessages = findElement(
+            indexTree,
+            (el) => el.type === AssistantMessageList,
+        );
+        assert.equal(indexMessages.props.messages.length, 0);
+        assert.deepEqual(indexMessages.props.starterPrompts, [
+            'Check expenses',
+        ]);
+
+        const indexComposer = findElement(
+            indexTree,
+            (el) => el.type === AssistantComposer,
+        );
+        assert.equal(indexComposer.props.pendingAttachments.length, 1);
+        assert.equal(
+            indexComposer.props.pendingAttachments[0].name,
+            'receipt.png',
+        );
+        indexRunner.unmount();
+
+        // While streaming, expand control renders as a disabled button with no href.
+        const streamDrawer = createHookRunner(
+            () =>
+                AssistantQuickDrawerBody({
+                    onClose: () => {
+                        throw new Error('must not close while streaming');
+                    },
+                }),
+            { pageValue, trackEffectDeps: true },
+        );
+        let streamTree = streamDrawer.render();
+        streamRunnerFlush(streamDrawer);
+        await flushMicrotasks();
+        streamTree = streamDrawer.render();
+
+        const streamComposer = findElement(
+            streamTree,
+            (el) => el.type === AssistantComposer,
+        );
+        streamComposer.props.onChange('Hello farm assistant');
+        streamTree = streamDrawer.render();
+        const readyComposer = findElement(
+            streamTree,
+            (el) => el.type === AssistantComposer,
+        );
+        readyComposer.props.onSubmit();
+        await flushMicrotasks();
+        streamTree = streamDrawer.render();
+
+        const disabledExpand = findElement(
+            streamTree,
+            (el) => el.props?.['data-testid'] === 'assistant-drawer-expand',
+        );
+        assert.ok(disabledExpand, 'expected expand control while streaming');
+        assert.equal(disabledExpand.props.disabled, true);
+        assert.equal(disabledExpand.props.href, undefined);
+
+        streamDrawer.unmount();
+    } finally {
+        clearAssistantAttachmentsHandoff();
+        abortStream?.();
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.fetch = origFetch;
+        globalThis.window = origWindow;
+        globalThis.document = origDocument;
+    }
+
+    function streamRunnerFlush(runner) {
+        runner.flushEffects();
+    }
+});
