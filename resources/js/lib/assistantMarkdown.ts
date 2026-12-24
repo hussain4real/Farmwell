@@ -55,6 +55,23 @@ function isSafeUrl(rawHref: string): boolean {
     }
 }
 
+export function isInternalAppHref(href: string): boolean {
+    const trimmed = href.trim();
+
+    if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+        return false;
+    }
+
+    if (
+        /\/attachments\/\d+(?:[?#]|$)/i.test(trimmed) ||
+        /\.(?:pdf|csv|png|jpe?g|webp|gif|txt|zip)(?:[?#]|$)/i.test(trimmed)
+    ) {
+        return false;
+    }
+
+    return true;
+}
+
 function splitTableRow(line: string): string[] {
     let working = line.trim();
 

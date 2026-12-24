@@ -1,4 +1,13 @@
-import { FileText, Loader2, Paperclip, Send, Square, X } from 'lucide-react';
+import {
+    FileText,
+    Loader2,
+    Mic,
+    MicOff,
+    Paperclip,
+    Send,
+    Square,
+    X,
+} from 'lucide-react';
 import type {
     ChangeEvent,
     ClipboardEvent,
@@ -10,6 +19,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { MAX_ASSISTANT_ATTACHMENTS } from '@/hooks/useFarmwellAssistant';
 import type { PendingAssistantAttachment } from '@/hooks/useFarmwellAssistant';
+import { useVoiceDictation } from '@/hooks/useVoiceDictation';
 import {
     MAX_ASSISTANT_MESSAGE_LENGTH,
     countMessageChars,
@@ -60,6 +70,12 @@ export function AssistantComposer({
     const [isDragging, setIsDragging] = useState(false);
 
     const textValue = value ?? '';
+    const isInputDisabled = streaming || pendingApprovalsCount > 0;
+    const voice = useVoiceDictation({
+        value: textValue,
+        disabled: isInputDisabled,
+        onTranscript: onChange,
+    });
     const charCount = countMessageChars(textValue);
     const warnThreshold = Math.floor(maxLength * 0.75);
     const nearLimitThreshold = Math.floor(maxLength * 0.925);
@@ -94,7 +110,7 @@ export function AssistantComposer({
     };
 
     const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
-        if (streaming || pendingApprovalsCount > 0) {
+        if (isInputDisabled) {
             return;
         }
 
@@ -106,7 +122,7 @@ export function AssistantComposer({
         event.preventDefault();
         setIsDragging(false);
 
-        if (streaming || pendingApprovalsCount > 0) {
+        if (isInputDisabled) {
             return;
         }
 
@@ -129,6 +145,11 @@ export function AssistantComposer({
                 return;
             }
 
+            if (voice.isListening) {
+                voice.stop();
+            }
+
+            voice.clearError();
             onSubmit();
         }
     };
@@ -140,6 +161,11 @@ export function AssistantComposer({
             return;
         }
 
+        if (voice.isListening) {
+            voice.stop();
+        }
+
+        voice.clearError();
         onSubmit();
     };
 
@@ -231,8 +257,7 @@ export function AssistantComposer({
                     aria-label="Attach file"
                     data-testid="assistant-attach-button"
                     disabled={
-                        streaming ||
-                        pendingApprovalsCount > 0 ||
+                        isInputDisabled ||
                         pendingAttachments.length >= MAX_ASSISTANT_ATTACHMENTS
                     }
                     onClick={() => fileInputRef.current?.click()}
@@ -252,11 +277,55 @@ export function AssistantComposer({
                     aria-label="Message Farmwell Assistant"
                     aria-invalid={isOverLimit ? true : false}
                     className="max-h-36 min-h-10 flex-1 resize-none bg-transparent px-1.5 py-2 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
-                    disabled={streaming || pendingApprovalsCount > 0}
-                    onChange={(event) => onChange(event.target.value)}
+                    disabled={isInputDisabled}
+                    onChange={(event) => {
+                        if (voice.isListening) {
+                            voice.stop();
+                        }
+
+                        if (voice.error) {
+                            voice.clearError();
+                        }
+
+                        onChange(event.target.value);
+                    }}
                     onKeyDown={handleKeyDown}
                     onPaste={handlePaste}
                 />
+
+                {voice.isSupported && !(streaming && onStop) && (
+                    <Button
+                        type="button"
+                        variant={voice.isListening ? 'outline' : 'ghost'}
+                        size="icon"
+                        data-testid="assistant-voice-button"
+                        aria-label={
+                            voice.isListening
+                                ? 'Stop voice dictation'
+                                : 'Start voice dictation'
+                        }
+                        title={
+                            voice.isListening
+                                ? 'Stop voice dictation'
+                                : 'Dictate message'
+                        }
+                        aria-pressed={voice.isListening}
+                        disabled={isInputDisabled}
+                        onClick={voice.toggle}
+                        className={cn(
+                            'size-10 shrink-0 rounded-lg sm:size-9',
+                            voice.isListening
+                                ? 'animate-pulse border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/20 hover:text-destructive'
+                                : 'text-muted-foreground hover:text-foreground',
+                        )}
+                    >
+                        {voice.isListening ? (
+                            <MicOff className="size-4" aria-hidden="true" />
+                        ) : (
+                            <Mic className="size-4" aria-hidden="true" />
+                        )}
+                    </Button>
+                )}
 
                 {streaming && onStop ? (
                     <Button
@@ -296,20 +365,38 @@ export function AssistantComposer({
             </div>
 
             <div className="mt-1.5 flex items-center justify-between gap-2 px-1 text-[10.5px]">
-                <p className="hidden text-muted-foreground/80 sm:block">
-                    {isOverLimit ? (
-                        <span
-                            role="status"
-                            className="font-medium text-destructive"
-                        >
-                            Message exceeds the {maxLength.toLocaleString()}
-                            -character limit.
-                        </span>
-                    ) : (
-                        'Enter to send · Shift+Enter for new line'
-                    )}
-                </p>
-                {isOverLimit && (
+                {voice.isListening ? (
+                    <p
+                        role="status"
+                        data-testid="assistant-voice-status"
+                        className="font-medium text-primary"
+                    >
+                        Listening…
+                    </p>
+                ) : voice.error ? (
+                    <p
+                        role="alert"
+                        data-testid="assistant-voice-error"
+                        className="font-medium text-destructive"
+                    >
+                        {voice.error}
+                    </p>
+                ) : (
+                    <p className="hidden text-muted-foreground/80 sm:block">
+                        {isOverLimit ? (
+                            <span
+                                role="status"
+                                className="font-medium text-destructive"
+                            >
+                                Message exceeds the {maxLength.toLocaleString()}
+                                -character limit.
+                            </span>
+                        ) : (
+                            'Enter to send · Shift+Enter for new line'
+                        )}
+                    </p>
+                )}
+                {!voice.isListening && !voice.error && isOverLimit && (
                     <p
                         role="status"
                         className="font-medium text-destructive sm:hidden"

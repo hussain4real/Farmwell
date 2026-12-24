@@ -1,31 +1,15 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createInertiaApp } from '@inertiajs/react';
 import react from '@vitejs/plugin-react';
 import React, { createElement as h } from 'react';
 import { renderToString } from 'react-dom/server';
 import { createServer } from 'vite';
 
 import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
-import {
-    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
-    MAX_ASSISTANT_MESSAGE_LENGTH,
-    assistantDraftAuthScope,
-    buildConversationPageUrl,
-    clearAssistantDrafts,
-    countMessageChars,
-    filterConversationsByQuery,
-    groupConversationsByDate,
-    isDateField,
-    isImeComposingKeyEvent,
-    isNumericField,
-    isViewportNearBottom,
-    normalizeConversationTitle,
-    readAssistantDraft,
-    summarizeToolCalls,
-    validateApprovalEditField,
-    writeAssistantDraft,
-} from '../resources/js/lib/assistantUi.ts';
+import { isInternalAppHref } from '../resources/js/lib/assistantMarkdown.ts';
+import { routes } from '../resources/js/routes.ts';
 
 function depsEqual(prev, next) {
     if (!prev || !next || prev.length !== next.length) {
@@ -189,6 +173,35 @@ const server = await createServer({
 after(async () => {
     await server.close();
 });
+
+const {
+    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
+    MAX_ASSISTANT_MESSAGE_LENGTH,
+    assistantDraftAuthScope,
+    buildConversationPageUrl,
+    clearAssistantDrafts,
+    countMessageChars,
+    filterConversationsByQuery,
+    formatMessageDayDivider,
+    formatMessageTime,
+    groupConversationsByDate,
+    isDateField,
+    isImeComposingKeyEvent,
+    isNumericField,
+    isViewportNearBottom,
+    mapVoiceDictationError,
+    mergeDictationTranscript,
+    messageDayKey,
+    neutralizeSpreadsheetCell,
+    normalizeConversationTitle,
+    readAssistantDraft,
+    serializeMarkdownTableToCsv,
+    serializeMarkdownTableToTsv,
+    stripInlineMarkdownForExport,
+    summarizeToolCalls,
+    validateApprovalEditField,
+    writeAssistantDraft,
+} = await server.ssrLoadModule('/resources/js/lib/assistantUi.ts');
 
 test('assistantUi pure helpers compute character counts, scroll proximity, URL sync, tool summaries, and edit validation', () => {
     assert.equal(countMessageChars('hello'), 5);
@@ -3504,5 +3517,351 @@ test('useFarmwellAssistant surfaces failed server searches and retries cleanly',
         globalThis.document = origDocument;
     }
 });
+
+test('Batch 3 pure helpers handle message timestamps, internal hrefs, formula-safe CSV/TSV export, and dictation', () => {
+    const now = new Date(2026, 11, 24, 15, 30, 0);
+    const todayIso = new Date(2026, 11, 24, 9, 15, 0).toISOString();
+    const yesterdayIso = new Date(2026, 11, 23, 18, 0, 0).toISOString();
+    const sameYearIso = new Date(2026, 9, 5, 12, 0, 0).toISOString();
+    const priorYearIso = new Date(2025, 0, 12, 12, 0, 0).toISOString();
+
+    assert.equal(messageDayKey(todayIso), '2026-12-24');
+    assert.equal(messageDayKey(null), null);
+    assert.equal(messageDayKey('not-a-date'), null);
+
+    assert.equal(formatMessageDayDivider(todayIso, now), 'Today');
+    assert.equal(formatMessageDayDivider(yesterdayIso, now), 'Yesterday');
+    assert.match(formatMessageDayDivider(sameYearIso, now) ?? '', /Oct\s*5/);
+    assert.doesNotMatch(
+        formatMessageDayDivider(sameYearIso, now) ?? '',
+        /2026/,
+    );
+    assert.match(formatMessageDayDivider(priorYearIso, now) ?? '', /2025/);
+    assert.equal(formatMessageDayDivider('invalid', now), null);
+
+    assert.ok(formatMessageTime(todayIso).length > 0);
+    assert.equal(formatMessageTime(null), '');
+    assert.equal(formatMessageTime('invalid'), '');
+
+    assert.equal(isInternalAppHref('/test-farm/dashboard'), true);
+    assert.equal(isInternalAppHref('/test-farm/cycles/1?tab=logs#top'), true);
+    assert.equal(isInternalAppHref('//evil.example/path'), false);
+    assert.equal(isInternalAppHref('https://example.com/page'), false);
+    assert.equal(
+        isInternalAppHref('/test-farm/assistant/messages/m1/attachments/0'),
+        false,
+    );
+    assert.equal(isInternalAppHref('/test-farm/reports/summary.pdf'), false);
+    assert.equal(isInternalAppHref('/test-farm/exports/data.csv?dl=1'), false);
+
+    assert.equal(
+        stripInlineMarkdownForExport('**Feed** [Cycle 1](/test-farm/cycles/1)'),
+        'Feed Cycle 1',
+    );
+    assert.equal(neutralizeSpreadsheetCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+    assert.equal(neutralizeSpreadsheetCell('+1+2'), "'+1+2");
+    assert.equal(neutralizeSpreadsheetCell('@cmd'), "'@cmd");
+    assert.equal(neutralizeSpreadsheetCell('-cmd'), "'-cmd");
+    assert.equal(neutralizeSpreadsheetCell('-1,250.50'), '-1,250.50');
+    assert.equal(neutralizeSpreadsheetCell('-12%'), '-12%');
+
+    const csv = serializeMarkdownTableToCsv(
+        ['Item', 'Notes', 'Delta'],
+        [
+            {
+                cells: [
+                    '[Feed, Layer](/test-farm/expenses)',
+                    '=HYPERLINK("http://x")',
+                    '-1,250.50',
+                ],
+            },
+            { cells: ['Quoted "item"', 'line\nbreak', '+200'] },
+        ],
+    );
+    assert.equal(
+        csv,
+        [
+            'Item,Notes,Delta',
+            '"Feed, Layer","\'=HYPERLINK(""http://x"")",-1,250.50'.replace(
+                ',-1,250.50',
+                ',"-1,250.50"',
+            ),
+            '"Quoted ""item""","line\nbreak",\'+200',
+        ].join('\r\n'),
+    );
+
+    const tsv = serializeMarkdownTableToTsv(
+        ['Item', 'Formula'],
+        [{ cells: ['**Broilers**', '=1+1'] }],
+    );
+    assert.equal(tsv, "Item\tFormula\nBroilers\t'=1+1");
+
+    assert.equal(mergeDictationTranscript('', 'Hello world'), 'Hello world');
+    assert.equal(
+        mergeDictationTranscript('Check feed', 'costs'),
+        'Check feed costs',
+    );
+    assert.equal(
+        mergeDictationTranscript('Check feed ', 'costs'),
+        'Check feed costs',
+    );
+    assert.equal(mergeDictationTranscript('Existing', '   '), 'Existing');
+
+    assert.equal(mapVoiceDictationError('aborted'), null);
+    assert.match(mapVoiceDictationError('no-speech') ?? '', /No speech/);
+    assert.match(
+        mapVoiceDictationError('not-allowed') ?? '',
+        /Microphone access/,
+    );
+    assert.match(
+        mapVoiceDictationError('audio-capture') ?? '',
+        /No microphone/,
+    );
+    assert.match(mapVoiceDictationError('network') ?? '', /internet/);
+    assert.match(mapVoiceDictationError('other') ?? '', /stopped unexpectedly/);
+});
+
+test('AssistantMessageContent and AssistantInlineTokens render internal links, table actions, column-0 links, and code headers', async () => {
+    const { AssistantMessageContent } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageContent.tsx',
+    );
+
+    const markdown = [
+        '| Cycle | Total |',
+        '|---|---:|',
+        '| [Cycle A](/test-farm/cycles/1) | ₦50,000 |',
+        '',
+        'See [Dashboard](/test-farm/dashboard), [Receipt](/test-farm/assistant/messages/m1/attachments/0), and [Docs](https://example.com/docs).',
+        '',
+        '```sql',
+        'SELECT * FROM expenses LIMIT 5;',
+        '```',
+        '',
+        '```',
+        'plain snippet',
+        '```',
+    ].join('\n');
+
+    const html = renderToString(
+        h(AssistantMessageContent, { content: markdown }),
+    );
+
+    assert.match(html, /data-testid="assistant-table-copy"/);
+    assert.match(html, /data-testid="assistant-table-csv"/);
+    assert.match(html, /role="region"/);
+    assert.match(html, /tabindex="0"/);
+
+    // Table column 0 internal link rendered without target="_blank".
+    const cycleLinkMatch = html.match(/<a[^>]*href="\/test-farm\/cycles\/1"[^>]*>/);
+    assert.ok(cycleLinkMatch, 'expected column-0 internal link to render');
+    assert.doesNotMatch(cycleLinkMatch[0], /target="_blank"/);
+
+    const dashboardLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/dashboard"[^>]*>/,
+    );
+    assert.ok(dashboardLinkMatch, 'expected internal dashboard link to render');
+    assert.doesNotMatch(dashboardLinkMatch[0], /target="_blank"/);
+
+    // Attachment and external links open in a new tab with rel="noopener noreferrer".
+    const attachmentLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/assistant\/messages\/m1\/attachments\/0"[^>]*>/,
+    );
+    assert.ok(attachmentLinkMatch, 'expected attachment link to render');
+    assert.match(attachmentLinkMatch[0], /target="_blank"/);
+    assert.match(attachmentLinkMatch[0], /rel="noopener noreferrer"/);
+
+    const externalLinkMatch = html.match(
+        /<a[^>]*href="https:\/\/example\.com\/docs"[^>]*>/,
+    );
+    assert.ok(externalLinkMatch, 'expected external link to render');
+    assert.match(externalLinkMatch[0], /target="_blank"/);
+    assert.match(externalLinkMatch[0], /rel="noopener noreferrer"/);
+
+    // Code blocks render language header and copy button.
+    const codeBlockMatches = html.match(/data-testid="assistant-code-block"/g);
+    assert.equal(codeBlockMatches?.length, 2);
+    const codeCopyMatches = html.match(/data-testid="assistant-code-copy"/g);
+    assert.equal(codeCopyMatches?.length, 2);
+    assert.match(html, />sql</);
+    assert.match(html, />code</);
+    assert.match(html, /aria-label="Copy sql code"/);
+    assert.match(html, /aria-label="Copy code"/);
+});
+
+test('AssistantMessageList renders day dividers, timestamps, and lightbox button thumbnails for images', async () => {
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+
+    const now = new Date();
+    const yesterday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 1,
+        10,
+        30,
+    ).toISOString();
+    const today = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        14,
+        15,
+    ).toISOString();
+
+    const html = renderToString(
+        h(AssistantMessageList, {
+            messages: [
+                {
+                    id: 'm1',
+                    role: 'user',
+                    content: 'Uploaded receipt and summary PDF.',
+                    created_at: yesterday,
+                    attachments: [
+                        {
+                            index: 0,
+                            name: 'feed-receipt.jpg',
+                            kind: 'image',
+                            url: '/test-farm/assistant/messages/m1/attachments/0',
+                        },
+                        {
+                            index: 1,
+                            name: 'invoice.pdf',
+                            kind: 'document',
+                            url: '/test-farm/assistant/messages/m1/attachments/1',
+                        },
+                    ],
+                    tool_calls: [],
+                },
+                {
+                    id: 'm2',
+                    role: 'assistant',
+                    content: 'Recorded your receipt details.',
+                    created_at: today,
+                    attachments: [],
+                    tool_calls: [],
+                },
+            ],
+            pendingApprovals: [],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: null,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+
+    const dividerMatches = html.match(/data-testid="assistant-day-divider"/g);
+    assert.equal(dividerMatches?.length, 2);
+    assert.match(html, /aria-label="Yesterday"/);
+    assert.match(html, /aria-label="Today"/);
+
+    const timeMatches = html.match(/data-testid="assistant-message-time"/g);
+    assert.equal(timeMatches?.length, 2);
+    assert.match(html, /<time datetime="/i);
+
+    // Image attachment renders a lightbox button thumbnail, not a target="_blank" link.
+    assert.match(html, /<button[^>]*data-testid="assistant-image-thumbnail"/);
+    assert.match(html, /aria-label="View feed-receipt\.jpg"/);
+    assert.doesNotMatch(
+        html,
+        /<a[^>]*href="\/test-farm\/assistant\/messages\/m1\/attachments\/0"/,
+    );
+
+    // PDF attachment keeps direct new-tab download link.
+    const pdfLinkMatch = html.match(
+        /<a[^>]*href="\/test-farm\/assistant\/messages\/m1\/attachments\/1"[^>]*>/,
+    );
+    assert.ok(pdfLinkMatch, 'expected PDF attachment link to render');
+    assert.match(pdfLinkMatch[0], /target="_blank"/);
+    assert.match(pdfLinkMatch[0], /rel="noopener noreferrer"/);
+});
+
+test('AssistantLauncher renders closed quick drawer trigger and respects eligibility guards', async () => {
+    const { AssistantLauncher } = await server.ssrLoadModule(
+        '/resources/js/components/shell/AssistantLauncher.tsx',
+    );
+    await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantQuickDrawer.tsx',
+    );
+
+    const renderLauncher = async ({
+        component = 'Dashboard',
+        allowsAssistant = true,
+        platformAccess = null,
+    } = {}) =>
+        createInertiaApp({
+            page: {
+                component,
+                url: '/test-farm/dashboard',
+                props: {
+                    auth: { user: { id: 1, name: 'Farm Owner' } },
+                    platformAccess,
+                    platformImpersonation: null,
+                    currentTeam: {
+                        id: 1,
+                        name: 'Test Farm',
+                        slug: 'test-farm',
+                    },
+                    currentTeamFeatures: {
+                        plan: { allowsAssistant },
+                    },
+                },
+                clearHistory: false,
+                encryptHistory: false,
+            },
+            resolve: () => () => h(AssistantLauncher),
+            setup: ({ App, props }) => h(App, props),
+            render: renderToString,
+        });
+
+    const openTriggerPage = await renderLauncher();
+    assert.match(openTriggerPage.body, /data-testid="open-farmwell-assistant"/);
+    assert.match(openTriggerPage.body, /aria-label="Ask Farmwell"/);
+    assert.match(openTriggerPage.body, /aria-expanded="false"/);
+    assert.doesNotMatch(
+        openTriggerPage.body,
+        /data-testid="assistant-quick-drawer"/,
+    );
+
+    const assistantPage = await renderLauncher({ component: 'assistant/Index' });
+    assert.doesNotMatch(
+        assistantPage.body,
+        /data-testid="open-farmwell-assistant"/,
+    );
+
+    const starterPage = await renderLauncher({ allowsAssistant: false });
+    assert.doesNotMatch(
+        starterPage.body,
+        /data-testid="open-farmwell-assistant"/,
+    );
+
+    const adminPage = await renderLauncher({
+        platformAccess: { team_name: 'Test Farm' },
+    });
+    assert.doesNotMatch(
+        adminPage.body,
+        /data-testid="open-farmwell-assistant"/,
+    );
+
+    assert.equal(
+        buildConversationPageUrl(
+            routes.assistant.index('test-farm'),
+            'test-farm',
+            'conv-42',
+        ),
+        '/test-farm/assistant?conversation_id=conv-42',
+    );
+});
+
 
 

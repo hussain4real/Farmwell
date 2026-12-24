@@ -1,12 +1,174 @@
-import { Fragment, useMemo } from 'react';
+import { AlertCircle, Check, Copy, Download } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { parseAssistantMarkdown } from '@/lib/assistantMarkdown';
 import type { MarkdownBlock, TableAlignment } from '@/lib/assistantMarkdown';
+import {
+    serializeMarkdownTableToCsv,
+    serializeMarkdownTableToTsv,
+} from '@/lib/assistantUi';
 import { cn } from '@/lib/utils';
 import { AssistantInlineTokens } from './AssistantInlineTokens';
 
 export type AssistantMessageContentProps = {
     content: string;
+    onNavigate?: () => void;
 };
+
+let lastCopyAnnouncement = '';
+
+function legacyCopyText(text: string): boolean {
+    if (typeof document === 'undefined') {
+        return false;
+    }
+
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const field = Object.assign(document.createElement('textarea'), {
+        value: text,
+    });
+    field.setAttribute('readonly', '');
+    field.style.cssText = 'position:fixed;top:0;opacity:0;pointer-events:none';
+    document.body.append(field);
+    field.select();
+
+    try {
+        return document.execCommand('copy');
+    } catch {
+        return false;
+    } finally {
+        field.remove();
+        previousFocus?.focus?.({ preventScroll: true });
+    }
+}
+
+async function writeTextToClipboard(text: string): Promise<boolean> {
+    if (!text) {
+        return false;
+    }
+
+    try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard) {
+            await navigator.clipboard.writeText(text);
+
+            return true;
+        }
+    } catch {
+        // Fall back to execCommand when Async Clipboard is unavailable or denied.
+    }
+
+    return legacyCopyText(text);
+}
+
+function downloadTableCsv(
+    headers: string[],
+    rows: ReadonlyArray<{ cells: string[] }>,
+): void {
+    if (typeof document === 'undefined' || typeof URL === 'undefined') {
+        return;
+    }
+
+    const csv = `\uFEFF${serializeMarkdownTableToCsv(headers, rows)}`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'farmwell-table.csv';
+    link.style.display = 'none';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function CopyActionButton({
+    text,
+    ariaLabel,
+    label,
+    testId,
+}: {
+    text: string;
+    ariaLabel: string;
+    label?: string;
+    testId: string;
+}) {
+    const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+    const [announcement, setAnnouncement] = useState('');
+    const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (resetTimerRef.current) {
+                clearTimeout(resetTimerRef.current);
+            }
+        };
+    }, []);
+
+    const handleCopy = async () => {
+        if (resetTimerRef.current) {
+            clearTimeout(resetTimerRef.current);
+        }
+
+        const ok = await writeTextToClipboard(text);
+        let message = ok ? 'Copied' : 'Copy failed';
+
+        if (message === lastCopyAnnouncement) {
+            message = `${message}\u00A0`;
+        }
+
+        lastCopyAnnouncement = message;
+        setStatus(ok ? 'copied' : 'failed');
+        setAnnouncement(message);
+        resetTimerRef.current = setTimeout(() => {
+            setStatus('idle');
+            setAnnouncement('');
+        }, 2000);
+    };
+
+    return (
+        <span className="relative inline-flex items-center">
+            <button
+                type="button"
+                data-testid={testId}
+                data-copied={status === 'copied' ? '' : undefined}
+                data-failed={status === 'failed' ? '' : undefined}
+                aria-label={ariaLabel}
+                title={
+                    status === 'copied'
+                        ? 'Copied'
+                        : status === 'failed'
+                          ? 'Copy failed'
+                          : ariaLabel
+                }
+                onClick={() => void handleCopy()}
+                className={cn(
+                    'inline-flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-transparent px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/70 hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none',
+                    status === 'copied' &&
+                        'text-emerald-700 dark:text-emerald-300',
+                    status === 'failed' && 'text-destructive',
+                )}
+            >
+                {status === 'copied' ? (
+                    <Check className="size-3.5" aria-hidden="true" />
+                ) : status === 'failed' ? (
+                    <AlertCircle className="size-3.5" aria-hidden="true" />
+                ) : (
+                    <Copy className="size-3.5" aria-hidden="true" />
+                )}
+                {label && (
+                    <span>
+                        {status === 'copied'
+                            ? 'Copied'
+                            : status === 'failed'
+                              ? 'Failed'
+                              : label}
+                    </span>
+                )}
+            </button>
+            <span className="sr-only" role="status">
+                {announcement}
+            </span>
+        </span>
+    );
+}
 
 function isNumericLookingCell(raw: string): boolean {
     const stripped = raw.replace(/[*_`]/g, '').trim();
@@ -64,6 +226,7 @@ function isHeadingSubtitlePair(
 
 export function AssistantMessageContent({
     content,
+    onNavigate,
 }: AssistantMessageContentProps) {
     const blocks = useMemo(() => parseAssistantMarkdown(content), [content]);
 
@@ -76,7 +239,10 @@ export function AssistantMessageContent({
                             key={blockIndex}
                             className="text-[15px] font-semibold tracking-tight text-foreground"
                         >
-                            <AssistantInlineTokens text={block.text} />
+                            <AssistantInlineTokens
+                                text={block.text}
+                                onNavigate={onNavigate}
+                            />
                         </h1>
                     );
                 }
@@ -87,7 +253,10 @@ export function AssistantMessageContent({
                             key={blockIndex}
                             className="text-sm font-semibold tracking-tight text-foreground"
                         >
-                            <AssistantInlineTokens text={block.text} />
+                            <AssistantInlineTokens
+                                text={block.text}
+                                onNavigate={onNavigate}
+                            />
                         </h2>
                     );
                 }
@@ -98,76 +267,151 @@ export function AssistantMessageContent({
                             key={blockIndex}
                             className="text-[13px] font-semibold tracking-tight text-foreground"
                         >
-                            <AssistantInlineTokens text={block.text} />
+                            <AssistantInlineTokens
+                                text={block.text}
+                                onNavigate={onNavigate}
+                            />
                         </h3>
                     );
                 }
 
                 if (block.type === 'table') {
+                    const tsvText = serializeMarkdownTableToTsv(
+                        block.headers,
+                        block.rows,
+                    );
+
                     return (
                         <div
                             key={blockIndex}
-                            tabIndex={0}
-                            role="region"
-                            aria-label="Summary table"
-                            className="my-2 overflow-x-auto rounded-xl border border-border/80 bg-background/70 shadow-xs focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none dark:bg-background/40"
+                            className="my-2 overflow-hidden rounded-xl border border-border/80 bg-background/70 shadow-xs dark:bg-background/40"
                         >
-                            <table className="w-full border-separate border-spacing-0 text-xs">
-                                <thead className="sticky top-0 z-10 bg-muted/75 backdrop-blur-xs">
-                                    <tr>
-                                        {block.headers.map(
-                                            (header, colIndex) => (
-                                                <th
-                                                    key={colIndex}
-                                                    scope="col"
+                            <div className="flex items-center justify-end gap-1 border-b border-border/70 bg-muted/45 px-2.5 py-1">
+                                <CopyActionButton
+                                    text={tsvText}
+                                    ariaLabel="Copy table"
+                                    label="Copy"
+                                    testId="assistant-table-copy"
+                                />
+                                <button
+                                    type="button"
+                                    data-testid="assistant-table-csv"
+                                    aria-label="Download table as CSV"
+                                    title="Download CSV"
+                                    onClick={() =>
+                                        downloadTableCsv(
+                                            block.headers,
+                                            block.rows,
+                                        )
+                                    }
+                                    className="inline-flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-transparent px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/70 hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+                                >
+                                    <Download
+                                        className="size-3.5"
+                                        aria-hidden="true"
+                                    />
+                                    <span>CSV</span>
+                                </button>
+                            </div>
+                            <div
+                                tabIndex={0}
+                                role="region"
+                                aria-label="Summary table"
+                                className="overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+                            >
+                                <table className="w-full border-separate border-spacing-0 text-xs">
+                                    <thead className="sticky top-0 z-10 bg-muted/75 backdrop-blur-xs">
+                                        <tr>
+                                            {block.headers.map(
+                                                (header, colIndex) => (
+                                                    <th
+                                                        key={colIndex}
+                                                        scope="col"
+                                                        className={cn(
+                                                            'border-b border-border/80 px-3 py-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase',
+                                                            headerAlignmentClass(
+                                                                block
+                                                                    .alignments[
+                                                                    colIndex
+                                                                ],
+                                                            ),
+                                                        )}
+                                                    >
+                                                        <AssistantInlineTokens
+                                                            text={header}
+                                                            allowLinks={false}
+                                                            codeClass="rounded bg-muted px-1 py-0.5 font-mono text-[11px]"
+                                                        />
+                                                    </th>
+                                                ),
+                                            )}
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {block.rows.map((row, rowIndex) => {
+                                            const isLast =
+                                                rowIndex ===
+                                                block.rows.length - 1;
+
+                                            return (
+                                                <tr
+                                                    key={rowIndex}
                                                     className={cn(
-                                                        'border-b border-border/80 px-3 py-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase',
-                                                        headerAlignmentClass(
-                                                            block.alignments[
-                                                                colIndex
-                                                            ],
-                                                        ),
+                                                        row.highlighted
+                                                            ? 'bg-primary/[0.08] font-semibold text-foreground dark:bg-primary/[0.15]'
+                                                            : rowIndex % 2 === 1
+                                                              ? 'bg-muted/20'
+                                                              : undefined,
                                                     )}
                                                 >
-                                                    <AssistantInlineTokens
-                                                        text={header}
-                                                        allowLinks={false}
-                                                        codeClass="rounded bg-muted px-1 py-0.5 font-mono text-[11px]"
-                                                    />
-                                                </th>
-                                            ),
-                                        )}
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {block.rows.map((row, rowIndex) => {
-                                        const isLast =
-                                            rowIndex === block.rows.length - 1;
+                                                    {row.cells.map(
+                                                        (cell, colIndex) => {
+                                                            if (
+                                                                colIndex === 0
+                                                            ) {
+                                                                return (
+                                                                    <th
+                                                                        key={
+                                                                            colIndex
+                                                                        }
+                                                                        scope="row"
+                                                                        className={cn(
+                                                                            'border-b border-border/50 px-3 py-2 text-left font-medium text-foreground/90',
+                                                                            row.highlighted &&
+                                                                                'font-semibold text-foreground',
+                                                                            isLast &&
+                                                                                'border-b-0',
+                                                                        )}
+                                                                    >
+                                                                        <AssistantInlineTokens
+                                                                            text={
+                                                                                cell
+                                                                            }
+                                                                            onNavigate={
+                                                                                onNavigate
+                                                                            }
+                                                                            codeClass="rounded bg-muted px-1 py-0.5 font-mono text-[11px]"
+                                                                        />
+                                                                    </th>
+                                                                );
+                                                            }
 
-                                        return (
-                                            <tr
-                                                key={rowIndex}
-                                                className={cn(
-                                                    row.highlighted
-                                                        ? 'bg-primary/[0.08] font-semibold text-foreground dark:bg-primary/[0.15]'
-                                                        : rowIndex % 2 === 1
-                                                          ? 'bg-muted/20'
-                                                          : undefined,
-                                                )}
-                                            >
-                                                {row.cells.map(
-                                                    (cell, colIndex) => {
-                                                        if (colIndex === 0) {
                                                             return (
-                                                                <th
+                                                                <td
                                                                     key={
                                                                         colIndex
                                                                     }
-                                                                    scope="row"
                                                                     className={cn(
-                                                                        'border-b border-border/50 px-3 py-2 text-left font-medium text-foreground/90',
+                                                                        'border-b border-border/50 px-3 py-2 text-foreground/90',
+                                                                        cellAlignmentClass(
+                                                                            block
+                                                                                .alignments[
+                                                                                colIndex
+                                                                            ],
+                                                                            cell,
+                                                                        ),
                                                                         row.highlighted &&
-                                                                            'font-semibold text-foreground',
+                                                                            'font-semibold text-primary',
                                                                         isLast &&
                                                                             'border-b-0',
                                                                     )}
@@ -176,46 +420,21 @@ export function AssistantMessageContent({
                                                                         text={
                                                                             cell
                                                                         }
-                                                                        allowLinks={
-                                                                            false
+                                                                        onNavigate={
+                                                                            onNavigate
                                                                         }
                                                                         codeClass="rounded bg-muted px-1 py-0.5 font-mono text-[11px]"
                                                                     />
-                                                                </th>
+                                                                </td>
                                                             );
-                                                        }
-
-                                                        return (
-                                                            <td
-                                                                key={colIndex}
-                                                                className={cn(
-                                                                    'border-b border-border/50 px-3 py-2 text-foreground/90',
-                                                                    cellAlignmentClass(
-                                                                        block
-                                                                            .alignments[
-                                                                            colIndex
-                                                                        ],
-                                                                        cell,
-                                                                    ),
-                                                                    row.highlighted &&
-                                                                        'font-semibold text-primary',
-                                                                    isLast &&
-                                                                        'border-b-0',
-                                                                )}
-                                                            >
-                                                                <AssistantInlineTokens
-                                                                    text={cell}
-                                                                    codeClass="rounded bg-muted px-1 py-0.5 font-mono text-[11px]"
-                                                                />
-                                                            </td>
-                                                        );
-                                                    },
-                                                )}
-                                            </tr>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
+                                                        },
+                                                    )}
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
                         </div>
                     );
                 }
@@ -228,7 +447,10 @@ export function AssistantMessageContent({
                         >
                             {block.items.map((item, itemIndex) => (
                                 <li key={itemIndex}>
-                                    <AssistantInlineTokens text={item} />
+                                    <AssistantInlineTokens
+                                        text={item}
+                                        onNavigate={onNavigate}
+                                    />
                                 </li>
                             ))}
                         </ol>
@@ -243,7 +465,10 @@ export function AssistantMessageContent({
                         >
                             {block.items.map((item, itemIndex) => (
                                 <li key={itemIndex}>
-                                    <AssistantInlineTokens text={item} />
+                                    <AssistantInlineTokens
+                                        text={item}
+                                        onNavigate={onNavigate}
+                                    />
                                 </li>
                             ))}
                         </ul>
@@ -260,6 +485,7 @@ export function AssistantMessageContent({
                                 <p key={lineIndex}>
                                     <AssistantInlineTokens
                                         text={line}
+                                        onNavigate={onNavigate}
                                         codeClass="rounded bg-muted px-1 py-0.5 font-mono text-[11px]"
                                     />
                                 </p>
@@ -269,13 +495,35 @@ export function AssistantMessageContent({
                 }
 
                 if (block.type === 'code') {
+                    const langLabel = block.language.trim() || 'code';
+                    const copyAriaLabel = block.language.trim()
+                        ? `Copy ${block.language.trim()} code`
+                        : 'Copy code';
+
                     return (
-                        <pre
+                        <div
                             key={blockIndex}
-                            className="overflow-x-auto rounded-lg border border-border/70 bg-muted/60 p-3 font-mono text-xs text-foreground"
+                            data-testid="assistant-code-block"
+                            className="my-2 overflow-hidden rounded-lg border border-border/70 bg-muted/60"
                         >
-                            <code>{block.code}</code>
-                        </pre>
+                            <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/80 px-3 py-1">
+                                <span className="font-mono text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+                                    {langLabel}
+                                </span>
+                                <CopyActionButton
+                                    text={block.code}
+                                    ariaLabel={copyAriaLabel}
+                                    label="Copy"
+                                    testId="assistant-code-copy"
+                                />
+                            </div>
+                            <pre
+                                tabIndex={0}
+                                className="overflow-x-auto p-3 font-mono text-xs text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+                            >
+                                <code>{block.code}</code>
+                            </pre>
+                        </div>
                     );
                 }
 
@@ -297,6 +545,7 @@ export function AssistantMessageContent({
                                 {lineIndex > 0 && <br />}
                                 <AssistantInlineTokens
                                     text={line}
+                                    onNavigate={onNavigate}
                                     strongClass="font-semibold text-foreground"
                                 />
                             </Fragment>
