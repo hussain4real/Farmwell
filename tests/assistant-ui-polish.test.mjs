@@ -1,0 +1,640 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import react from '@vitejs/plugin-react';
+import React, { createElement as h } from 'react';
+import { renderToString } from 'react-dom/server';
+import { createServer } from 'vite';
+
+import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
+import {
+    MAX_ASSISTANT_MESSAGE_LENGTH,
+    buildConversationPageUrl,
+    countMessageChars,
+    isDateField,
+    isNumericField,
+    isViewportNearBottom,
+    summarizeToolCalls,
+    validateApprovalEditField,
+} from '../resources/js/lib/assistantUi.ts';
+
+function depsEqual(prev, next) {
+    if (!prev || !next || prev.length !== next.length) {
+        return false;
+    }
+
+    return prev.every((item, index) => Object.is(item, next[index]));
+}
+
+function createHookRunner(hookFn, options = {}) {
+    const internals =
+        React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    const states = [];
+    const refs = [];
+    const memos = [];
+    const effects = [];
+
+    return {
+        effects,
+        render(...args) {
+            let stateIndex = 0;
+            let refIndex = 0;
+            let memoIndex = 0;
+            const prevDispatcher = internals.H;
+            const stateChanges = options.onStateChange;
+
+            internals.H = {
+                use() {
+                    return options.pageValue;
+                },
+                useContext() {
+                    return options.pageValue;
+                },
+                useState(initial) {
+                    const idx = stateIndex++;
+
+                    if (!(idx in states)) {
+                        states[idx] =
+                            typeof initial === 'function' ? initial() : initial;
+                    }
+
+                    const setState = (next) => {
+                        const resolved =
+                            typeof next === 'function'
+                                ? next(states[idx])
+                                : next;
+                        states[idx] = resolved;
+                        stateChanges?.(idx, resolved);
+                    };
+
+                    return [states[idx], setState];
+                },
+                useRef(initial) {
+                    const idx = refIndex++;
+
+                    if (!(idx in refs)) {
+                        refs[idx] = { current: initial };
+                    }
+
+                    return refs[idx];
+                },
+                useMemo(factory, deps) {
+                    const idx = memoIndex++;
+                    const previous = memos[idx];
+
+                    if (!previous || !depsEqual(previous.deps, deps)) {
+                        memos[idx] = { value: factory(), deps };
+                    }
+
+                    return memos[idx].value;
+                },
+                useCallback(fn, deps) {
+                    const idx = memoIndex++;
+                    const previous = memos[idx];
+
+                    if (!previous || !depsEqual(previous.deps, deps)) {
+                        memos[idx] = { value: fn, deps };
+                    }
+
+                    return memos[idx].value;
+                },
+                useEffect(create) {
+                    if (options.collectEffects) {
+                        effects.push(create);
+                    }
+                },
+            };
+
+            try {
+                return hookFn(...args);
+            } finally {
+                internals.H = prevDispatcher;
+            }
+        },
+    };
+}
+
+const server = await createServer({
+    root: fileURLToPath(new URL('..', import.meta.url)),
+    logLevel: 'error',
+    plugins: [react()],
+    server: { middlewareMode: true },
+});
+
+after(async () => {
+    await server.close();
+});
+
+test('assistantUi pure helpers compute character counts, scroll proximity, URL sync, tool summaries, and edit validation', () => {
+    assert.equal(countMessageChars('hello'), 5);
+    assert.equal(countMessageChars('₦1,500'), 6);
+    assert.equal(countMessageChars('🌾'), 1);
+    assert.equal(MAX_ASSISTANT_MESSAGE_LENGTH, 2000);
+
+    assert.equal(
+        isViewportNearBottom({
+            scrollHeight: 1000,
+            scrollTop: 520,
+            clientHeight: 400,
+        }),
+        true,
+    );
+    assert.equal(
+        isViewportNearBottom({
+            scrollHeight: 1000,
+            scrollTop: 519,
+            clientHeight: 400,
+        }),
+        false,
+    );
+
+    assert.equal(
+        buildConversationPageUrl(
+            'https://farmwell.test/acme/assistant?tab=all#top',
+            'acme',
+            'conv-123',
+        ),
+        '/acme/assistant?tab=all&conversation_id=conv-123#top',
+    );
+    assert.equal(
+        buildConversationPageUrl(
+            'https://farmwell.test/acme/assistant?tab=all&conversation_id=conv-123#top',
+            'acme',
+            null,
+        ),
+        '/acme/assistant?tab=all#top',
+    );
+
+    const runningSummary = summarizeToolCalls(
+        [
+            {
+                id: '1',
+                name: 'QueryWorkspaceTool',
+                successful: true,
+                denied: false,
+                answered: true,
+            },
+            {
+                id: '2',
+                name: 'ListPendingApprovalsTool',
+                successful: true,
+                denied: false,
+                answered: false,
+            },
+        ],
+        true,
+    );
+    assert.equal(runningSummary.runningCall?.id, '2');
+    assert.equal(runningSummary.shouldCollapse, false);
+
+    const collapsedSummary = summarizeToolCalls(
+        [
+            {
+                id: '1',
+                name: 'QueryWorkspaceTool',
+                successful: true,
+                denied: false,
+                answered: true,
+            },
+            {
+                id: '2',
+                name: 'ListPendingApprovalsTool',
+                successful: false,
+                denied: false,
+                answered: true,
+            },
+        ],
+        false,
+    );
+    assert.equal(collapsedSummary.shouldCollapse, true);
+    assert.equal(collapsedSummary.allSucceeded, false);
+    assert.equal(collapsedSummary.failedCount, 1);
+
+    assert.equal(isDateField('expense_date', '2026-12-24'), true);
+    assert.equal(isDateField('title', '2026-12-24'), true);
+    assert.equal(isDateField('description', 'Feed order'), false);
+    assert.equal(isNumericField('amount', '5000'), true);
+    assert.equal(isNumericField('qty', 10), true);
+    assert.equal(isNumericField('notes', 'ok'), false);
+
+    assert.equal(
+        validateApprovalEditField(
+            { path: 'amount', label: 'amount', value: '5000', reference: false },
+            '1,250.50',
+            false,
+        ),
+        undefined,
+    );
+    assert.match(
+        validateApprovalEditField(
+            { path: 'amount', label: 'amount', value: 5000, reference: false },
+            'abc',
+            false,
+        ) ?? '',
+        /valid number/,
+    );
+    assert.match(
+        validateApprovalEditField(
+            {
+                path: 'meta',
+                label: 'meta',
+                value: { a: 1 },
+                reference: false,
+            },
+            '{bad json',
+            false,
+        ) ?? '',
+        /valid JSON/,
+    );
+    assert.match(
+        validateApprovalEditField(
+            {
+                path: 'expense_date',
+                label: 'expense date',
+                value: '2026-12-24',
+                reference: false,
+            },
+            '2026-02-31',
+            false,
+        ) ?? '',
+        /valid calendar date/,
+    );
+});
+
+test('useAssistantApprovalDecisions clear removes stale choice and approveAll fills remaining undecided cards', () => {
+    const first = {
+        id: 'call_1',
+        tool: 'RecordExpenseTool',
+        arguments: { amount: '100' },
+    };
+    const second = {
+        id: 'call_2',
+        tool: 'RecordExpenseTool',
+        arguments: { amount: '200' },
+    };
+    const third = {
+        id: 'call_3',
+        tool: 'RecordExpenseTool',
+        arguments: { amount: '300' },
+    };
+    const runner = createHookRunner((items) =>
+        useAssistantApprovalDecisions(items),
+    );
+    const pending = [first, second, third];
+
+    let state = runner.render(pending);
+    assert.equal(
+        state.select(first.id, { action: 'reject', reason: 'Wrong farm' }),
+        null,
+    );
+    state = runner.render(pending);
+    assert.equal(state.choices.size, 1);
+
+    state.clear(first.id);
+    state = runner.render(pending);
+    assert.equal(state.choices.size, 0);
+
+    assert.equal(
+        state.select(second.id, {
+            action: 'edit',
+            arguments: { amount: '250' },
+        }),
+        null,
+    );
+    state = runner.render(pending);
+    // Selecting third MUST NOT submit cleared first card.
+    assert.equal(state.select(third.id, { action: 'approve' }), null);
+    state = runner.render(pending);
+    assert.equal(state.choices.has(first.id), false);
+
+    // approveAll fills remaining undecided card(s) while preserving existing choices.
+    assert.deepEqual(state.approveAll(), {
+        call_2: { action: 'edit', arguments: { amount: '250' } },
+        call_3: { action: 'approve' },
+        call_1: { action: 'approve' },
+    });
+});
+
+test('useFarmwellAssistant supports stopStreaming, retryLastPrompt, dismissError, and silent post-stream loadHistory', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const loadingHistoryValues = [];
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+        onStateChange(idx, val) {
+            // State index 0 is loadingHistory inside useFarmwellAssistant.
+            if (idx === 0) {
+                loadingHistoryValues.push(val);
+            }
+        },
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+    let mode = 'abort';
+    let messagePosts = 0;
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant/messages') {
+            messagePosts += 1;
+
+            if (mode === 'abort') {
+                return await new Promise((_, reject) => {
+                    init.signal?.addEventListener('abort', () => {
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                });
+            }
+
+            if (mode === 'fail') {
+                return new Response(
+                    JSON.stringify({ message: 'Temporary upstream outage.' }),
+                    {
+                        status: 503,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"conv-2"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"Recovered."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (url === '/test-farm/assistant?conversation_id=conv-2') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        { id: 'conv-2', title: 'Retry chat', updated_at: null },
+                    ],
+                    activeConversationId: 'conv-2',
+                    messages: [
+                        {
+                            id: 'u1',
+                            role: 'user',
+                            content: 'Check status',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                        {
+                            id: 'a1',
+                            role: 'assistant',
+                            content: 'Recovered.',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                    ],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations/conv-2/suggestions') {
+            return new Response(JSON.stringify({ suggestions: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    try {
+        // 1. Abort an in-flight stream -> no error banner and no retry button.
+        let hook = runner.render();
+
+        for (const fn of runner.effects) {
+            fn();
+        }
+
+        const inflight = hook.sendPrompt('Long query');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        hook = runner.render();
+        hook.stopStreaming();
+        await inflight;
+
+        hook = runner.render();
+        assert.equal(hook.errorMessage, null);
+        assert.equal(hook.canRetry, false);
+        assert.equal(hook.streaming, false);
+
+        // 2. Transient HTTP failure -> canRetry = true, dismissError clears both.
+        mode = 'fail';
+        await hook.sendPrompt('Check status');
+        hook = runner.render();
+        assert.equal(hook.errorMessage, 'Temporary upstream outage.');
+        assert.equal(hook.canRetry, true);
+
+        hook.dismissError();
+        hook = runner.render();
+        assert.equal(hook.errorMessage, null);
+        assert.equal(hook.canRetry, false);
+
+        // 3. Failure followed by retryLastPrompt succeeds with silent post-stream loadHistory.
+        await hook.sendPrompt('Check status');
+        hook = runner.render();
+        assert.equal(hook.canRetry, true);
+
+        loadingHistoryValues.length = 0;
+        mode = 'succeed';
+        const postsBeforeRetry = messagePosts;
+        await hook.retryLastPrompt();
+        hook = runner.render();
+        assert.equal(messagePosts, postsBeforeRetry + 1);
+        assert.equal(hook.errorMessage, null);
+        assert.equal(hook.canRetry, false);
+        assert.equal(hook.activeConversationId, 'conv-2');
+        assert.equal(
+            loadingHistoryValues.includes(true),
+            false,
+            `Expected silent post-stream loadHistory, got transitions: ${JSON.stringify(loadingHistoryValues)}`,
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
+test('AssistantComposer, AssistantMessageList, and AssistantApprovalCard render Batch 1 polish controls', async () => {
+    const { AssistantComposer } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantComposer.tsx',
+    );
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+    const { AssistantApprovalCard } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantApprovalCard.tsx',
+    );
+
+    const stopHtml = renderToString(
+        h(AssistantComposer, {
+            value: 'hello',
+            onChange: () => {},
+            pendingAttachments: [],
+            pendingApprovalsCount: 0,
+            streaming: true,
+            canSend: false,
+            onSubmit: () => {},
+            onStop: () => {},
+            onAddFiles: () => {},
+            onRemoveAttachment: () => {},
+        }),
+    );
+    assert.match(stopHtml, /data-testid="assistant-stop-button"/);
+    assert.match(stopHtml, /Stop generating/);
+    assert.match(stopHtml, /text-base/);
+
+    const counterHtml = renderToString(
+        h(AssistantComposer, {
+            value: 'a'.repeat(1900),
+            onChange: () => {},
+            pendingAttachments: [],
+            pendingApprovalsCount: 0,
+            streaming: false,
+            canSend: true,
+            onSubmit: () => {},
+            onAddFiles: () => {},
+            onRemoveAttachment: () => {},
+        }),
+    );
+    assert.match(counterHtml, /data-testid="assistant-char-counter"/);
+    assert.match(counterHtml, /1,900/);
+    assert.match(counterHtml, /2,000/);
+
+    const overLimitHtml = renderToString(
+        h(AssistantComposer, {
+            value: 'a'.repeat(2005),
+            onChange: () => {},
+            pendingAttachments: [],
+            pendingApprovalsCount: 0,
+            streaming: false,
+            canSend: false,
+            onSubmit: () => {},
+            onAddFiles: () => {},
+            onRemoveAttachment: () => {},
+        }),
+    );
+    assert.match(overLimitHtml, /exceeds the/);
+
+    const listHtml = renderToString(
+        h(AssistantMessageList, {
+            messages: [
+                {
+                    id: 'a1',
+                    role: 'assistant',
+                    content: 'Summary complete.',
+                    attachments: [],
+                    tool_calls: [
+                        {
+                            id: 't1',
+                            name: 'QueryWorkspaceTool',
+                            successful: true,
+                            denied: false,
+                            answered: true,
+                        },
+                        {
+                            id: 't2',
+                            name: 'ListPendingApprovalsTool',
+                            successful: true,
+                            denied: false,
+                            answered: true,
+                        },
+                    ],
+                },
+            ],
+            pendingApprovals: [
+                {
+                    id: 'p1',
+                    tool: 'RecordExpenseTool',
+                    arguments: { amount: '100' },
+                },
+                {
+                    id: 'p2',
+                    tool: 'RecordExpenseTool',
+                    arguments: { amount: '200' },
+                },
+            ],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: 'Request timed out.',
+            canRetry: true,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onApproveAll: () => {},
+            onRetry: () => {},
+            onDismissError: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+    assert.match(listHtml, /role="log"/);
+    assert.match(listHtml, /data-testid="assistant-tools-toggle"/);
+    assert.match(listHtml, /Used 2 tools/);
+    assert.match(listHtml, /data-testid="assistant-approve-all"/);
+    assert.match(listHtml, /Approve all/);
+    assert.match(listHtml, /data-testid="assistant-retry-button"/);
+    assert.match(listHtml, /data-testid="assistant-dismiss-error"/);
+
+    const declinedCardHtml = renderToString(
+        h(AssistantApprovalCard, {
+            approval: {
+                id: 'call_1',
+                tool: 'RecordExpenseTool',
+                arguments: { amount: '5000', description: 'Fuel' },
+            },
+            selected: { action: 'reject', reason: 'Use Feed category instead' },
+            onResolve: () => {},
+            onClear: () => {},
+        }),
+    );
+    assert.match(declinedCardHtml, /Use Feed category instead/);
+    assert.match(declinedCardHtml, /Change choice/);
+});
