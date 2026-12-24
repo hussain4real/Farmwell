@@ -111,19 +111,18 @@ export function assistantDraftStorageKey(teamSlug: string): string {
 export function readAssistantDraft(
     teamSlug: string | null | undefined,
 ): string {
-    if (
-        !teamSlug ||
-        typeof window === 'undefined' ||
-        typeof window.sessionStorage === 'undefined'
-    ) {
+    if (!teamSlug || typeof window === 'undefined') {
         return '';
     }
 
     try {
-        return (
-            window.sessionStorage.getItem(assistantDraftStorageKey(teamSlug)) ??
-            ''
-        );
+        const storage = window.sessionStorage;
+
+        if (!storage) {
+            return '';
+        }
+
+        return storage.getItem(assistantDraftStorageKey(teamSlug)) ?? '';
     } catch {
         return '';
     }
@@ -133,21 +132,23 @@ export function writeAssistantDraft(
     teamSlug: string | null | undefined,
     value: string,
 ): void {
-    if (
-        !teamSlug ||
-        typeof window === 'undefined' ||
-        typeof window.sessionStorage === 'undefined'
-    ) {
+    if (!teamSlug || typeof window === 'undefined') {
         return;
     }
 
     try {
+        const storage = window.sessionStorage;
+
+        if (!storage) {
+            return;
+        }
+
         const key = assistantDraftStorageKey(teamSlug);
 
         if (value) {
-            window.sessionStorage.setItem(key, value);
+            storage.setItem(key, value);
         } else {
-            window.sessionStorage.removeItem(key);
+            storage.removeItem(key);
         }
     } catch {
         // Ignore storage quota or privacy-mode errors

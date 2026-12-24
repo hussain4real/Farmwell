@@ -1422,8 +1422,10 @@ export function useFarmwellAssistant(
             abortActiveStream();
             const controller = new AbortController();
             streamAbortControllerRef.current = controller;
+            const scope = scopeKeyRef.current;
             lastFailedRequestRef.current = null;
             setCanRetry(false);
+            historyRequestSeqRef.current += 1;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
             setFollowUpSuggestionsSync([]);
@@ -1542,26 +1544,42 @@ export function useFarmwellAssistant(
             } catch (error) {
                 if (controller.signal.aborted || isAbortError(error)) {
                     wasAborted = true;
-                    setMessagesSync((prev) =>
-                        prev.filter(
-                            (msg) =>
-                                msg.id !== assistantDraftId ||
-                                msg.content ||
-                                msg.tool_calls.length > 0 ||
-                                msg.input_form ||
-                                msg.workspace_action,
-                        ),
-                    );
 
                     if (activeConversationIdRef.current) {
-                        void loadHistory(
-                            activeConversationIdRef.current,
-                            true,
-                            {
-                                silent: true,
-                                forceScroll: false,
-                            },
+                        setMessagesSync((prev) =>
+                            prev.filter(
+                                (msg) =>
+                                    msg.id !== assistantDraftId ||
+                                    msg.content ||
+                                    msg.tool_calls.length > 0 ||
+                                    msg.input_form ||
+                                    msg.workspace_action,
+                            ),
                         );
+
+                        if (scope === scopeKeyRef.current) {
+                            await loadHistory(
+                                activeConversationIdRef.current,
+                                false,
+                                {
+                                    silent: true,
+                                    forceScroll: false,
+                                },
+                            );
+                        }
+                    } else {
+                        setMessagesSync((prev) =>
+                            prev.filter(
+                                (msg) =>
+                                    msg.id !== assistantDraftId &&
+                                    msg.id !== userMessageId,
+                            ),
+                        );
+
+                        if (!overridePrompt && !retryItems && snapshot.prompt) {
+                            setPromptInputState(snapshot.prompt);
+                            writeAssistantDraft(slug, snapshot.prompt);
+                        }
                     }
                 } else {
                     lastFailedRequestRef.current = snapshot;
@@ -1709,6 +1727,7 @@ export function useFarmwellAssistant(
             const scope = scopeKeyRef.current;
             lastFailedRequestRef.current = null;
             setCanRetry(false);
+            historyRequestSeqRef.current += 1;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
             setFollowUpSuggestionsSync([]);
@@ -1764,7 +1783,7 @@ export function useFarmwellAssistant(
                     );
 
                     if (scope === scopeKeyRef.current) {
-                        void loadHistory(conversationId, true, {
+                        await loadHistory(conversationId, false, {
                             silent: true,
                             forceScroll: false,
                         });

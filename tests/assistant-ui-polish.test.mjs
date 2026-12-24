@@ -14,8 +14,10 @@ import {
     isDateField,
     isNumericField,
     isViewportNearBottom,
+    readAssistantDraft,
     summarizeToolCalls,
     validateApprovalEditField,
+    writeAssistantDraft,
 } from '../resources/js/lib/assistantUi.ts';
 
 function depsEqual(prev, next) {
@@ -644,4 +646,292 @@ test('AssistantComposer, AssistantMessageList, and AssistantApprovalCard render 
     );
     assert.match(declinedCardHtml, /Use Feed category instead/);
     assert.match(declinedCardHtml, /Change choice/);
+});
+
+test('readAssistantDraft and writeAssistantDraft catch SecurityError from sessionStorage getter', () => {
+    const origWindow = globalThis.window;
+    const blockedWindow = {};
+    Object.defineProperty(blockedWindow, 'sessionStorage', {
+        get() {
+            const err = new Error('Access denied');
+            err.name = 'SecurityError';
+
+            throw err;
+        },
+    });
+    globalThis.window = blockedWindow;
+
+    try {
+        assert.equal(readAssistantDraft('test-farm'), '');
+        assert.doesNotThrow(() => writeAssistantDraft('test-farm', 'draft'));
+    } finally {
+        globalThis.window = origWindow;
+    }
+});
+
+test('useFarmwellAssistant handles pre-conversation abort, awaits mid-stream Turn-1 reconciliation, and invalidates stale history reads', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    let scenario = 'pre_conv_abort';
+    let resolveStopHistory;
+    let stopHistoryResolved = false;
+    let resolveStaleHistory;
+    const sentBodies = [];
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+
+        if (url === '/test-farm/assistant/messages') {
+            if (init?.body) {
+                sentBodies.push(JSON.parse(String(init.body)));
+            }
+
+            if (scenario === 'pre_conv_abort') {
+                return await new Promise((_, reject) => {
+                    init.signal?.addEventListener('abort', () => {
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                });
+            }
+
+            if (scenario === 'mid_stream_turn1_abort') {
+                const encoder = new TextEncoder();
+                const stream = new globalThis.ReadableStream({
+                    start(controller) {
+                        controller.enqueue(
+                            encoder.encode(
+                                'data: {"type":"conversation","conversation_id":"conv-new-1"}\n\n',
+                            ),
+                        );
+                        controller.enqueue(
+                            encoder.encode(
+                                'data: {"type":"text_delta","delta":"Partial answer"}\n\n',
+                            ),
+                        );
+                        init.signal?.addEventListener('abort', () => {
+                            const err = new Error('Aborted');
+                            err.name = 'AbortError';
+                            controller.error(err);
+                        });
+                    },
+                });
+
+                return new Response(stream, {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/event-stream' },
+                });
+            }
+
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"conv-new-1"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","delta":"Follow-up ok"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        if (url === '/test-farm/assistant?conversation_id=conv-new-1') {
+            if (scenario === 'mid_stream_turn1_abort') {
+                await new Promise((resolve) => {
+                    resolveStopHistory = () => {
+                        stopHistoryResolved = true;
+                        resolve();
+                    };
+                });
+            }
+
+            if (scenario === 'stale_history_race') {
+                return await new Promise((resolve) => {
+                    resolveStaleHistory = () =>
+                        resolve(
+                            new Response(
+                                JSON.stringify({
+                                    conversations: [
+                                        {
+                                            id: 'conv-new-1',
+                                            title: 'Stale',
+                                            updated_at: null,
+                                        },
+                                    ],
+                                    activeConversationId: 'conv-new-1',
+                                    messages: [
+                                        {
+                                            id: 'stale-msg',
+                                            role: 'assistant',
+                                            content: 'STALE OVERWRITE',
+                                            attachments: [],
+                                            tool_calls: [],
+                                        },
+                                    ],
+                                    pendingApprovals: [],
+                                    followUpSuggestions: [],
+                                    starterPrompts: [],
+                                }),
+                                {
+                                    status: 200,
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                    },
+                                },
+                            ),
+                        );
+                });
+            }
+
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'conv-new-1',
+                            title: 'First turn',
+                            updated_at: null,
+                        },
+                    ],
+                    activeConversationId: 'conv-new-1',
+                    messages: [
+                        {
+                            id: 'u-1',
+                            role: 'user',
+                            content: 'Hello',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                        {
+                            id: 'a-1',
+                            role: 'assistant',
+                            content: 'Partial answer',
+                            attachments: [],
+                            tool_calls: [],
+                        },
+                    ],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            url ===
+            '/test-farm/assistant/conversations/conv-new-1/suggestions'
+        ) {
+            return new Response(JSON.stringify({ suggestions: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    try {
+        let hook = runner.render();
+
+        for (const fn of runner.effects) {
+            fn();
+        }
+
+        // 1. Pre-conversation abort removes optimistic turn and restores typed prompt.
+        hook.setPromptInput('Restore me');
+        hook = runner.render();
+        const preConvPromise = hook.sendPrompt();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        hook = runner.render();
+        hook.stopStreaming();
+        await preConvPromise;
+
+        hook = runner.render();
+        assert.equal(hook.messages.length, 0);
+        assert.equal(hook.promptInput, 'Restore me');
+        assert.equal(hook.errorMessage, null);
+        assert.equal(hook.activeConversationId, null);
+
+        // 2. Mid-stream Turn-1 abort keeps conv-new-1 and awaits reconciliation before streaming=false.
+        scenario = 'mid_stream_turn1_abort';
+        const turn1Promise = hook.sendPrompt('Hello');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        hook = runner.render();
+        assert.equal(hook.activeConversationId, 'conv-new-1');
+
+        hook.stopStreaming();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        hook = runner.render();
+        assert.equal(
+            hook.streaming,
+            true,
+            'streaming must stay true until stop reconciliation finishes',
+        );
+        assert.equal(stopHistoryResolved, false);
+
+        resolveStopHistory();
+        await turn1Promise;
+        hook = runner.render();
+        assert.equal(hook.streaming, false);
+        assert.equal(hook.activeConversationId, 'conv-new-1');
+        assert.equal(stopHistoryResolved, true);
+
+        // 3. Earlier pending loadHistory must not overwrite a new turn's messages.
+        scenario = 'stale_history_race';
+        const staleLoadPromise = hook.loadHistory('conv-new-1', false, {
+            silent: true,
+            forceScroll: false,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        scenario = 'follow_up_ok';
+        const followUpPromise = hook.sendPrompt('Next question');
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        resolveStaleHistory();
+        await Promise.all([staleLoadPromise, followUpPromise]);
+
+        hook = runner.render();
+        assert.equal(sentBodies[sentBodies.length - 1].conversation_id, 'conv-new-1');
+        assert.equal(
+            hook.messages.some((m) => m.content === 'STALE OVERWRITE'),
+            false,
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
 });

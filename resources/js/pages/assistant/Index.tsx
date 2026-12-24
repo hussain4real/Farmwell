@@ -298,9 +298,14 @@ export default function AssistantIndex({ initialConversationId }: Props) {
             return;
         }
 
-        event.preventDefault();
         dragDepthRef.current = 0;
         setIsViewportDragging(false);
+
+        if (event.defaultPrevented) {
+            return;
+        }
+
+        event.preventDefault();
 
         if (!canDropFiles) {
             return;
