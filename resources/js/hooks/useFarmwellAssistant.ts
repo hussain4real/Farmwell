@@ -2,10 +2,13 @@ import { router, usePage } from '@inertiajs/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAssistantApprovalDecisions } from '@/hooks/useAssistantApprovalDecisions';
 import {
+    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     clearAssistantDrafts,
     countMessageChars,
+    filterConversationsByQuery,
+    normalizeConversationTitle,
     readAssistantDraft,
     writeAssistantDraft,
 } from '@/lib/assistantUi';
@@ -88,6 +91,13 @@ export type AssistantConversation = {
     title: string | null;
     updated_at: string | null;
 };
+
+export type AssistantRenameResult = {
+    ok: boolean;
+    error?: string;
+};
+
+const CONVERSATIONS_PAGE_SIZE = 20;
 
 export const MAX_ASSISTANT_ATTACHMENTS = 4;
 export const MAX_ASSISTANT_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -206,6 +216,13 @@ function assistantConversationUrl(slug: string, conversationId: string) {
     return `/${encodeURIComponent(slug)}/assistant/conversations/${encodeURIComponent(conversationId)}`;
 }
 
+function assistantConversationsUrl(slug: string, params?: URLSearchParams) {
+    const base = `/${encodeURIComponent(slug)}/assistant/conversations`;
+    const query = params?.toString();
+
+    return query ? `${base}?${query}` : base;
+}
+
 export function useFarmwellAssistant(
     options: UseFarmwellAssistantOptions = {},
 ) {
@@ -260,17 +277,49 @@ export function useFarmwellAssistant(
     >([]);
     const [scopedTeam, setScopedTeam] =
         useState<AssistantWorkspaceOption | null>(null);
+    const [hasMoreConversations, setHasMoreConversations] = useState(false);
+    const [loadingMoreConversations, setLoadingMoreConversations] =
+        useState(false);
+    const [renamingConversationId, setRenamingConversationId] = useState<
+        string | null
+    >(null);
+    const [conversationSearchQuery, setConversationSearchQueryState] =
+        useState('');
+    const [searchResults, setSearchResults] = useState<AssistantConversation[]>(
+        [],
+    );
+    const [searchHasMore, setSearchHasMore] = useState(false);
+    const [serverSearchActive, setServerSearchActive] = useState(false);
+    const [searchingConversations, setSearchingConversations] = useState(false);
+    const [searchRevision, setSearchRevision] = useState(0);
 
     const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
         null,
     );
     const historyRequestSeqRef = useRef(0);
     const suggestionsRequestSeqRef = useRef(0);
+    const conversationsListSeqRef = useRef(0);
+    const searchAbortControllerRef = useRef<AbortController | null>(null);
+    const loadMoreAbortControllerRef = useRef<AbortController | null>(null);
+    const deletedConversationIdsRef = useRef<Set<string>>(new Set());
+    const renameSeqRef = useRef(0);
+    const renamedConversationsRef = useRef<
+        Map<string, { seq: number; title: string }>
+    >(new Map());
     const streamAbortControllerRef = useRef<AbortController | null>(null);
     const lastFailedRequestRef = useRef<FailedPromptSnapshot | null>(null);
     const optimisticPreviewUrlsRef = useRef<string[]>([]);
     const optionsRef = useRef(options);
     const pendingAttachmentsRef = useRef(pendingAttachments);
+    const conversationsRef = useRef(conversations);
+    const conversationsWorkspaceSlugRef = useRef<string | null>(null);
+    const hasMoreConversationsRef = useRef(hasMoreConversations);
+    const loadingMoreConversationsRef = useRef(loadingMoreConversations);
+    const renamingConversationIdRef = useRef(renamingConversationId);
+    const conversationSearchQueryRef = useRef(conversationSearchQuery);
+    const searchResultsRef = useRef(searchResults);
+    const searchHasMoreRef = useRef(searchHasMore);
+    const serverSearchActiveRef = useRef(serverSearchActive);
     const activeConversationIdRef = useRef(activeConversationId);
     const messagesRef = useRef(messages);
     const pendingApprovalsRef = useRef(pendingApprovals);
@@ -364,6 +413,164 @@ export function useFarmwellAssistant(
         },
         [],
     );
+
+    const setConversationsSync = useCallback(
+        (
+            next:
+                | AssistantConversation[]
+                | ((prev: AssistantConversation[]) => AssistantConversation[]),
+        ): void => {
+            const resolved =
+                typeof next === 'function'
+                    ? next(conversationsRef.current)
+                    : next;
+            conversationsRef.current = resolved;
+            setConversations(resolved);
+        },
+        [],
+    );
+
+    const setHasMoreConversationsSync = useCallback((next: boolean): void => {
+        hasMoreConversationsRef.current = next;
+        setHasMoreConversations(next);
+    }, []);
+
+    const setLoadingMoreConversationsSync = useCallback(
+        (next: boolean): void => {
+            loadingMoreConversationsRef.current = next;
+            setLoadingMoreConversations(next);
+        },
+        [],
+    );
+
+    const setRenamingConversationIdSync = useCallback(
+        (next: string | null): void => {
+            renamingConversationIdRef.current = next;
+            setRenamingConversationId(next);
+        },
+        [],
+    );
+
+    const setSearchResultsSync = useCallback(
+        (
+            next:
+                | AssistantConversation[]
+                | ((prev: AssistantConversation[]) => AssistantConversation[]),
+        ): void => {
+            const resolved =
+                typeof next === 'function'
+                    ? next(searchResultsRef.current)
+                    : next;
+            searchResultsRef.current = resolved;
+            setSearchResults(resolved);
+        },
+        [],
+    );
+
+    const setSearchHasMoreSync = useCallback((next: boolean): void => {
+        searchHasMoreRef.current = next;
+        setSearchHasMore(next);
+    }, []);
+
+    const setServerSearchActiveSync = useCallback((next: boolean): void => {
+        serverSearchActiveRef.current = next;
+        setServerSearchActive(next);
+    }, []);
+
+    const abortConversationSearch = useCallback((): void => {
+        if (searchAbortControllerRef.current) {
+            searchAbortControllerRef.current.abort();
+            searchAbortControllerRef.current = null;
+        }
+    }, []);
+
+    const cancelPendingLoadMore = useCallback((): void => {
+        if (loadMoreAbortControllerRef.current) {
+            loadMoreAbortControllerRef.current.abort();
+            loadMoreAbortControllerRef.current = null;
+        }
+
+        setLoadingMoreConversationsSync(false);
+    }, [setLoadingMoreConversationsSync]);
+
+    const refreshActiveServerSearch = useCallback((): void => {
+        abortConversationSearch();
+        cancelPendingLoadMore();
+        conversationsListSeqRef.current += 1;
+
+        if (
+            conversationSearchQueryRef.current.trim() &&
+            hasMoreConversationsRef.current
+        ) {
+            setSearchResultsSync([]);
+            setSearchHasMoreSync(false);
+            setServerSearchActiveSync(false);
+            setSearchingConversations(true);
+            setSearchRevision((prev) => prev + 1);
+        } else {
+            setSearchingConversations(false);
+        }
+    }, [
+        abortConversationSearch,
+        cancelPendingLoadMore,
+        setSearchHasMoreSync,
+        setSearchResultsSync,
+        setServerSearchActiveSync,
+    ]);
+
+    const applyPendingRenames = useCallback(
+        (
+            items: AssistantConversation[],
+            snapshotSeq: number,
+        ): AssistantConversation[] => {
+            const renamed = renamedConversationsRef.current;
+
+            if (renamed.size === 0) {
+                return items;
+            }
+
+            return items.map((conv) => {
+                const override = renamed.get(conv.id);
+
+                if (!override || override.seq <= snapshotSeq) {
+                    return conv;
+                }
+
+                return {
+                    ...conv,
+                    title: override.title,
+                };
+            });
+        },
+        [],
+    );
+
+    const resetConversationListState = useCallback((): void => {
+        abortConversationSearch();
+        cancelPendingLoadMore();
+        conversationsListSeqRef.current += 1;
+        deletedConversationIdsRef.current.clear();
+        renamedConversationsRef.current.clear();
+        conversationsWorkspaceSlugRef.current = null;
+        conversationSearchQueryRef.current = '';
+        setConversationSearchQueryState('');
+        setConversationsSync([]);
+        setHasMoreConversationsSync(false);
+        setRenamingConversationIdSync(null);
+        setSearchResultsSync([]);
+        setSearchHasMoreSync(false);
+        setServerSearchActiveSync(false);
+        setSearchingConversations(false);
+    }, [
+        abortConversationSearch,
+        cancelPendingLoadMore,
+        setConversationsSync,
+        setHasMoreConversationsSync,
+        setRenamingConversationIdSync,
+        setSearchHasMoreSync,
+        setSearchResultsSync,
+        setServerSearchActiveSync,
+    ]);
 
     const activeTeam = useMemo<AssistantWorkspaceOption | null>(() => {
         if (scopedTeam) {
@@ -487,6 +694,8 @@ export function useFarmwellAssistant(
     useEffect(() => {
         return () => {
             abortActiveStream();
+            abortConversationSearch();
+            cancelPendingLoadMore();
 
             if (copyResetTimerRef.current) {
                 clearTimeout(copyResetTimerRef.current);
@@ -500,7 +709,12 @@ export function useFarmwellAssistant(
 
             revokeOptimisticPreviewUrls();
         };
-    }, [abortActiveStream, revokeOptimisticPreviewUrls]);
+    }, [
+        abortActiveStream,
+        abortConversationSearch,
+        cancelPendingLoadMore,
+        revokeOptimisticPreviewUrls,
+    ]);
 
     const prevScopeKeyRef = useRef(assistantScopeKey);
 
@@ -519,7 +733,7 @@ export function useFarmwellAssistant(
         setCanRetry(false);
         setLoadingHistory(false);
         setLoadingSuggestions(false);
-        setConversations([]);
+        resetConversationListState();
         setActiveConversationIdSync(null);
         setMessagesSync([]);
         setPendingApprovalsSync([]);
@@ -547,6 +761,7 @@ export function useFarmwellAssistant(
         clearPendingAttachments,
         currentTeam,
         draftAuthScope,
+        resetConversationListState,
         revokeOptimisticPreviewUrls,
         setActiveConversationIdSync,
         setErrorMessageSync,
@@ -736,6 +951,7 @@ export function useFarmwellAssistant(
             const silent = loadOptions.silent === true;
             const shouldScroll = loadOptions.forceScroll ?? !silent;
             const requestSeq = ++historyRequestSeqRef.current;
+            const renameSnapshotSeq = renameSeqRef.current;
             suggestionsRequestSeqRef.current += 1;
             setLoadingSuggestions(false);
 
@@ -777,6 +993,7 @@ export function useFarmwellAssistant(
 
                 const payload = (await response.json()) as {
                     conversations: AssistantConversation[];
+                    hasMoreConversations?: boolean;
                     activeConversationId: string | null;
                     messages: AssistantMessage[];
                     pendingApprovals: PendingApprovalItem[];
@@ -790,7 +1007,36 @@ export function useFarmwellAssistant(
                 }
 
                 revokeOptimisticPreviewUrls();
-                setConversations(payload.conversations ?? []);
+                const deletedIds = deletedConversationIdsRef.current;
+                const fresh = applyPendingRenames(
+                    (payload.conversations ?? []).filter(
+                        (conv) => !deletedIds.has(conv.id),
+                    ),
+                    renameSnapshotSeq,
+                );
+                const freshIds = new Set(fresh.map((conv) => conv.id));
+                const sameWorkspaceList =
+                    conversationsWorkspaceSlugRef.current === slug;
+                const retainedOlder =
+                    sameWorkspaceList && payload.hasMoreConversations === true
+                        ? conversationsRef.current.filter(
+                              (conv) =>
+                                  !freshIds.has(conv.id) &&
+                                  !deletedIds.has(conv.id),
+                          )
+                        : [];
+
+                conversationsWorkspaceSlugRef.current = slug;
+                setConversationsSync(
+                    retainedOlder.length > 0
+                        ? [...fresh, ...retainedOlder]
+                        : fresh,
+                );
+                setHasMoreConversationsSync(
+                    retainedOlder.length > 0
+                        ? hasMoreConversationsRef.current
+                        : Boolean(payload.hasMoreConversations),
+                );
                 setActiveConversationIdSync(
                     payload.activeConversationId ?? null,
                 );
@@ -833,13 +1079,16 @@ export function useFarmwellAssistant(
             }
         },
         [
+            applyPendingRenames,
             canUseAssistant,
             isCrossWorkspaceContext,
             revokeOptimisticPreviewUrls,
             scrollDown,
             setActiveConversationIdSync,
+            setConversationsSync,
             setErrorMessageSync,
             setFollowUpSuggestionsSync,
+            setHasMoreConversationsSync,
             setMessagesSync,
             setPendingApprovalsSync,
         ],
@@ -941,6 +1190,16 @@ export function useFarmwellAssistant(
                 );
 
                 if (response.status === 404) {
+                    deletedConversationIdsRef.current.add(conversationId);
+                    renamedConversationsRef.current.delete(conversationId);
+                    refreshActiveServerSearch();
+                    setConversationsSync((prev) =>
+                        prev.filter((c) => c.id !== conversationId),
+                    );
+                    setSearchResultsSync((prev) =>
+                        prev.filter((c) => c.id !== conversationId),
+                    );
+
                     if (deletingActive) {
                         setActiveConversationIdSync(null);
                         setMessagesSync([]);
@@ -976,16 +1235,22 @@ export function useFarmwellAssistant(
                     return;
                 }
 
+                deletedConversationIdsRef.current.add(conversationId);
+                renamedConversationsRef.current.delete(conversationId);
+                refreshActiveServerSearch();
+                setConversationsSync((prev) =>
+                    prev.filter((c) => c.id !== conversationId),
+                );
+                setSearchResultsSync((prev) =>
+                    prev.filter((c) => c.id !== conversationId),
+                );
+
                 if (deletingActive) {
                     setActiveConversationIdSync(null);
                     setMessagesSync([]);
                     setPendingApprovalsSync([]);
                     setFollowUpSuggestionsSync([]);
                     await loadHistory(null, false);
-                } else {
-                    setConversations((prev) =>
-                        prev.filter((c) => c.id !== conversationId),
-                    );
                 }
             } catch {
                 setErrorMessageSync('Unable to delete this conversation.');
@@ -996,11 +1261,14 @@ export function useFarmwellAssistant(
         [
             deleting,
             loadHistory,
+            refreshActiveServerSearch,
             setActiveConversationIdSync,
+            setConversationsSync,
             setErrorMessageSync,
             setFollowUpSuggestionsSync,
             setMessagesSync,
             setPendingApprovalsSync,
+            setSearchResultsSync,
         ],
     );
 
@@ -1174,12 +1442,18 @@ export function useFarmwellAssistant(
                         typeof event.team === 'object'
                     ) {
                         const resolved = event.team as AssistantWorkspaceOption;
+                        const prevSlug = activeTeamRef.current?.slug;
                         setScopedTeam(
                             resolved.slug === currentTeam?.slug
                                 ? null
                                 : resolved,
                         );
                         activeTeamRef.current = resolved;
+
+                        if (prevSlug !== resolved.slug) {
+                            resetConversationListState();
+                        }
+
                         onWorkspaceResolved?.(resolved);
                         updateMessage(draftId, (msg) => ({
                             ...msg,
@@ -1209,7 +1483,13 @@ export function useFarmwellAssistant(
                         const convId = event.conversation_id;
                         resolvedConversationId = convId;
                         setActiveConversationIdSync(convId);
-                        setConversations((prev) => {
+
+                        if (conversationsWorkspaceSlugRef.current === null) {
+                            conversationsWorkspaceSlugRef.current =
+                                activeTeamRef.current?.slug ?? null;
+                        }
+
+                        setConversationsSync((prev) => {
                             if (prev.some((item) => item.id === convId)) {
                                 return prev;
                             }
@@ -1413,8 +1693,10 @@ export function useFarmwellAssistant(
         [
             currentTeam?.slug,
             loadHistory,
+            resetConversationListState,
             scrollDown,
             setActiveConversationIdSync,
+            setConversationsSync,
             setErrorMessageSync,
             setMessagesSync,
             setPendingApprovalsSync,
@@ -1755,7 +2037,7 @@ export function useFarmwellAssistant(
             setCanRetry(false);
             setLoadingHistory(false);
             setLoadingSuggestions(false);
-            setConversations([]);
+            resetConversationListState();
             setActiveConversationIdSync(null);
             setMessagesSync([]);
             setPendingApprovalsSync([]);
@@ -1779,6 +2061,7 @@ export function useFarmwellAssistant(
             abortActiveStream,
             currentTeam,
             loadHistory,
+            resetConversationListState,
             sendPrompt,
             setActiveConversationIdSync,
             setErrorMessageSync,
@@ -1959,6 +2242,477 @@ export function useFarmwellAssistant(
         await submitApprovalDecisions(decisions);
     }, [approveAllApprovalDecisions, loadingHistory, submitApprovalDecisions]);
 
+    const setConversationSearchQuery = useCallback(
+        (next: string): void => {
+            conversationSearchQueryRef.current = next;
+            setConversationSearchQueryState(next);
+            abortConversationSearch();
+            cancelPendingLoadMore();
+            conversationsListSeqRef.current += 1;
+            setSearchResultsSync([]);
+            setSearchHasMoreSync(false);
+            setServerSearchActiveSync(false);
+            setSearchingConversations(
+                Boolean(next.trim() && hasMoreConversationsRef.current),
+            );
+        },
+        [
+            abortConversationSearch,
+            cancelPendingLoadMore,
+            setSearchHasMoreSync,
+            setSearchResultsSync,
+            setServerSearchActiveSync,
+        ],
+    );
+
+    useEffect(() => {
+        void searchRevision;
+        const trimmed = conversationSearchQuery.trim();
+        const slug = activeTeam?.slug;
+
+        if (!trimmed || !slug || !canUseAssistant || !hasMoreConversations) {
+            abortConversationSearch();
+            serverSearchActiveRef.current = false;
+
+            return;
+        }
+
+        abortConversationSearch();
+        const requestSeq = ++conversationsListSeqRef.current;
+        const scope = scopeKeyRef.current;
+        const controller = new AbortController();
+        searchAbortControllerRef.current = controller;
+
+        const timer = setTimeout(() => {
+            if (
+                controller.signal.aborted ||
+                requestSeq !== conversationsListSeqRef.current
+            ) {
+                return;
+            }
+
+            setSearchingConversations(true);
+            void (async () => {
+                try {
+                    const renameSnapshotSeq = renameSeqRef.current;
+                    const params = new URLSearchParams({
+                        q: trimmed,
+                        limit: String(CONVERSATIONS_PAGE_SIZE),
+                    });
+                    const response = await fetch(
+                        assistantConversationsUrl(slug, params),
+                        {
+                            credentials: 'same-origin',
+                            signal: controller.signal,
+                            headers: { Accept: 'application/json' },
+                        },
+                    );
+
+                    if (
+                        requestSeq !== conversationsListSeqRef.current ||
+                        scope !== scopeKeyRef.current ||
+                        activeTeamRef.current?.slug !== slug
+                    ) {
+                        return;
+                    }
+
+                    if (!response.ok) {
+                        setServerSearchActiveSync(false);
+
+                        return;
+                    }
+
+                    const payload = (await response.json()) as {
+                        conversations?: AssistantConversation[];
+                        hasMore?: boolean;
+                    };
+
+                    if (
+                        requestSeq !== conversationsListSeqRef.current ||
+                        scope !== scopeKeyRef.current ||
+                        activeTeamRef.current?.slug !== slug
+                    ) {
+                        return;
+                    }
+
+                    const deletedIds = deletedConversationIdsRef.current;
+                    setSearchResultsSync(
+                        applyPendingRenames(
+                            (payload.conversations ?? []).filter(
+                                (conv) => !deletedIds.has(conv.id),
+                            ),
+                            renameSnapshotSeq,
+                        ),
+                    );
+                    setSearchHasMoreSync(Boolean(payload.hasMore));
+                    setServerSearchActiveSync(true);
+                } catch {
+                    if (
+                        requestSeq === conversationsListSeqRef.current &&
+                        scope === scopeKeyRef.current &&
+                        !controller.signal.aborted
+                    ) {
+                        setServerSearchActiveSync(false);
+                    }
+                } finally {
+                    if (searchAbortControllerRef.current === controller) {
+                        searchAbortControllerRef.current = null;
+                        setSearchingConversations(false);
+                    }
+                }
+            })();
+        }, 300);
+
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+
+            if (searchAbortControllerRef.current === controller) {
+                searchAbortControllerRef.current = null;
+            }
+        };
+    }, [
+        abortConversationSearch,
+        activeTeam?.slug,
+        applyPendingRenames,
+        canUseAssistant,
+        conversationSearchQuery,
+        hasMoreConversations,
+        searchRevision,
+        setSearchHasMoreSync,
+        setSearchResultsSync,
+        setServerSearchActiveSync,
+    ]);
+
+    const trimmedSearchQuery = conversationSearchQuery.trim();
+    const effectiveServerSearchActive = Boolean(
+        trimmedSearchQuery && hasMoreConversations && serverSearchActive,
+    );
+    const effectiveSearchingConversations = Boolean(
+        trimmedSearchQuery && hasMoreConversations && searchingConversations,
+    );
+    const displayedConversations = useMemo(() => {
+        if (!trimmedSearchQuery) {
+            return conversations;
+        }
+
+        if (effectiveServerSearchActive) {
+            return searchResults;
+        }
+
+        return filterConversationsByQuery(conversations, trimmedSearchQuery);
+    }, [
+        conversations,
+        effectiveServerSearchActive,
+        searchResults,
+        trimmedSearchQuery,
+    ]);
+
+    const displayedHasMore = trimmedSearchQuery
+        ? effectiveServerSearchActive
+            ? searchHasMore
+            : false
+        : hasMoreConversations;
+
+    const loadMoreConversations = useCallback(async (): Promise<void> => {
+        const slug = activeTeamRef.current?.slug;
+
+        if (!slug || !canUseAssistant || loadingMoreConversationsRef.current) {
+            return;
+        }
+
+        const query = conversationSearchQueryRef.current.trim();
+        const isSearching =
+            Boolean(query) &&
+            hasMoreConversationsRef.current &&
+            serverSearchActiveRef.current;
+        const canLoad = query
+            ? isSearching && searchHasMoreRef.current
+            : hasMoreConversationsRef.current;
+
+        if (!canLoad) {
+            return;
+        }
+
+        const offset = isSearching
+            ? searchResultsRef.current.length
+            : conversationsRef.current.length;
+        const requestSeq = ++conversationsListSeqRef.current;
+        const renameSnapshotSeq = renameSeqRef.current;
+        const scope = scopeKeyRef.current;
+        const controller = new AbortController();
+        loadMoreAbortControllerRef.current = controller;
+        setLoadingMoreConversationsSync(true);
+
+        try {
+            const params = new URLSearchParams({
+                offset: String(offset),
+                limit: String(CONVERSATIONS_PAGE_SIZE),
+            });
+
+            if (isSearching && query) {
+                params.set('q', query);
+            }
+
+            const response = await fetch(
+                assistantConversationsUrl(slug, params),
+                {
+                    credentials: 'same-origin',
+                    signal: controller.signal,
+                    headers: { Accept: 'application/json' },
+                },
+            );
+
+            if (
+                requestSeq !== conversationsListSeqRef.current ||
+                scope !== scopeKeyRef.current ||
+                activeTeamRef.current?.slug !== slug
+            ) {
+                return;
+            }
+
+            if (!response.ok) {
+                throw new Error('Failed to load more conversations.');
+            }
+
+            const payload = (await response.json()) as {
+                conversations?: AssistantConversation[];
+                hasMore?: boolean;
+            };
+
+            if (
+                requestSeq !== conversationsListSeqRef.current ||
+                scope !== scopeKeyRef.current ||
+                activeTeamRef.current?.slug !== slug
+            ) {
+                return;
+            }
+
+            const deletedIds = deletedConversationIdsRef.current;
+            const incoming = applyPendingRenames(
+                (payload.conversations ?? []).filter(
+                    (conv) => !deletedIds.has(conv.id),
+                ),
+                renameSnapshotSeq,
+            );
+
+            const appendUnique = (
+                prev: AssistantConversation[],
+            ): AssistantConversation[] => {
+                const seen = new Set(prev.map((item) => item.id));
+                const next = [...prev];
+
+                for (const item of incoming) {
+                    if (!seen.has(item.id)) {
+                        seen.add(item.id);
+                        next.push(item);
+                    }
+                }
+
+                return next;
+            };
+
+            if (isSearching) {
+                setSearchResultsSync(appendUnique);
+                setSearchHasMoreSync(Boolean(payload.hasMore));
+            } else {
+                setConversationsSync(appendUnique);
+                setHasMoreConversationsSync(Boolean(payload.hasMore));
+            }
+        } catch {
+            if (
+                requestSeq === conversationsListSeqRef.current &&
+                scope === scopeKeyRef.current &&
+                !controller.signal.aborted
+            ) {
+                setErrorMessageSync(
+                    'Unable to load more conversations right now.',
+                );
+            }
+        } finally {
+            if (loadMoreAbortControllerRef.current === controller) {
+                loadMoreAbortControllerRef.current = null;
+                setLoadingMoreConversationsSync(false);
+            }
+        }
+    }, [
+        applyPendingRenames,
+        canUseAssistant,
+        setConversationsSync,
+        setErrorMessageSync,
+        setHasMoreConversationsSync,
+        setLoadingMoreConversationsSync,
+        setSearchHasMoreSync,
+        setSearchResultsSync,
+    ]);
+
+    const renameConversation = useCallback(
+        async (
+            id: string,
+            nextTitle: string,
+        ): Promise<AssistantRenameResult> => {
+            const slug = activeTeamRef.current?.slug;
+
+            if (!slug || !id || !canUseAssistant) {
+                return { ok: false, error: 'Unable to rename right now.' };
+            }
+
+            const normalized = normalizeConversationTitle(nextTitle);
+
+            if (!normalized) {
+                return { ok: false, error: 'Enter a conversation title.' };
+            }
+
+            if (
+                countMessageChars(normalized) >
+                MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH
+            ) {
+                return {
+                    ok: false,
+                    error: `Title must be ${MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH} characters or fewer.`,
+                };
+            }
+
+            const existing =
+                conversationsRef.current.find((item) => item.id === id) ??
+                searchResultsRef.current.find((item) => item.id === id);
+
+            if (existing && (existing.title ?? '') === normalized) {
+                return { ok: true };
+            }
+
+            const scope = scopeKeyRef.current;
+            setRenamingConversationIdSync(id);
+
+            try {
+                const response = await fetch(
+                    assistantConversationUrl(slug, id),
+                    {
+                        method: 'PATCH',
+                        credentials: 'same-origin',
+                        headers: {
+                            Accept: 'application/json',
+                            'Content-Type': 'application/json',
+                            'X-XSRF-TOKEN': readXsrfToken(),
+                        },
+                        body: JSON.stringify({ title: normalized }),
+                    },
+                );
+
+                if (
+                    scope !== scopeKeyRef.current ||
+                    activeTeamRef.current?.slug !== slug
+                ) {
+                    return { ok: false };
+                }
+
+                if (response.status === 404) {
+                    deletedConversationIdsRef.current.add(id);
+                    renamedConversationsRef.current.delete(id);
+                    refreshActiveServerSearch();
+                    setConversationsSync((prev) =>
+                        prev.filter((item) => item.id !== id),
+                    );
+                    setSearchResultsSync((prev) =>
+                        prev.filter((item) => item.id !== id),
+                    );
+
+                    return {
+                        ok: false,
+                        error: 'This conversation could not be found.',
+                    };
+                }
+
+                if (!response.ok) {
+                    let message = 'Unable to rename this conversation.';
+
+                    try {
+                        const payload = (await response.json()) as {
+                            message?: string;
+                            errors?: { title?: string[] };
+                        };
+
+                        if (payload.errors?.title?.[0]) {
+                            message = payload.errors.title[0];
+                        } else if (payload.message) {
+                            message = payload.message;
+                        }
+                    } catch {
+                        // Keep default fallback error message
+                    }
+
+                    return { ok: false, error: message };
+                }
+
+                const payload = (await response.json()) as {
+                    conversation?: AssistantConversation;
+                };
+                const updatedTitle = payload.conversation?.title ?? normalized;
+                const renameSeq = ++renameSeqRef.current;
+                renamedConversationsRef.current.set(id, {
+                    seq: renameSeq,
+                    title: updatedTitle,
+                });
+                const applyTitle = (prev: AssistantConversation[]) =>
+                    prev.map((item) =>
+                        item.id === id
+                            ? {
+                                  ...item,
+                                  title: updatedTitle,
+                                  updated_at:
+                                      payload.conversation?.updated_at ??
+                                      item.updated_at,
+                              }
+                            : item,
+                    );
+
+                setConversationsSync(applyTitle);
+
+                const activeQuery = conversationSearchQueryRef.current
+                    .trim()
+                    .toLowerCase();
+
+                if (activeQuery && hasMoreConversationsRef.current) {
+                    const wasInSearchResults = searchResultsRef.current.some(
+                        (item) => item.id === id,
+                    );
+                    const nextMatches = updatedTitle
+                        .toLowerCase()
+                        .includes(activeQuery);
+
+                    if (
+                        !serverSearchActiveRef.current ||
+                        wasInSearchResults !== nextMatches
+                    ) {
+                        refreshActiveServerSearch();
+                    } else {
+                        setSearchResultsSync(applyTitle);
+                    }
+                } else {
+                    setSearchResultsSync(applyTitle);
+                }
+
+                return { ok: true };
+            } catch {
+                return {
+                    ok: false,
+                    error: 'Unable to rename this conversation.',
+                };
+            } finally {
+                if (renamingConversationIdRef.current === id) {
+                    setRenamingConversationIdSync(null);
+                }
+            }
+        },
+        [
+            canUseAssistant,
+            refreshActiveServerSearch,
+            setConversationsSync,
+            setRenamingConversationIdSync,
+            setSearchResultsSync,
+        ],
+    );
+
     return {
         currentTeam,
         activeTeam,
@@ -1973,6 +2727,14 @@ export function useFarmwellAssistant(
         errorMessage,
         canRetry,
         conversations,
+        displayedConversations,
+        hasMoreConversations,
+        displayedHasMore,
+        loadingMoreConversations,
+        renamingConversationId,
+        conversationSearchQuery,
+        setConversationSearchQuery,
+        searchingConversations: effectiveSearchingConversations,
         activeConversationId,
         messages,
         pendingApprovals,
@@ -1984,8 +2746,10 @@ export function useFarmwellAssistant(
         copiedMessageId,
         canSend,
         loadHistory,
+        loadMoreConversations,
         startNewConversation,
         selectConversation,
+        renameConversation,
         deleteConversation,
         switchWorkspaceContext,
         openActiveWorkspacePage,

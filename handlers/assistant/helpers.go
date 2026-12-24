@@ -43,6 +43,15 @@ const (
 
 	// MaxMessageLength caps prompt message length matching SendAssistantMessageRequest.
 	MaxMessageLength = 2000
+
+	// DefaultConversationsPerPage is the default page size for assistant conversation history.
+	DefaultConversationsPerPage = 20
+
+	// MaxConversationsPerPage caps client-requested conversation page sizes.
+	MaxConversationsPerPage = 50
+
+	// MaxConversationTitleLength caps custom conversation titles in runes.
+	MaxConversationTitleLength = 120
 )
 
 var (
