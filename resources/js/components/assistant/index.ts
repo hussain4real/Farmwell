@@ -1,5 +1,6 @@
 export * from './AssistantApprovalCard';
 export * from './AssistantComposer';
+export * from './AssistantConversationList';
 export * from './AssistantInlineTokens';
 export * from './AssistantInputCard';
 export * from './AssistantInputField';

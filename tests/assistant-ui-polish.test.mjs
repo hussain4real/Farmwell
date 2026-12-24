@@ -8,14 +8,19 @@ import { createServer } from 'vite';
 
 import { useAssistantApprovalDecisions } from '../resources/js/hooks/useAssistantApprovalDecisions.ts';
 import {
+    MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH,
     MAX_ASSISTANT_MESSAGE_LENGTH,
     assistantDraftAuthScope,
     buildConversationPageUrl,
     clearAssistantDrafts,
     countMessageChars,
+    filterConversationsByQuery,
+    groupConversationsByDate,
     isDateField,
+    isImeComposingKeyEvent,
     isNumericField,
     isViewportNearBottom,
+    normalizeConversationTitle,
     readAssistantDraft,
     summarizeToolCalls,
     validateApprovalEditField,
@@ -1452,4 +1457,517 @@ test('useFarmwellAssistant restores draft and attachments in resolved workspace 
         globalThis.URL.revokeObjectURL = origRevokeObjectURL;
     }
 });
+
+test('Batch 2 pure helpers group conversations by local date buckets, filter queries, normalize titles, and detect IME composition', () => {
+    assert.equal(MAX_ASSISTANT_CONVERSATION_TITLE_LENGTH, 120);
+
+    const now = new Date(2026, 11, 24, 15, 30, 0);
+    const todayEarly = new Date(2026, 11, 24, 0, 1, 0).toISOString();
+    const yesterdayLate = new Date(2026, 11, 23, 23, 59, 0).toISOString();
+    const sixDaysAgo = new Date(2026, 11, 18, 12, 0, 0).toISOString();
+    const eightDaysAgo = new Date(2026, 11, 16, 12, 0, 0).toISOString();
+
+    const groups = groupConversationsByDate(
+        [
+            { id: 'c1', title: 'Feed log', updated_at: todayEarly },
+            { id: 'c2', title: 'Budget review', updated_at: yesterdayLate },
+            { id: 'c3', title: 'Weekly summary', updated_at: sixDaysAgo },
+            { id: 'c4', title: 'Archive', updated_at: eightDaysAgo },
+            { id: 'c5', title: 'No date', updated_at: null },
+            { id: 'c6', title: 'Bad date', updated_at: 'not-a-date' },
+        ],
+        now,
+    );
+
+    assert.deepEqual(
+        groups.map((g) => ({
+            key: g.key,
+            label: g.label,
+            ids: g.items.map((i) => i.id),
+        })),
+        [
+            { key: 'today', label: 'Today', ids: ['c1'] },
+            { key: 'yesterday', label: 'Yesterday', ids: ['c2'] },
+            { key: 'last_7_days', label: 'Last 7 days', ids: ['c3'] },
+            { key: 'older', label: 'Older', ids: ['c4', 'c5', 'c6'] },
+        ],
+    );
+
+    assert.deepEqual(
+        groupConversationsByDate(
+            [{ id: 'c1', title: 'Only today', updated_at: todayEarly }],
+            now,
+        ).map((g) => g.key),
+        ['today'],
+    );
+
+    const filtered = filterConversationsByQuery(
+        [
+            { id: '1', title: 'Poultry Feed Check', updated_at: todayEarly },
+            { id: '2', title: null, updated_at: todayEarly },
+        ],
+        '  untitled ',
+    );
+    assert.deepEqual(
+        filtered.map((c) => c.id),
+        ['2'],
+    );
+
+    assert.equal(normalizeConversationTitle('  Hello\n\t  world  '), 'Hello world');
+
+    assert.equal(isImeComposingKeyEvent({ isComposing: true }), true);
+    assert.equal(
+        isImeComposingKeyEvent({ nativeEvent: { isComposing: true } }),
+        true,
+    );
+    assert.equal(isImeComposingKeyEvent({ keyCode: 229 }), true);
+    assert.equal(
+        isImeComposingKeyEvent({ nativeEvent: { keyCode: 229 } }),
+        true,
+    );
+    assert.equal(isImeComposingKeyEvent({ isComposing: false, keyCode: 13 }), false);
+});
+
+test('AssistantConversationList and AssistantMessageList render Batch 2 sidebar polish and unified branding', async () => {
+    const { AssistantConversationList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantConversationList.tsx',
+    );
+    const { AssistantMessageList } = await server.ssrLoadModule(
+        '/resources/js/components/assistant/AssistantMessageList.tsx',
+    );
+
+    const now = new Date();
+    const yesterday = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 1,
+        12,
+    ).toISOString();
+    const lastWeek = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 4,
+        12,
+    ).toISOString();
+    const older = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - 20,
+        12,
+    ).toISOString();
+
+    const baseProps = {
+        conversations: [
+            { id: 'c1', title: 'Today chat', updated_at: now.toISOString() },
+            { id: 'c2', title: 'Yesterday chat', updated_at: yesterday },
+            { id: 'c3', title: 'Recent chat', updated_at: lastWeek },
+            { id: 'c4', title: 'Old chat', updated_at: older },
+        ],
+        activeConversationId: 'c1',
+        loadingConversations: false,
+        loadingMore: false,
+        hasMore: true,
+        searching: false,
+        searchQuery: '',
+        streaming: false,
+        deleting: false,
+        renamingConversationId: null,
+        isMobileSheet: false,
+        idPrefix: 'desktop',
+        onSearchChange: () => {},
+        onSelectConversation: () => {},
+        onRenameConversation: async () => ({ ok: true }),
+        onRequestDelete: () => {},
+        onLoadMore: () => {},
+    };
+
+    const desktopHtml = renderToString(h(AssistantConversationList, baseProps));
+    assert.match(desktopHtml, /role="searchbox"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-today"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-yesterday"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-last_7_days"/);
+    assert.match(desktopHtml, /data-testid="assistant-date-group-older"/);
+    assert.match(desktopHtml, /aria-label="Rename conversation"/);
+    assert.match(desktopHtml, /aria-label="Delete conversation"/);
+    assert.match(desktopHtml, /\[@media\(hover:none\)\]:opacity-100/);
+    assert.match(desktopHtml, /\[@media\(pointer:coarse\)\]:opacity-100/);
+    assert.match(
+        desktopHtml,
+        /data-testid="assistant-load-more-conversations"/,
+    );
+
+    const mobileHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            isMobileSheet: true,
+            idPrefix: 'mobile',
+        }),
+    );
+    assert.match(mobileHtml, /size-10 opacity-100/);
+
+    const skeletonHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            loadingConversations: true,
+            hasMore: false,
+        }),
+    );
+    assert.match(skeletonHtml, /data-testid="assistant-sidebar-skeleton"/);
+
+    const emptySearchHtml = renderToString(
+        h(AssistantConversationList, {
+            ...baseProps,
+            conversations: [],
+            hasMore: false,
+            searchQuery: 'missing topic',
+        }),
+    );
+    assert.match(emptySearchHtml, /No conversations matching/);
+    assert.match(emptySearchHtml, /Clear search/);
+
+    const emptyListHtml = renderToString(
+        h(AssistantMessageList, {
+            messages: [],
+            pendingApprovals: [],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: null,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+    assert.match(emptyListHtml, /Farmwell Assistant/);
+    assert.doesNotMatch(emptyListHtml, /Workspace Copilot/);
+
+    const messageHtml = renderToString(
+        h(AssistantMessageList, {
+            messages: [
+                {
+                    id: 'a1',
+                    role: 'assistant',
+                    content: 'Hello.',
+                    attachments: [],
+                    tool_calls: [],
+                },
+            ],
+            pendingApprovals: [],
+            approvalChoices: new Map(),
+            starterPrompts: [],
+            followUpSuggestions: [],
+            loadingHistory: false,
+            loadingSuggestions: false,
+            streaming: false,
+            errorMessage: null,
+            copiedMessageId: null,
+            onSelectPrompt: () => {},
+            onCopyMessage: () => {},
+            onResolveApproval: () => {},
+            onClearApproval: () => {},
+            onSelectClarificationWorkspace: () => {},
+            onSwitchWorkspace: () => {},
+        }),
+    );
+    assert.match(messageHtml, /Farmwell Assistant/);
+    assert.doesNotMatch(messageHtml, />Farmwell AI</);
+});
+
+test('useFarmwellAssistant supports pagination merging, rename responses, local filtering, and debounced server search', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Test Owner' } },
+            currentTeam: { id: 1, name: 'Test Farm', slug: 'test-farm' },
+            currentTeamFeatures: { plan: { allowsAssistant: true } },
+            platformAccess: null,
+            platformImpersonation: null,
+        },
+    };
+    const runner = createHookRunner(() => useFarmwellAssistant(), {
+        pageValue,
+        collectEffects: true,
+    });
+
+    const origFetch = globalThis.fetch;
+    const origDocument = globalThis.document;
+    globalThis.document = { cookie: '' };
+
+    const requestedUrls = [];
+    let historyHasMore = true;
+    let historyList = [
+        { id: 'c1', title: 'Alpha feed', updated_at: '2026-12-24T12:00:00Z' },
+        { id: 'c2', title: 'Beta budget', updated_at: '2026-12-23T12:00:00Z' },
+    ];
+    let renameMode = 'ok';
+
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        requestedUrls.push(`${init?.method ?? 'GET'} ${url}`);
+
+        if (
+            url === '/test-farm/assistant' ||
+            url === '/test-farm/assistant?conversation_id=c3'
+        ) {
+            return new Response(
+                JSON.stringify({
+                    conversations: historyList,
+                    hasMoreConversations: historyHasMore,
+                    activeConversationId:
+                        url.includes('c3') ? 'c3' : 'c1',
+                    messages: [],
+                    pendingApprovals: [],
+                    followUpSuggestions: [],
+                    starterPrompts: [],
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?offset=2&limit=20') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        // Duplicate c2 should be deduplicated.
+                        {
+                            id: 'c2',
+                            title: 'Beta budget',
+                            updated_at: '2026-12-23T12:00:00Z',
+                        },
+                        {
+                            id: 'c3',
+                            title: 'Gamma harvest',
+                            updated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (url === '/test-farm/assistant/conversations?q=harvest&limit=20') {
+            return new Response(
+                JSON.stringify({
+                    conversations: [
+                        {
+                            id: 'c9',
+                            title: 'Older harvest plan',
+                            updated_at: '2026-11-01T12:00:00Z',
+                        },
+                    ],
+                    hasMore: false,
+                }),
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                },
+            );
+        }
+
+        if (
+            init?.method === 'PATCH' &&
+            url === '/test-farm/assistant/conversations/c1'
+        ) {
+            if (renameMode === 'ok') {
+                return new Response(
+                    JSON.stringify({
+                        conversation: {
+                            id: 'c1',
+                            title: 'Renamed Alpha',
+                            updated_at: '2026-12-24T12:00:00Z',
+                        },
+                    }),
+                    {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            if (renameMode === '422') {
+                return new Response(
+                    JSON.stringify({
+                        errors: { title: ['Title is too long.'] },
+                    }),
+                    {
+                        status: 422,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            return new Response(null, { status: 404 });
+        }
+
+        throw new Error(`Unexpected URL: ${init?.method ?? 'GET'} ${url}`);
+    };
+
+    try {
+        const cleanups = [];
+        const flushEffects = () => {
+            while (cleanups.length > 0) {
+                const cleanup = cleanups.pop();
+                cleanup?.();
+            }
+
+            const pending = runner.effects.splice(0);
+
+            for (const fn of pending) {
+                const maybeCleanup = fn();
+
+                if (typeof maybeCleanup === 'function') {
+                    cleanups.push(maybeCleanup);
+                }
+            }
+        };
+
+        let hook = runner.render();
+        flushEffects();
+
+        // 1. Initial load fetches page 1 with hasMoreConversations=true.
+        await hook.loadHistory();
+        hook = runner.render();
+        assert.equal(hook.conversations.length, 2);
+        assert.equal(hook.hasMoreConversations, true);
+
+        // 2. loadMoreConversations appends page 2 and deduplicates c2.
+        await hook.loadMoreConversations();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1', 'c2', 'c3'],
+        );
+        assert.equal(hook.hasMoreConversations, false);
+
+        // 3. loadHistory with hasMoreConversations=true retains loaded older page (c3).
+        await hook.loadHistory('c3');
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1', 'c2', 'c3'],
+        );
+
+        // 4. Local filtering makes zero network calls when hasMoreConversations=false.
+        const beforeLocalFilter = requestedUrls.length;
+        hook.setConversationSearchQuery('gamma');
+        hook = runner.render();
+        flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        assert.equal(requestedUrls.length, beforeLocalFilter);
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c3'],
+        );
+        assert.equal(hook.displayedHasMore, false);
+        hook.setConversationSearchQuery('');
+
+        // 5. loadHistory with hasMoreConversations=false replaces list completely (clears stale c3).
+        historyHasMore = false;
+        historyList = [
+            {
+                id: 'c1',
+                title: 'Alpha feed',
+                updated_at: '2026-12-24T12:00:00Z',
+            },
+        ];
+        await hook.loadHistory();
+        hook = runner.render();
+        assert.deepEqual(
+            hook.conversations.map((c) => c.id),
+            ['c1'],
+        );
+
+        // 6. When hasMoreConversations=true, typing a query triggers debounced server search.
+        historyHasMore = true;
+        historyList = [
+            {
+                id: 'c1',
+                title: 'Alpha feed',
+                updated_at: '2026-12-24T12:00:00Z',
+            },
+            {
+                id: 'c2',
+                title: 'Beta budget',
+                updated_at: '2026-12-23T12:00:00Z',
+            },
+        ];
+        await hook.loadHistory();
+        hook = runner.render();
+        hook.setConversationSearchQuery('harvest');
+        hook = runner.render();
+        flushEffects();
+        await new Promise((resolve) => setTimeout(resolve, 360));
+        hook = runner.render();
+        assert.ok(
+            requestedUrls.includes(
+                'GET /test-farm/assistant/conversations?q=harvest&limit=20',
+            ),
+        );
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c9'],
+        );
+
+        // Switching query clears stale 'harvest' results immediately and falls back to local filter during debounce.
+        hook.setConversationSearchQuery('alpha');
+        hook = runner.render();
+        assert.deepEqual(
+            hook.displayedConversations.map((c) => c.id),
+            ['c1'],
+        );
+        assert.equal(hook.displayedHasMore, false);
+        assert.equal(hook.searchingConversations, true);
+        hook.setConversationSearchQuery('');
+        hook = runner.render();
+        assert.equal(hook.searchingConversations, false);
+
+        // 7. renameConversation updates title on 200, surfaces 422 error, and removes on 404.
+        const okResult = await hook.renameConversation('c1', '  Renamed   Alpha ');
+        hook = runner.render();
+        assert.equal(okResult.ok, true);
+        assert.equal(
+            hook.conversations.find((c) => c.id === 'c1')?.title,
+            'Renamed Alpha',
+        );
+
+        renameMode = '422';
+        const errResult = await hook.renameConversation('c1', 'Another title');
+        assert.equal(errResult.ok, false);
+        assert.equal(errResult.error, 'Title is too long.');
+
+        renameMode = '404';
+        const missingResult = await hook.renameConversation('c1', 'Gone chat');
+        hook = runner.render();
+        assert.equal(missingResult.ok, false);
+        assert.equal(
+            hook.conversations.some((c) => c.id === 'c1'),
+            false,
+        );
+
+        while (cleanups.length > 0) {
+            cleanups.pop()?.();
+        }
+    } finally {
+        globalThis.fetch = origFetch;
+        globalThis.document = origDocument;
+    }
+});
+
 

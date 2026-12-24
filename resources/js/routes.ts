@@ -588,6 +588,10 @@ export const routes = {
             `${teamBase(team)}/assistant/conversations/${seg(conversation)}/suggestions`,
         approvalsStore: (team: RouteParam, conversation: RouteParam) =>
             `${teamBase(team)}/assistant/conversations/${seg(conversation)}/approvals`,
+        conversationsIndex: (team: RouteParam, query?: QueryParams) =>
+            withQuery(`${teamBase(team)}/assistant/conversations`, query),
+        conversationsUpdate: (team: RouteParam, conversation: RouteParam) =>
+            `${teamBase(team)}/assistant/conversations/${seg(conversation)}`,
         conversationsDestroy: (team: RouteParam, conversation: RouteParam) =>
             `${teamBase(team)}/assistant/conversations/${seg(conversation)}`,
     },
