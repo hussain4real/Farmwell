@@ -120,7 +120,7 @@ export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
         approveAllPending,
         addAttachments,
         removeAttachment,
-        stashPendingAttachmentsForNavigation,
+        stashNavigationHandoff,
         copyMessageContent,
     } = useFarmwellAssistant({
         scrollToBottom,
@@ -229,6 +229,12 @@ export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
     };
 
     const handleExpandClick = (event: MouseEvent<Element>) => {
+        if (streaming) {
+            event.preventDefault();
+
+            return;
+        }
+
         if (
             !event.metaKey &&
             !event.ctrlKey &&
@@ -236,7 +242,7 @@ export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
             !event.altKey &&
             event.button === 0
         ) {
-            stashPendingAttachmentsForNavigation(expandSlug);
+            stashNavigationHandoff(expandSlug);
             onClose();
         }
     };
@@ -300,25 +306,43 @@ export function AssistantQuickDrawerBody({ onClose }: { onClose: () => void }) {
                                 aria-hidden="true"
                             />
                         </Button>
-                        <Button
-                            asChild
-                            variant="ghost"
-                            size="icon-sm"
-                            className="size-9 rounded-lg text-muted-foreground hover:text-foreground sm:size-8"
-                        >
-                            <Link
-                                href={expandHref}
+                        {streaming ? (
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled
                                 data-testid="assistant-drawer-expand"
-                                aria-label="Expand to full page"
-                                title="Expand to full page"
-                                onClick={handleExpandClick}
+                                aria-label="Expand to full page (available when response finishes)"
+                                title="Wait for the response to finish before expanding"
+                                className="size-9 rounded-lg text-muted-foreground sm:size-8"
                             >
                                 <Maximize2
                                     className="size-4"
                                     aria-hidden="true"
                                 />
-                            </Link>
-                        </Button>
+                            </Button>
+                        ) : (
+                            <Button
+                                asChild
+                                variant="ghost"
+                                size="icon-sm"
+                                className="size-9 rounded-lg text-muted-foreground hover:text-foreground sm:size-8"
+                            >
+                                <Link
+                                    href={expandHref}
+                                    data-testid="assistant-drawer-expand"
+                                    aria-label="Expand to full page"
+                                    title="Expand to full page"
+                                    onClick={handleExpandClick}
+                                >
+                                    <Maximize2
+                                        className="size-4"
+                                        aria-hidden="true"
+                                    />
+                                </Link>
+                            </Button>
+                        )}
                     </div>
                 </div>
 
