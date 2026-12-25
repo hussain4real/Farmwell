@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.laravel.com/model"
 
@@ -113,10 +115,108 @@ var (
 		"cost": true, "price": true, "plan": true, "work": true, "wait": true, "hello": true,
 		"thank": true, "thanks": true, "look": true, "looks": true, "leaves": true, "leaf": true,
 	}
+	// Generic words filtered only during explicit workspace-reference extraction so
+	// phrases like "organic farm practices" or "upcoming farm tasks" are ignored
+	// without weakening target-name scoring in wsScoreTargets.
+	wsExtractionStopWords = map[string]bool{
+		"any": true, "all": true, "some": true, "each": true, "every": true, "none": true,
+		"your": true, "our": true, "their": true, "these": true, "those": true, "not": true,
+		"never": true, "only": true, "just": true, "also": true, "modify": true, "edit": true,
+		"delete": true, "remove": true, "create": true, "manage": true, "explain": true, "improve": true,
+		"compare": true, "upcoming": true, "existing": true, "general": true, "normal": true,
+		"sample": true, "dummy": true, "example": true, "entire": true, "single": true,
+		"multiple": true, "individual": true, "specific": true, "particular": true, "different": true,
+		"similar": true, "certain": true, "various": true, "several": true, "local": true,
+		"small": true, "large": true, "average": true, "typical": true, "modern": true,
+		"commercial": true, "organic": true, "sustainable": true, "rural": true, "urban": true,
+		"nearby": true, "personal": true, "shared": true, "public": true, "private": true,
+		"default": true, "actual": true, "real": true, "live": true, "data": true, "info": true,
+		"information": true, "details": true, "settings": true, "metrics": true, "stats": true,
+		"numbers": true, "figures": true, "practices": true, "tips": true, "advice": true,
+		"guide": true, "ideas": true, "options": true, "tools": true, "equipment": true,
+		"supplies": true, "workers": true, "staff": true, "yield": true, "yields": true,
+		"costs": true, "prices": true, "profits": true, "revenue": true, "income": true,
+		"operations": true, "management": true, "production": true, "performance": true,
+		"efficiency": true, "productivity": true, "records": true, "history": true,
+	}
 	wsPrepositions = map[string]bool{
 		"on": true, "for": true, "in": true, "at": true, "about": true, "from": true, "of": true, "to": true,
 	}
+	wsHardBoundaryWords = map[string]bool{
+		// Prepositions.
+		"on": true, "for": true, "in": true, "at": true, "about": true, "from": true, "of": true,
+		"to": true, "by": true, "with": true, "without": true, "into": true, "onto": true,
+		"over": true, "under": true, "across": true, "through": true, "between": true, "among": true,
+		"around": true, "within": true, "during": true, "before": true, "after": true, "since": true,
+		"until": true, "toward": true, "towards": true, "against": true, "regarding": true,
+		"concerning": true, "per": true, "via": true, "as": true, "than": true, "like": true,
+		// Determiners, articles, quantifiers, comparatives, and pronouns.
+		"a": true, "an": true, "the": true, "my": true, "our": true, "your": true, "his": true,
+		"her": true, "its": true, "their": true, "this": true, "that": true, "these": true,
+		"those": true, "any": true, "all": true, "some": true, "every": true, "each": true,
+		"no": true, "none": true, "neither": true, "either": true, "both": true, "few": true,
+		"many": true, "several": true, "various": true, "multiple": true, "other": true,
+		"another": true, "such": true, "same": true, "own": true, "more": true, "most": true,
+		"less": true, "least": true, "i": true, "we": true, "you": true, "they": true, "he": true,
+		"she": true, "it": true, "me": true, "us": true, "him": true, "them": true, "who": true,
+		"whom": true, "whose": true, "which": true, "what": true, "whatever": true,
+		"whichever": true, "everyone": true, "anyone": true, "someone": true, "nobody": true,
+		"everybody": true, "anybody": true, "somebody": true,
+		// Clause conjunctions (excluding "and" and "&" for names like "Smith & Sons Farm"),
+		// negations, contraction fragments, fillers, and pure auxiliaries.
+		"or": true, "nor": true, "but": true, "yet": true, "so": true, "if": true, "unless": true,
+		"whether": true, "while": true, "when": true, "where": true, "why": true, "how": true,
+		"because": true, "although": true, "though": true, "not": true, "never": true, "dont": true,
+		"cant": true, "wont": true, "isnt": true, "arent": true, "doesnt": true, "didnt": true,
+		"just": true, "only": true, "also": true, "already": true, "now": true, "then": true,
+		"here": true, "there": true, "please": true, "maybe": true, "actually": true, "really": true,
+		"very": true, "too": true, "is": true, "are": true, "was": true, "were": true, "be": true,
+		"been": true, "being": true, "am": true, "do": true, "does": true, "did": true, "doing": true,
+		"done": true, "have": true, "has": true, "had": true, "having": true, "could": true,
+		"would": true, "should": true, "shall": true, "might": true, "must": true, "t": true,
+		"s": true, "d": true, "m": true, "re": true, "ve": true, "ll": true, "let": true,
+	}
+	// Modals/adverbs that also appear as common proper names or farm-name words.
+	wsNameBoundaryWords = map[string]bool{
+		"will": true, "may": true, "can": true, "even": true, "still": true,
+	}
+	// Action verbs that also appear as proper-name adjectives/nouns in farm names
+	// (e.g. "Clear Water Farm", "Open Meadow Farm", "Post Oak Farm", "Link Farm").
+	wsNameOverlappingVerbWords = map[string]bool{
+		"clear": true, "close": true, "link": true, "log": true, "open": true, "post": true,
+		"save": true, "view": true,
+	}
+	// Conversational & imperative action verbs.
+	wsVerbBoundaryWords = map[string]bool{
+		"check": true, "checking": true, "show": true, "showing": true, "open": true, "opening": true,
+		"view": true, "viewing": true, "get": true, "getting": true, "list": true, "listing": true,
+		"find": true, "finding": true, "see": true, "seeing": true, "rename": true, "renaming": true,
+		"create": true, "creating": true, "created": true, "delete": true, "deleting": true,
+		"deleted": true, "remove": true, "removing": true, "removed": true, "edit": true,
+		"editing": true, "edited": true, "update": true, "updating": true, "updated": true,
+		"modify": true, "modifying": true, "modified": true, "mutate": true, "mutating": true,
+		"alter": true, "touch": true, "adjust": true, "manage": true, "managing": true,
+		"invite": true, "setup": true, "configure": true, "build": true, "start": true, "stop": true,
+		"close": true, "archive": true, "restore": true, "export": true, "download": true,
+		"print": true, "share": true, "reset": true, "clear": true, "link": true, "connect": true,
+		"disconnect": true, "enable": true, "disable": true, "save": true, "log": true, "post": true,
+		"add": true, "adding": true, "move": true, "copy": true, "assign": true, "approve": true,
+		"reject": true, "decline": true, "deny": true, "review": true, "prepare": true,
+		"generate": true, "calculate": true, "compare": true, "summarize": true, "explain": true,
+		"describe": true, "analyze": true, "analyse": true, "inspect": true, "audit": true,
+		"verify": true, "confirm": true, "validate": true, "track": true, "monitor": true,
+		"improve": true, "optimize": true, "increase": true, "reduce": true, "record": true,
+		"recording": true, "keep": true, "leave": true, "skip": true, "avoid": true, "prevent": true,
+		"protect": true, "preserve": true, "want": true, "need": true, "prefer": true, "ask": true,
+		"asking": true, "help": true, "helping": true, "say": true, "reply": true, "respond": true,
+		"answer": true, "make": true, "take": true, "put": true, "set": true, "setting": true,
+		"use": true, "using": true, "choose": true, "pick": true, "select": true, "visit": true,
+		"go": true, "come": true, "stay": true, "switch": true, "change": true, "changing": true,
+		"tell": true, "give": true, "send": true, "owns": true, "owned": true, "include": true,
+		"includes": true, "contain": true, "contains": true, "affect": true, "affects": true,
+	}
 	wsLeadingWords = map[string]bool{
+		"and": true, "&": true,
 		"on": true, "for": true, "in": true, "at": true, "about": true, "from": true, "of": true,
 		"to": true, "by": true, "with": true, "check": true, "show": true, "open": true, "view": true,
 		"get": true, "list": true, "find": true, "see": true, "rename": true, "create": true,
@@ -304,7 +404,7 @@ func ResolveWorkspaceFromCandidates(ctx context.Context, user *models.User, cand
 
 	normalized := wsNormalize(trimmed)
 	tokens := wsTokenize(normalized)
-	winners := wsTopScoringTeams(ctx, candidates, user, normalized, tokens, trimmed, true, true)
+	winners := wsTopScoringTeams(ctx, candidates, user, normalized, tokens, trimmed, true, false, true)
 	if len(winners) == 1 {
 		chosen := winners[0].team
 		return &chosen
@@ -651,13 +751,14 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 	}
 
 	explicitRef := message
+	ignoredGenericRef := false
 	if !explicitSwitch {
-		explicitRef = wsExtractExplicitRef(message)
+		explicitRef, ignoredGenericRef = wsExtractExplicitRefInfo(message)
 	}
 	normalized := wsNormalize(message)
 	tokens := wsTokenize(normalized)
 
-	winners := wsTopScoringTeams(ctx, assistantTeams, user, normalized, tokens, explicitRef, explicitSwitch, true)
+	winners := wsTopScoringTeams(ctx, assistantTeams, user, normalized, tokens, explicitRef, explicitSwitch, ignoredGenericRef, true)
 	if len(winners) == 1 {
 		winner := winners[0]
 		status := "resolved"
@@ -689,7 +790,7 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 	}
 
 	if len(restrictedTeams) > 0 {
-		restrictedWinners := wsTopScoringTeams(ctx, restrictedTeams, user, normalized, tokens, explicitRef, explicitSwitch, false)
+		restrictedWinners := wsTopScoringTeams(ctx, restrictedTeams, user, normalized, tokens, explicitRef, explicitSwitch, ignoredGenericRef, false)
 		if len(restrictedWinners) > 0 {
 			teamCopy := restrictedWinners[0].team
 			ref := explicitRef
@@ -714,7 +815,7 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 	return WorkspaceResolution{Status: "stay", Team: currentTeam}
 }
 
-func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.User, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch, includeFarms bool) []wsScoreWinner {
+func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.User, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch, ignoredGenericRef, includeFarms bool) []wsScoreWinner {
 	bestScore := 0
 	var winners []wsScoreWinner
 	for _, team := range list {
@@ -724,7 +825,7 @@ func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.Use
 				targets = append(targets, wsTarget{label: f.Name, farmName: f.Name})
 			}
 		}
-		score, farmName := wsScoreTargets(targets, normalizedMsg, msgTokens, explicitRef, explicitSwitch)
+		score, farmName := wsScoreTargets(targets, normalizedMsg, msgTokens, explicitRef, explicitSwitch, ignoredGenericRef)
 		if score == 0 {
 			continue
 		}
@@ -738,7 +839,7 @@ func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.Use
 	return winners
 }
 
-func wsScoreTargets(targets []wsTarget, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch bool) (int, string) {
+func wsScoreTargets(targets []wsTarget, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch, ignoredGenericRef bool) (int, string) {
 	refTokens := wsTokenize(wsNormalize(explicitRef))
 	refDistinctive := wsDistinctiveTokens(refTokens)
 	var refMeaningful []string
@@ -786,7 +887,7 @@ func wsScoreTargets(targets []wsTarget, normalizedMsg string, msgTokens []string
 			score = 75
 		case len(refDistinctive) > 0 && wsAllTokensMatch(refMeaningful, targetTokens) && wsAnyTokenMatches(refDistinctive, distinctive):
 			score = 60 + genericBonus
-		case !explicitSwitch && explicitRef == "":
+		case !explicitSwitch && explicitRef == "" && !ignoredGenericRef:
 			var distinctiveMsg []string
 			for _, tok := range msgTokens {
 				if len(tok) >= 4 && !wsDomainGenericWords[tok] && !wsCommonWords[tok] {
@@ -834,6 +935,12 @@ func wsDetectAllScope(message string) string {
 }
 
 func wsExtractExplicitRef(message string) string {
+	ref, _ := wsExtractExplicitRefInfo(message)
+	return ref
+}
+
+func wsExtractExplicitRefInfo(message string) (string, bool) {
+	sawCandidate := false
 	for _, entry := range []struct {
 		pattern    *regexp.Regexp
 		possessive bool
@@ -841,42 +948,179 @@ func wsExtractExplicitRef(message string) string {
 		{wsPossessiveRefPattern, true},
 		{wsDirectRefPattern, false},
 	} {
-		matches := entry.pattern.FindStringSubmatch(message)
-		if len(matches) < 3 {
-			continue
+		allIndices := entry.pattern.FindAllStringSubmatchIndex(message, -1)
+		for _, idx := range allIndices {
+			if len(idx) < 6 || idx[2] < 0 || idx[3] < 0 || idx[4] < 0 || idx[5] < 0 {
+				continue
+			}
+			suffix := strings.TrimSpace(message[idx[4]:idx[5]])
+			if suffix == "" {
+				continue
+			}
+			sawCandidate = true
+			suffixWords := strings.Fields(suffix)
+			suffixTitleCased := len(suffixWords) > 0 && wsIsTitleCased(suffixWords[0])
+			prefix := wsCleanPrefix(message[idx[2]:idx[3]], wsStartsClause(message, idx[2]), entry.possessive, suffixTitleCased)
+			if prefix == "" {
+				continue
+			}
+			if entry.possessive {
+				return prefix + "'s " + suffix, false
+			}
+			return prefix + " " + suffix, false
 		}
-		prefix := wsCleanPrefix(matches[1])
-		if prefix == "" {
-			continue
-		}
-		suffix := strings.TrimSpace(matches[2])
-		if entry.possessive {
-			return prefix + "'s " + suffix
-		}
-		return prefix + " " + suffix
 	}
-	return ""
+	return "", sawCandidate
 }
 
-func wsCleanPrefix(raw string) string {
+func wsCleanPrefix(raw string, isMatchClauseStart, possessive, suffixTitleCased bool) string {
 	words := strings.Fields(strings.TrimSpace(raw))
-	lastPrep := -1
-	for i, w := range words {
-		if wsPrepositions[strings.ToLower(w)] {
-			lastPrep = i
+	lastBoundary := -1
+	for i := range words {
+		if wsIsClauseBoundaryWord(words, i, isMatchClauseStart, possessive, suffixTitleCased) {
+			lastBoundary = i
 		}
 	}
-	if lastPrep >= 0 {
-		words = words[lastPrep+1:]
+	start := lastBoundary + 1
+	for start < len(words) && wsIsLeadingWord(words, start, isMatchClauseStart, possessive, suffixTitleCased) {
+		start++
 	}
-	for len(words) > 0 && wsLeadingWords[strings.ToLower(words[0])] {
-		words = words[1:]
+	words = words[start:]
+	for len(words) > 0 {
+		last := strings.ToLower(words[len(words)-1])
+		if last != "&" && last != "and" {
+			break
+		}
+		words = words[:len(words)-1]
 	}
 	prefix := strings.TrimSpace(strings.Join(words, " "))
-	if prefix == "" || len(wsDistinctiveTokens(wsTokenize(wsNormalize(prefix)))) == 0 {
+	if prefix == "" || !wsHasExtractionDistinctiveToken(words, possessive, suffixTitleCased) {
 		return ""
 	}
 	return prefix
+}
+
+func wsHasExtractionDistinctiveToken(words []string, possessive, suffixTitleCased bool) bool {
+	for i, w := range words {
+		titleCased := wsIsTitleCased(w)
+		isPossessiveOwner := possessive && i == len(words)-1
+		for _, tok := range wsDistinctiveTokens(wsTokenize(wsNormalize(w))) {
+			if wsHardBoundaryWords[tok] {
+				continue
+			}
+			if wsVerbBoundaryWords[tok] {
+				if isPossessiveOwner || ((suffixTitleCased || possessive) && titleCased && wsNameOverlappingVerbWords[tok]) {
+					return true
+				}
+				continue
+			}
+			if !wsExtractionStopWords[tok] {
+				return true
+			}
+			if (suffixTitleCased || possessive) && titleCased {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func wsIsTitleCased(word string) bool {
+	if word == "" {
+		return false
+	}
+	first, size := utf8.DecodeRuneInString(word)
+	if first == utf8.RuneError || !unicode.IsUpper(first) {
+		return false
+	}
+	for _, r := range word[size:] {
+		if unicode.IsLower(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func wsStartsClause(message string, pos int) bool {
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(message[:pos])
+		if unicode.IsSpace(r) {
+			pos -= size
+			continue
+		}
+		switch r {
+		case '.', '!', '?', '\n', '\r', ':', ';', '(', '[', '{', '"', '\'', '“', '‘', ',', '—', '–', '-':
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func wsHasTitleCasedNameContinuation(words []string, i int, suffixTitleCased bool) bool {
+	if i+1 >= len(words) {
+		return suffixTitleCased
+	}
+	hasNonBoundary := false
+	for j := i + 1; j < len(words); j++ {
+		lower := strings.ToLower(words[j])
+		if lower == "&" || lower == "and" {
+			if j == len(words)-1 {
+				return false
+			}
+			continue
+		}
+		if !wsIsTitleCased(words[j]) {
+			return false
+		}
+		if !wsHardBoundaryWords[lower] && (!wsVerbBoundaryWords[lower] || wsNameOverlappingVerbWords[lower]) {
+			hasNonBoundary = true
+		}
+	}
+	return hasNonBoundary
+}
+
+func wsPreserveAsProperName(words []string, i int, lower string, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
+	if possessive && i == len(words)-1 {
+		return !wsHardBoundaryWords[lower]
+	}
+	if !wsIsTitleCased(words[i]) {
+		return false
+	}
+	isWordClauseStart := i == 0 && isMatchClauseStart
+	if !isWordClauseStart {
+		if wsNameBoundaryWords[lower] {
+			return true
+		}
+		if (suffixTitleCased || possessive) && !wsPrepositions[lower] && (!wsVerbBoundaryWords[lower] || wsNameOverlappingVerbWords[lower]) {
+			return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
+		}
+		return false
+	}
+	if wsNameBoundaryWords[lower] {
+		return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
+	}
+	if (suffixTitleCased || possessive) && !wsLeadingWords[lower] && !wsVerbBoundaryWords[lower] && !wsPrepositions[lower] && i+1 < len(words) {
+		return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
+	}
+	return false
+}
+
+func wsIsClauseBoundaryWord(words []string, i int, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
+	lower := strings.ToLower(words[i])
+	if !wsHardBoundaryWords[lower] && !wsNameBoundaryWords[lower] && !wsVerbBoundaryWords[lower] {
+		return false
+	}
+	return !wsPreserveAsProperName(words, i, lower, isMatchClauseStart, possessive, suffixTitleCased)
+}
+
+func wsIsLeadingWord(words []string, i int, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
+	lower := strings.ToLower(words[i])
+	if !wsLeadingWords[lower] {
+		return false
+	}
+	return !wsPreserveAsProperName(words, i, lower, isMatchClauseStart, possessive, suffixTitleCased)
 }
 
 func wsNormalize(value string) string {
