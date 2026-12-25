@@ -262,9 +262,19 @@ func TestWsExtractExplicitRef(t *testing.T) {
 			want:    "Will's Farm",
 		},
 		{
+			name:    "how do i improve my organic farm practices",
+			message: "How do I improve my organic farm practices?",
+			want:    "",
+		},
+		{
 			name:    "acme organic farm",
 			message: "Show expenses on Acme Organic Farm",
 			want:    "Acme Organic Farm",
+		},
+		{
+			name:    "small organic farm",
+			message: "Show expenses on Small Organic Farm",
+			want:    "Small Organic Farm",
 		},
 	}
 
@@ -280,44 +290,88 @@ func TestWsExtractExplicitRef(t *testing.T) {
 
 func TestWsScoreTargetsDoesNotConfuseExtractionStopWords(t *testing.T) {
 	tests := []struct {
-		name      string
-		target    wsTarget
-		message   string
-		wantRef   string
-		wantMatch bool
+		name        string
+		target      wsTarget
+		message     string
+		wantRef     string
+		wantIgnored bool
+		wantMatch   bool
 	}{
 		{
-			name:      "organic request does not match commercial target",
-			target:    wsTarget{label: "Acme Commercial Farm", farmName: "Acme Commercial Farm"},
-			message:   "Show expenses on Acme Organic Farm",
-			wantRef:   "Acme Organic Farm",
-			wantMatch: false,
+			name:        "organic request does not match commercial target",
+			target:      wsTarget{label: "Acme Commercial Farm", farmName: "Acme Commercial Farm"},
+			message:     "Show expenses on Acme Organic Farm",
+			wantRef:     "Acme Organic Farm",
+			wantIgnored: false,
+			wantMatch:   false,
 		},
 		{
-			name:      "commercial request matches commercial target",
-			target:    wsTarget{label: "Acme Commercial Farm", farmName: "Acme Commercial Farm"},
-			message:   "Show expenses on Acme Commercial Farm",
-			wantRef:   "Acme Commercial Farm",
-			wantMatch: true,
+			name:        "commercial request matches commercial target",
+			target:      wsTarget{label: "Acme Commercial Farm", farmName: "Acme Commercial Farm"},
+			message:     "Show expenses on Acme Commercial Farm",
+			wantRef:     "Acme Commercial Farm",
+			wantIgnored: false,
+			wantMatch:   true,
 		},
 		{
-			name:      "rural request does not match urban target",
-			target:    wsTarget{label: "Acme Urban Farm", farmName: "Acme Urban Farm"},
-			message:   "Show expenses on Acme Rural Farm",
-			wantRef:   "Acme Rural Farm",
-			wantMatch: false,
+			name:        "rural request does not match urban target",
+			target:      wsTarget{label: "Acme Urban Farm", farmName: "Acme Urban Farm"},
+			message:     "Show expenses on Acme Rural Farm",
+			wantRef:     "Acme Rural Farm",
+			wantIgnored: false,
+			wantMatch:   false,
+		},
+		{
+			name:        "generic organic farm practices does not route to organic acres farm",
+			target:      wsTarget{label: "Organic Acres Farm", farmName: "Organic Acres Farm"},
+			message:     "How do I improve my organic farm practices?",
+			wantRef:     "",
+			wantIgnored: true,
+			wantMatch:   false,
+		},
+		{
+			name:        "title-cased small organic farm does not route to organic acres farm",
+			target:      wsTarget{label: "Organic Acres Farm", farmName: "Organic Acres Farm"},
+			message:     "Show expenses on Small Organic Farm",
+			wantRef:     "Small Organic Farm",
+			wantIgnored: false,
+			wantMatch:   false,
+		},
+		{
+			name:        "lowercase small organic farm ignored without routing to organic acres farm",
+			target:      wsTarget{label: "Organic Acres Farm", farmName: "Organic Acres Farm"},
+			message:     "Show expenses on small organic farm",
+			wantRef:     "",
+			wantIgnored: true,
+			wantMatch:   false,
+		},
+		{
+			name:        "partial fallback still works when no generic phrase was ignored",
+			target:      wsTarget{label: "Organic Acres Farm", farmName: "Organic Acres Farm"},
+			message:     "How is Acres doing?",
+			wantRef:     "",
+			wantIgnored: false,
+			wantMatch:   true,
+		},
+		{
+			name:        "strong distinctive match still works after ignored generic phrase",
+			target:      wsTarget{label: "Greenfield Farm", farmName: "Greenfield Farm"},
+			message:     "Do not modify my farm data, just check Greenfield",
+			wantRef:     "",
+			wantIgnored: true,
+			wantMatch:   true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			explicitRef := wsExtractExplicitRef(tc.message)
-			if explicitRef != tc.wantRef {
-				t.Fatalf("wsExtractExplicitRef(%q) = %q, want %q", tc.message, explicitRef, tc.wantRef)
+			explicitRef, ignoredGeneric := wsExtractExplicitRefInfo(tc.message)
+			if explicitRef != tc.wantRef || ignoredGeneric != tc.wantIgnored {
+				t.Fatalf("wsExtractExplicitRefInfo(%q) = (%q, %v), want (%q, %v)", tc.message, explicitRef, ignoredGeneric, tc.wantRef, tc.wantIgnored)
 			}
 			normalized := wsNormalize(tc.message)
 			tokens := wsTokenize(normalized)
-			score, _ := wsScoreTargets([]wsTarget{tc.target}, normalized, tokens, explicitRef, false)
+			score, _ := wsScoreTargets([]wsTarget{tc.target}, normalized, tokens, explicitRef, false, ignoredGeneric)
 			if tc.wantMatch && score == 0 {
 				t.Fatalf("wsScoreTargets(%q vs %q) = 0, want > 0", tc.message, tc.target.label)
 			}

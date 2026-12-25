@@ -1338,6 +1338,7 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 	client := assistantWANewClient(t, false)
 	owner := client.Create(factories.User)
 	team, _ := assistantWASeedWorkspace(t, client, "Alpha Farm", "alpha-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Organic Acres Farm", "organic-acres-farm", enums.WorkspacePlanInvestor, owner)
 
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
@@ -1363,6 +1364,29 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		t.Fatalf("expected SSE [DONE] sentinel for generic farm phrase, got: %s", genericRes.Body)
 	}
 
+	// Generic organic farm phrase must NOT route via partial match to Organic Acres Farm.
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Rotate crops and compost regularly."),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Show open tasks"},
+		}),
+	)
+	organicGenericRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "How do I improve my organic farm practices?",
+		}).
+		AssertOK()
+	if strings.Contains(organicGenericRes.Body, `"workspace_notice"`) ||
+		strings.Contains(organicGenericRes.Body, `"unmatched"`) ||
+		strings.Contains(organicGenericRes.Body, `"switched"`) {
+		t.Fatalf("expected generic organic farm phrase to stay in current workspace, got: %s", organicGenericRes.Body)
+	}
+	if !strings.Contains(organicGenericRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] sentinel for generic organic farm phrase, got: %s", organicGenericRes.Body)
+	}
+
 	commercialFarm := models.Farm{TeamID: team.ID, Name: "Acme Commercial Farm", FarmType: "crop", Status: "active"}
 	if err := model.Create(client.Context(), &commercialFarm); err != nil {
 		t.Fatalf("create commercial farm: %v", err)
@@ -1377,6 +1401,7 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		{message: "Check Will's Farm", reference: "Will's Farm"},
 		{message: "Show expenses on May Farm", reference: "May Farm"},
 		{message: "Show expenses on Acme Organic Farm", reference: "Acme Organic Farm"},
+		{message: "Show expenses on Small Organic Farm", reference: "Small Organic Farm"},
 	} {
 		unmatchedRes := client.ActingAs(&owner).
 			PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{

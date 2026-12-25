@@ -401,7 +401,7 @@ func ResolveWorkspaceFromCandidates(ctx context.Context, user *models.User, cand
 
 	normalized := wsNormalize(trimmed)
 	tokens := wsTokenize(normalized)
-	winners := wsTopScoringTeams(ctx, candidates, user, normalized, tokens, trimmed, true, true)
+	winners := wsTopScoringTeams(ctx, candidates, user, normalized, tokens, trimmed, true, false, true)
 	if len(winners) == 1 {
 		chosen := winners[0].team
 		return &chosen
@@ -748,13 +748,14 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 	}
 
 	explicitRef := message
+	ignoredGenericRef := false
 	if !explicitSwitch {
-		explicitRef = wsExtractExplicitRef(message)
+		explicitRef, ignoredGenericRef = wsExtractExplicitRefInfo(message)
 	}
 	normalized := wsNormalize(message)
 	tokens := wsTokenize(normalized)
 
-	winners := wsTopScoringTeams(ctx, assistantTeams, user, normalized, tokens, explicitRef, explicitSwitch, true)
+	winners := wsTopScoringTeams(ctx, assistantTeams, user, normalized, tokens, explicitRef, explicitSwitch, ignoredGenericRef, true)
 	if len(winners) == 1 {
 		winner := winners[0]
 		status := "resolved"
@@ -786,7 +787,7 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 	}
 
 	if len(restrictedTeams) > 0 {
-		restrictedWinners := wsTopScoringTeams(ctx, restrictedTeams, user, normalized, tokens, explicitRef, explicitSwitch, false)
+		restrictedWinners := wsTopScoringTeams(ctx, restrictedTeams, user, normalized, tokens, explicitRef, explicitSwitch, ignoredGenericRef, false)
 		if len(restrictedWinners) > 0 {
 			teamCopy := restrictedWinners[0].team
 			ref := explicitRef
@@ -811,7 +812,7 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 	return WorkspaceResolution{Status: "stay", Team: currentTeam}
 }
 
-func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.User, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch, includeFarms bool) []wsScoreWinner {
+func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.User, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch, ignoredGenericRef, includeFarms bool) []wsScoreWinner {
 	bestScore := 0
 	var winners []wsScoreWinner
 	for _, team := range list {
@@ -821,7 +822,7 @@ func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.Use
 				targets = append(targets, wsTarget{label: f.Name, farmName: f.Name})
 			}
 		}
-		score, farmName := wsScoreTargets(targets, normalizedMsg, msgTokens, explicitRef, explicitSwitch)
+		score, farmName := wsScoreTargets(targets, normalizedMsg, msgTokens, explicitRef, explicitSwitch, ignoredGenericRef)
 		if score == 0 {
 			continue
 		}
@@ -835,7 +836,7 @@ func wsTopScoringTeams(ctx context.Context, list []models.Team, user *models.Use
 	return winners
 }
 
-func wsScoreTargets(targets []wsTarget, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch bool) (int, string) {
+func wsScoreTargets(targets []wsTarget, normalizedMsg string, msgTokens []string, explicitRef string, explicitSwitch, ignoredGenericRef bool) (int, string) {
 	refTokens := wsTokenize(wsNormalize(explicitRef))
 	refDistinctive := wsDistinctiveTokens(refTokens)
 	var refMeaningful []string
@@ -883,7 +884,7 @@ func wsScoreTargets(targets []wsTarget, normalizedMsg string, msgTokens []string
 			score = 75
 		case len(refDistinctive) > 0 && wsAllTokensMatch(refMeaningful, targetTokens) && wsAnyTokenMatches(refDistinctive, distinctive):
 			score = 60 + genericBonus
-		case !explicitSwitch && explicitRef == "":
+		case !explicitSwitch && explicitRef == "" && !ignoredGenericRef:
 			var distinctiveMsg []string
 			for _, tok := range msgTokens {
 				if len(tok) >= 4 && !wsDomainGenericWords[tok] && !wsCommonWords[tok] {
@@ -931,6 +932,12 @@ func wsDetectAllScope(message string) string {
 }
 
 func wsExtractExplicitRef(message string) string {
+	ref, _ := wsExtractExplicitRefInfo(message)
+	return ref
+}
+
+func wsExtractExplicitRefInfo(message string) (string, bool) {
+	sawCandidate := false
 	for _, entry := range []struct {
 		pattern    *regexp.Regexp
 		possessive bool
@@ -947,6 +954,7 @@ func wsExtractExplicitRef(message string) string {
 			if suffix == "" {
 				continue
 			}
+			sawCandidate = true
 			suffixWords := strings.Fields(suffix)
 			suffixTitleCased := len(suffixWords) > 0 && wsIsTitleCased(suffixWords[0])
 			prefix := wsCleanPrefix(message[idx[2]:idx[3]], wsStartsClause(message, idx[2]), entry.possessive, suffixTitleCased)
@@ -954,12 +962,12 @@ func wsExtractExplicitRef(message string) string {
 				continue
 			}
 			if entry.possessive {
-				return prefix + "'s " + suffix
+				return prefix + "'s " + suffix, false
 			}
-			return prefix + " " + suffix
+			return prefix + " " + suffix, false
 		}
 	}
-	return ""
+	return "", sawCandidate
 }
 
 func wsCleanPrefix(raw string, isMatchClauseStart, possessive, suffixTitleCased bool) string {
@@ -983,16 +991,22 @@ func wsCleanPrefix(raw string, isMatchClauseStart, possessive, suffixTitleCased 
 		words = words[:len(words)-1]
 	}
 	prefix := strings.TrimSpace(strings.Join(words, " "))
-	if prefix == "" || !wsHasExtractionDistinctiveToken(prefix) {
+	if prefix == "" || !wsHasExtractionDistinctiveToken(words, suffixTitleCased) {
 		return ""
 	}
 	return prefix
 }
 
-func wsHasExtractionDistinctiveToken(prefix string) bool {
-	for _, tok := range wsDistinctiveTokens(wsTokenize(wsNormalize(prefix))) {
-		if !wsExtractionStopWords[tok] {
-			return true
+func wsHasExtractionDistinctiveToken(words []string, suffixTitleCased bool) bool {
+	for _, w := range words {
+		titleCased := wsIsTitleCased(w)
+		for _, tok := range wsDistinctiveTokens(wsTokenize(wsNormalize(w))) {
+			if !wsExtractionStopWords[tok] {
+				return true
+			}
+			if suffixTitleCased && titleCased && !wsHardBoundaryWords[tok] && !wsVerbBoundaryWords[tok] {
+				return true
+			}
 		}
 	}
 	return false
