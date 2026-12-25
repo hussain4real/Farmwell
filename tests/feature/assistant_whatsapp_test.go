@@ -1363,22 +1363,31 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		t.Fatalf("expected SSE [DONE] sentinel for generic farm phrase, got: %s", genericRes.Body)
 	}
 
-	// Explicit reference to an inaccessible/unknown farm must still return workspace_notice (unmatched).
-	unmatchedRes := client.ActingAs(&owner).
-		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
-			"message": "How are expenses on Nonexistent Farm?",
-		}).
-		AssertOK()
+	// Explicit references to inaccessible/unknown farms must still return workspace_notice (unmatched).
+	for _, tc := range []struct {
+		message   string
+		reference string
+	}{
+		{message: "How are expenses on Nonexistent Farm?", reference: "Nonexistent Farm"},
+		{message: "Check Will's Farm", reference: "Will's Farm"},
+		{message: "Show expenses on May Farm", reference: "May Farm"},
+	} {
+		unmatchedRes := client.ActingAs(&owner).
+			PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+				"message": tc.message,
+			}).
+			AssertOK()
 
-	var notice struct {
-		Type      string `json:"type"`
-		Status    string `json:"status"`
-		Reference string `json:"reference"`
-	}
-	if err := json.Unmarshal([]byte(unmatchedRes.Body), &notice); err != nil {
-		t.Fatalf("decode unmatched notice (%s): %v", unmatchedRes.Body, err)
-	}
-	if notice.Type != "workspace_notice" || notice.Status != "unmatched" || notice.Reference != "Nonexistent Farm" {
-		t.Fatalf("unexpected unmatched notice: %+v (body=%s)", notice, unmatchedRes.Body)
+		var notice struct {
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Reference string `json:"reference"`
+		}
+		if err := json.Unmarshal([]byte(unmatchedRes.Body), &notice); err != nil {
+			t.Fatalf("decode unmatched notice for %q (%s): %v", tc.message, unmatchedRes.Body, err)
+		}
+		if notice.Type != "workspace_notice" || notice.Status != "unmatched" || notice.Reference != tc.reference {
+			t.Fatalf("unexpected unmatched notice for %q: %+v (body=%s)", tc.message, notice, unmatchedRes.Body)
+		}
 	}
 }

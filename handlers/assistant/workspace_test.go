@@ -69,6 +69,56 @@ func TestWsExtractExplicitRef(t *testing.T) {
 			message: "Let's check yesterday's farm expenses",
 			want:    "",
 		},
+		{
+			name:    "modal will farm prices",
+			message: "Will farm prices drop next month?",
+			want:    "",
+		},
+		{
+			name:    "modal may farm workers",
+			message: "May farm workers edit expenses?",
+			want:    "",
+		},
+		{
+			name:    "modal can farm staff",
+			message: "Can farm staff see finance?",
+			want:    "",
+		},
+		{
+			name:    "how will farm expenses change",
+			message: "How will farm expenses change?",
+			want:    "",
+		},
+		{
+			name:    "we may farm catfish",
+			message: "We may farm catfish next season",
+			want:    "",
+		},
+		{
+			name:    "contraction thats farm data",
+			message: "That's farm data",
+			want:    "",
+		},
+		{
+			name:    "contraction lets farm tilapia",
+			message: "Let's farm tilapia next season",
+			want:    "",
+		},
+		{
+			name:    "all caps do not modify any farm data",
+			message: "DO NOT MODIFY ANY FARM DATA",
+			want:    "",
+		},
+		{
+			name:    "clause-start verb clear farm cache",
+			message: "Clear Farm cache",
+			want:    "",
+		},
+		{
+			name:    "clause-start verb open farm settings",
+			message: "Open Farm settings",
+			want:    "",
+		},
 
 		// True positives that must still extract accurately.
 		{
@@ -125,6 +175,91 @@ func TestWsExtractExplicitRef(t *testing.T) {
 			name:    "open multi-word workspace",
 			message: "Open Farmwell Role Testing workspace",
 			want:    "Farmwell Role Testing workspace",
+		},
+		{
+			name:    "possessive proper name will",
+			message: "Check Will's Farm",
+			want:    "Will's Farm",
+		},
+		{
+			name:    "lowercase possessive proper name will",
+			message: "check will's farm",
+			want:    "will's farm",
+		},
+		{
+			name:    "clause-start possessive will",
+			message: "Will's Farm expenses",
+			want:    "Will's Farm",
+		},
+		{
+			name:    "check full possessive name will smith",
+			message: "Check Will Smith's Farm",
+			want:    "Will Smith's Farm",
+		},
+		{
+			name:    "clause-start full possessive name will smith",
+			message: "Will Smith's Farm is over budget",
+			want:    "Will Smith's Farm",
+		},
+		{
+			name:    "show expenses on may farm",
+			message: "Show expenses on May Farm",
+			want:    "May Farm",
+		},
+		{
+			name:    "check may farm",
+			message: "Check May Farm",
+			want:    "May Farm",
+		},
+		{
+			name:    "clause-start may farm expenses",
+			message: "May Farm expenses",
+			want:    "May Farm",
+		},
+		{
+			name:    "check possessive may fish farm",
+			message: "Check May's Fish Farm",
+			want:    "May's Fish Farm",
+		},
+		{
+			name:    "clause-start may and sons farm",
+			message: "May & Sons Farm status",
+			want:    "May & Sons Farm",
+		},
+		{
+			name:    "possessive proper name can",
+			message: "Check Can's Farm",
+			want:    "Can's Farm",
+		},
+		{
+			name:    "still creek farm",
+			message: "Switch to Still Creek Farm",
+			want:    "Still Creek Farm",
+		},
+		{
+			name:    "clear water farm",
+			message: "How is Clear Water Farm?",
+			want:    "Clear Water Farm",
+		},
+		{
+			name:    "open meadow farm",
+			message: "Show Open Meadow Farm",
+			want:    "Open Meadow Farm",
+		},
+		{
+			name:    "post oak farm",
+			message: "Show expenses on Post Oak Farm",
+			want:    "Post Oak Farm",
+		},
+		{
+			name:    "link farm",
+			message: "Check Link Farm",
+			want:    "Link Farm",
+		},
+		{
+			name:    "whats wills farm status",
+			message: "What's Will's Farm status?",
+			want:    "Will's Farm",
 		},
 	}
 

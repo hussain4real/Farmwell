@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.laravel.com/model"
 
@@ -132,7 +134,7 @@ var (
 		"operations": true, "management": true, "production": true, "performance": true,
 		"efficiency": true, "productivity": true, "records": true, "history": true,
 	}
-	wsClauseBoundaryWords = map[string]bool{
+	wsHardBoundaryWords = map[string]bool{
 		// Prepositions.
 		"on": true, "for": true, "in": true, "at": true, "about": true, "from": true, "of": true,
 		"to": true, "by": true, "with": true, "without": true, "into": true, "onto": true,
@@ -140,33 +142,44 @@ var (
 		"around": true, "within": true, "during": true, "before": true, "after": true, "since": true,
 		"until": true, "toward": true, "towards": true, "against": true, "regarding": true,
 		"concerning": true, "per": true, "via": true, "as": true, "than": true, "like": true,
-		// Determiners, articles, quantifiers, pronouns.
+		// Determiners, articles, quantifiers, comparatives, and pronouns.
 		"a": true, "an": true, "the": true, "my": true, "our": true, "your": true, "his": true,
 		"her": true, "its": true, "their": true, "this": true, "that": true, "these": true,
 		"those": true, "any": true, "all": true, "some": true, "every": true, "each": true,
 		"no": true, "none": true, "neither": true, "either": true, "both": true, "few": true,
 		"many": true, "several": true, "various": true, "multiple": true, "other": true,
-		"another": true, "such": true, "same": true, "own": true, "i": true, "we": true,
-		"you": true, "they": true, "he": true, "she": true, "it": true, "me": true, "us": true,
-		"him": true, "them": true, "who": true, "whom": true, "whose": true, "which": true,
-		"what": true, "whatever": true, "whichever": true, "everyone": true, "anyone": true,
-		"someone": true, "nobody": true, "everybody": true, "anybody": true, "somebody": true,
+		"another": true, "such": true, "same": true, "own": true, "more": true, "most": true,
+		"less": true, "least": true, "i": true, "we": true, "you": true, "they": true, "he": true,
+		"she": true, "it": true, "me": true, "us": true, "him": true, "them": true, "who": true,
+		"whom": true, "whose": true, "which": true, "what": true, "whatever": true,
+		"whichever": true, "everyone": true, "anyone": true, "someone": true, "nobody": true,
+		"everybody": true, "anybody": true, "somebody": true,
 		// Clause conjunctions (excluding "and" and "&" for names like "Smith & Sons Farm"),
-		// negation, adverbs, modals/auxiliaries, and contraction fragments.
+		// negations, contraction fragments, fillers, and pure auxiliaries.
 		"or": true, "nor": true, "but": true, "yet": true, "so": true, "if": true, "unless": true,
 		"whether": true, "while": true, "when": true, "where": true, "why": true, "how": true,
 		"because": true, "although": true, "though": true, "not": true, "never": true, "dont": true,
 		"cant": true, "wont": true, "isnt": true, "arent": true, "doesnt": true, "didnt": true,
-		"just": true, "only": true, "also": true, "even": true, "still": true, "already": true,
-		"now": true, "then": true, "here": true, "there": true, "please": true, "maybe": true,
-		"actually": true, "really": true, "very": true, "too": true, "more": true, "most": true,
-		"less": true, "least": true, "is": true, "are": true, "was": true, "were": true, "be": true,
+		"just": true, "only": true, "also": true, "already": true, "now": true, "then": true,
+		"here": true, "there": true, "please": true, "maybe": true, "actually": true, "really": true,
+		"very": true, "too": true, "is": true, "are": true, "was": true, "were": true, "be": true,
 		"been": true, "being": true, "am": true, "do": true, "does": true, "did": true, "doing": true,
-		"done": true, "have": true, "has": true, "had": true, "having": true, "can": true,
-		"could": true, "will": true, "would": true, "should": true, "shall": true, "may": true,
-		"might": true, "must": true, "t": true, "s": true, "d": true, "m": true, "re": true,
-		"ve": true, "ll": true,
-		// Conversational & imperative action verbs.
+		"done": true, "have": true, "has": true, "had": true, "having": true, "could": true,
+		"would": true, "should": true, "shall": true, "might": true, "must": true, "t": true,
+		"s": true, "d": true, "m": true, "re": true, "ve": true, "ll": true, "let": true,
+	}
+	// Modals/adverbs that also appear as common proper names or farm-name words.
+	wsNameBoundaryWords = map[string]bool{
+		"will": true, "may": true, "can": true, "even": true, "still": true,
+	}
+	// Action verbs that also appear as proper-name adjectives/nouns in farm names
+	// (e.g. "Clear Water Farm", "Open Meadow Farm", "Post Oak Farm", "Link Farm").
+	wsNameOverlappingVerbWords = map[string]bool{
+		"clear": true, "close": true, "link": true, "log": true, "open": true, "post": true,
+		"save": true, "view": true,
+	}
+	// Conversational & imperative action verbs.
+	wsVerbBoundaryWords = map[string]bool{
 		"check": true, "checking": true, "show": true, "showing": true, "open": true, "opening": true,
 		"view": true, "viewing": true, "get": true, "getting": true, "list": true, "listing": true,
 		"find": true, "finding": true, "see": true, "seeing": true, "rename": true, "renaming": true,
@@ -920,16 +933,21 @@ func wsExtractExplicitRef(message string) string {
 		{wsPossessiveRefPattern, true},
 		{wsDirectRefPattern, false},
 	} {
-		allMatches := entry.pattern.FindAllStringSubmatch(message, -1)
-		for _, matches := range allMatches {
-			if len(matches) < 3 {
+		allIndices := entry.pattern.FindAllStringSubmatchIndex(message, -1)
+		for _, idx := range allIndices {
+			if len(idx) < 6 || idx[2] < 0 || idx[3] < 0 || idx[4] < 0 || idx[5] < 0 {
 				continue
 			}
-			prefix := wsCleanPrefix(matches[1])
+			suffix := strings.TrimSpace(message[idx[4]:idx[5]])
+			if suffix == "" {
+				continue
+			}
+			suffixWords := strings.Fields(suffix)
+			suffixTitleCased := len(suffixWords) > 0 && wsIsTitleCased(suffixWords[0])
+			prefix := wsCleanPrefix(message[idx[2]:idx[3]], wsStartsClause(message, idx[2]), entry.possessive, suffixTitleCased)
 			if prefix == "" {
 				continue
 			}
-			suffix := strings.TrimSpace(matches[2])
 			if entry.possessive {
 				return prefix + "'s " + suffix
 			}
@@ -939,20 +957,19 @@ func wsExtractExplicitRef(message string) string {
 	return ""
 }
 
-func wsCleanPrefix(raw string) string {
+func wsCleanPrefix(raw string, isMatchClauseStart, possessive, suffixTitleCased bool) string {
 	words := strings.Fields(strings.TrimSpace(raw))
 	lastBoundary := -1
-	for i, w := range words {
-		if wsClauseBoundaryWords[strings.ToLower(w)] {
+	for i := range words {
+		if wsIsClauseBoundaryWord(words, i, isMatchClauseStart, possessive, suffixTitleCased) {
 			lastBoundary = i
 		}
 	}
-	if lastBoundary >= 0 {
-		words = words[lastBoundary+1:]
+	start := lastBoundary + 1
+	for start < len(words) && wsIsLeadingWord(words, start, isMatchClauseStart, possessive, suffixTitleCased) {
+		start++
 	}
-	for len(words) > 0 && wsLeadingWords[strings.ToLower(words[0])] {
-		words = words[1:]
-	}
+	words = words[start:]
 	for len(words) > 0 {
 		last := strings.ToLower(words[len(words)-1])
 		if last != "&" && last != "and" {
@@ -965,6 +982,93 @@ func wsCleanPrefix(raw string) string {
 		return ""
 	}
 	return prefix
+}
+
+func wsIsTitleCased(word string) bool {
+	if word == "" {
+		return false
+	}
+	first, size := utf8.DecodeRuneInString(word)
+	if first == utf8.RuneError || !unicode.IsUpper(first) {
+		return false
+	}
+	for _, r := range word[size:] {
+		if unicode.IsLower(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func wsStartsClause(message string, pos int) bool {
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(message[:pos])
+		if unicode.IsSpace(r) {
+			pos -= size
+			continue
+		}
+		switch r {
+		case '.', '!', '?', '\n', '\r', ':', ';', '(', '[', '{', '"', '\'', '“', '‘', ',', '—', '–', '-':
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func wsHasTitleCasedNameContinuation(words []string, i int, suffixTitleCased bool) bool {
+	if i+1 < len(words) {
+		nextIdx := i + 1
+		nextLower := strings.ToLower(words[nextIdx])
+		if (nextLower == "&" || nextLower == "and") && nextIdx+1 < len(words) {
+			nextIdx++
+		}
+		return wsIsTitleCased(words[nextIdx]) && !wsHardBoundaryWords[strings.ToLower(words[nextIdx])]
+	}
+	return suffixTitleCased
+}
+
+func wsPreserveAsProperName(words []string, i int, lower string, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
+	if wsHardBoundaryWords[lower] {
+		return false
+	}
+	if possessive && i == len(words)-1 {
+		return true
+	}
+	if !wsIsTitleCased(words[i]) {
+		return false
+	}
+	isWordClauseStart := i == 0 && isMatchClauseStart
+	if wsNameBoundaryWords[lower] {
+		if !isWordClauseStart {
+			return true
+		}
+		return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
+	}
+	if wsNameOverlappingVerbWords[lower] && !isWordClauseStart {
+		return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
+	}
+	return false
+}
+
+func wsIsClauseBoundaryWord(words []string, i int, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
+	lower := strings.ToLower(words[i])
+	if wsHardBoundaryWords[lower] {
+		return true
+	}
+	if !wsNameBoundaryWords[lower] && !wsVerbBoundaryWords[lower] {
+		return false
+	}
+	return !wsPreserveAsProperName(words, i, lower, isMatchClauseStart, possessive, suffixTitleCased)
+}
+
+func wsIsLeadingWord(words []string, i int, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
+	lower := strings.ToLower(words[i])
+	if !wsLeadingWords[lower] {
+		return false
+	}
+	return !wsPreserveAsProperName(words, i, lower, isMatchClauseStart, possessive, suffixTitleCased)
 }
 
 func wsNormalize(value string) string {
