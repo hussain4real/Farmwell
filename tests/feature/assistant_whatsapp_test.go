@@ -1339,6 +1339,7 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 	owner := client.Create(factories.User)
 	team, _ := assistantWASeedWorkspace(t, client, "Alpha Farm", "alpha-farm", enums.WorkspacePlanInvestor, owner)
 	_, _ = assistantWASeedWorkspace(t, client, "Organic Acres Farm", "organic-acres-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Limits Holdings", "limits-holdings", enums.WorkspacePlanInvestor, owner)
 
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
@@ -1402,6 +1403,7 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		{message: "Show expenses on May Farm", reference: "May Farm"},
 		{message: "Show expenses on Acme Organic Farm", reference: "Acme Organic Farm"},
 		{message: "Show expenses on Small Organic Farm", reference: "Small Organic Farm"},
+		{message: "Check No Limits Farm", reference: "No Limits Farm"},
 	} {
 		unmatchedRes := client.ActingAs(&owner).
 			PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{

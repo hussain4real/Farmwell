@@ -139,6 +139,9 @@ var (
 		"operations": true, "management": true, "production": true, "performance": true,
 		"efficiency": true, "productivity": true, "records": true, "history": true,
 	}
+	wsPrepositions = map[string]bool{
+		"on": true, "for": true, "in": true, "at": true, "about": true, "from": true, "of": true, "to": true,
+	}
 	wsHardBoundaryWords = map[string]bool{
 		// Prepositions.
 		"on": true, "for": true, "in": true, "at": true, "about": true, "from": true, "of": true,
@@ -991,20 +994,30 @@ func wsCleanPrefix(raw string, isMatchClauseStart, possessive, suffixTitleCased 
 		words = words[:len(words)-1]
 	}
 	prefix := strings.TrimSpace(strings.Join(words, " "))
-	if prefix == "" || !wsHasExtractionDistinctiveToken(words, suffixTitleCased) {
+	if prefix == "" || !wsHasExtractionDistinctiveToken(words, possessive, suffixTitleCased) {
 		return ""
 	}
 	return prefix
 }
 
-func wsHasExtractionDistinctiveToken(words []string, suffixTitleCased bool) bool {
-	for _, w := range words {
+func wsHasExtractionDistinctiveToken(words []string, possessive, suffixTitleCased bool) bool {
+	for i, w := range words {
 		titleCased := wsIsTitleCased(w)
+		isPossessiveOwner := possessive && i == len(words)-1
 		for _, tok := range wsDistinctiveTokens(wsTokenize(wsNormalize(w))) {
+			if wsHardBoundaryWords[tok] {
+				continue
+			}
+			if wsVerbBoundaryWords[tok] {
+				if isPossessiveOwner || ((suffixTitleCased || possessive) && titleCased && wsNameOverlappingVerbWords[tok]) {
+					return true
+				}
+				continue
+			}
 			if !wsExtractionStopWords[tok] {
 				return true
 			}
-			if suffixTitleCased && titleCased && !wsHardBoundaryWords[tok] && !wsVerbBoundaryWords[tok] {
+			if (suffixTitleCased || possessive) && titleCased {
 				return true
 			}
 		}
@@ -1046,35 +1059,49 @@ func wsStartsClause(message string, pos int) bool {
 }
 
 func wsHasTitleCasedNameContinuation(words []string, i int, suffixTitleCased bool) bool {
-	if i+1 < len(words) {
-		nextIdx := i + 1
-		nextLower := strings.ToLower(words[nextIdx])
-		if (nextLower == "&" || nextLower == "and") && nextIdx+1 < len(words) {
-			nextIdx++
-		}
-		return wsIsTitleCased(words[nextIdx]) && !wsHardBoundaryWords[strings.ToLower(words[nextIdx])]
+	if i+1 >= len(words) {
+		return suffixTitleCased
 	}
-	return suffixTitleCased
+	hasNonBoundary := false
+	for j := i + 1; j < len(words); j++ {
+		lower := strings.ToLower(words[j])
+		if lower == "&" || lower == "and" {
+			if j == len(words)-1 {
+				return false
+			}
+			continue
+		}
+		if !wsIsTitleCased(words[j]) {
+			return false
+		}
+		if !wsHardBoundaryWords[lower] && (!wsVerbBoundaryWords[lower] || wsNameOverlappingVerbWords[lower]) {
+			hasNonBoundary = true
+		}
+	}
+	return hasNonBoundary
 }
 
 func wsPreserveAsProperName(words []string, i int, lower string, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
-	if wsHardBoundaryWords[lower] {
-		return false
-	}
 	if possessive && i == len(words)-1 {
-		return true
+		return !wsHardBoundaryWords[lower]
 	}
 	if !wsIsTitleCased(words[i]) {
 		return false
 	}
 	isWordClauseStart := i == 0 && isMatchClauseStart
-	if wsNameBoundaryWords[lower] {
-		if !isWordClauseStart {
+	if !isWordClauseStart {
+		if wsNameBoundaryWords[lower] {
 			return true
 		}
+		if (suffixTitleCased || possessive) && !wsPrepositions[lower] && (!wsVerbBoundaryWords[lower] || wsNameOverlappingVerbWords[lower]) {
+			return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
+		}
+		return false
+	}
+	if wsNameBoundaryWords[lower] {
 		return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
 	}
-	if wsNameOverlappingVerbWords[lower] && !isWordClauseStart {
+	if (suffixTitleCased || possessive) && !wsLeadingWords[lower] && !wsVerbBoundaryWords[lower] && !wsPrepositions[lower] && i+1 < len(words) {
 		return wsHasTitleCasedNameContinuation(words, i, suffixTitleCased)
 	}
 	return false
@@ -1082,10 +1109,7 @@ func wsPreserveAsProperName(words []string, i int, lower string, isMatchClauseSt
 
 func wsIsClauseBoundaryWord(words []string, i int, isMatchClauseStart, possessive, suffixTitleCased bool) bool {
 	lower := strings.ToLower(words[i])
-	if wsHardBoundaryWords[lower] {
-		return true
-	}
-	if !wsNameBoundaryWords[lower] && !wsVerbBoundaryWords[lower] {
+	if !wsHardBoundaryWords[lower] && !wsNameBoundaryWords[lower] && !wsVerbBoundaryWords[lower] {
 		return false
 	}
 	return !wsPreserveAsProperName(words, i, lower, isMatchClauseStart, possessive, suffixTitleCased)

@@ -276,6 +276,61 @@ func TestWsExtractExplicitRef(t *testing.T) {
 			message: "Show expenses on Small Organic Farm",
 			want:    "Small Organic Farm",
 		},
+		{
+			name:    "check no farm",
+			message: "Check No Farm",
+			want:    "",
+		},
+		{
+			name:    "check my farm",
+			message: "Check My Farm",
+			want:    "",
+		},
+		{
+			name:    "title-cased do not modify any farm data",
+			message: "Do Not Modify Any Farm Data",
+			want:    "",
+		},
+		{
+			name:    "check no limits farm",
+			message: "Check No Limits Farm",
+			want:    "No Limits Farm",
+		},
+		{
+			name:    "no limits farm expenses",
+			message: "No Limits Farm expenses",
+			want:    "No Limits Farm",
+		},
+		{
+			name:    "check all seasons farm",
+			message: "Check All Seasons Farm",
+			want:    "All Seasons Farm",
+		},
+		{
+			name:    "check over the hill farm",
+			message: "Check Over The Hill Farm",
+			want:    "Over The Hill Farm",
+		},
+		{
+			name:    "over the hill farm is open",
+			message: "Over The Hill Farm is open",
+			want:    "Over The Hill Farm",
+		},
+		{
+			name:    "check just right farm",
+			message: "Check Just Right Farm",
+			want:    "Just Right Farm",
+		},
+		{
+			name:    "check no limits possessive farm",
+			message: "Check No Limit's farm",
+			want:    "No Limit's farm",
+		},
+		{
+			name:    "show expenses on greenfield farm title-cased",
+			message: "Show Expenses On Greenfield Farm",
+			want:    "Greenfield Farm",
+		},
 	}
 
 	for _, tc := range tests {
@@ -360,6 +415,30 @@ func TestWsScoreTargetsDoesNotConfuseExtractionStopWords(t *testing.T) {
 			wantRef:     "",
 			wantIgnored: true,
 			wantMatch:   true,
+		},
+		{
+			name:        "no limits farm does not route to limits holdings",
+			target:      wsTarget{label: "Limits Holdings", farmName: "Limits Holdings"},
+			message:     "Check No Limits Farm",
+			wantRef:     "No Limits Farm",
+			wantIgnored: false,
+			wantMatch:   false,
+		},
+		{
+			name:        "all seasons farm does not route to seasons holdings",
+			target:      wsTarget{label: "Seasons Holdings", farmName: "Seasons Holdings"},
+			message:     "Check All Seasons Farm",
+			wantRef:     "All Seasons Farm",
+			wantIgnored: false,
+			wantMatch:   false,
+		},
+		{
+			name:        "over the hill farm does not route to hill holdings",
+			target:      wsTarget{label: "Hill Holdings", farmName: "Hill Holdings"},
+			message:     "Check Over The Hill Farm",
+			wantRef:     "Over The Hill Farm",
+			wantIgnored: false,
+			wantMatch:   false,
 		},
 	}
 
