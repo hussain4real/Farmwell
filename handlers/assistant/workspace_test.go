@@ -261,6 +261,11 @@ func TestWsExtractExplicitRef(t *testing.T) {
 			message: "What's Will's Farm status?",
 			want:    "Will's Farm",
 		},
+		{
+			name:    "acme organic farm",
+			message: "Show expenses on Acme Organic Farm",
+			want:    "Acme Organic Farm",
+		},
 	}
 
 	for _, tc := range tests {
@@ -268,6 +273,56 @@ func TestWsExtractExplicitRef(t *testing.T) {
 			got := wsExtractExplicitRef(tc.message)
 			if got != tc.want {
 				t.Fatalf("wsExtractExplicitRef(%q) = %q, want %q", tc.message, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWsScoreTargetsDoesNotConfuseExtractionStopWords(t *testing.T) {
+	tests := []struct {
+		name      string
+		target    wsTarget
+		message   string
+		wantRef   string
+		wantMatch bool
+	}{
+		{
+			name:      "organic request does not match commercial target",
+			target:    wsTarget{label: "Acme Commercial Farm", farmName: "Acme Commercial Farm"},
+			message:   "Show expenses on Acme Organic Farm",
+			wantRef:   "Acme Organic Farm",
+			wantMatch: false,
+		},
+		{
+			name:      "commercial request matches commercial target",
+			target:    wsTarget{label: "Acme Commercial Farm", farmName: "Acme Commercial Farm"},
+			message:   "Show expenses on Acme Commercial Farm",
+			wantRef:   "Acme Commercial Farm",
+			wantMatch: true,
+		},
+		{
+			name:      "rural request does not match urban target",
+			target:    wsTarget{label: "Acme Urban Farm", farmName: "Acme Urban Farm"},
+			message:   "Show expenses on Acme Rural Farm",
+			wantRef:   "Acme Rural Farm",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			explicitRef := wsExtractExplicitRef(tc.message)
+			if explicitRef != tc.wantRef {
+				t.Fatalf("wsExtractExplicitRef(%q) = %q, want %q", tc.message, explicitRef, tc.wantRef)
+			}
+			normalized := wsNormalize(tc.message)
+			tokens := wsTokenize(normalized)
+			score, _ := wsScoreTargets([]wsTarget{tc.target}, normalized, tokens, explicitRef, false)
+			if tc.wantMatch && score == 0 {
+				t.Fatalf("wsScoreTargets(%q vs %q) = 0, want > 0", tc.message, tc.target.label)
+			}
+			if !tc.wantMatch && score != 0 {
+				t.Fatalf("wsScoreTargets(%q vs %q) = %d, want 0", tc.message, tc.target.label, score)
 			}
 		})
 	}

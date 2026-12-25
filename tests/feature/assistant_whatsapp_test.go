@@ -1363,6 +1363,11 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		t.Fatalf("expected SSE [DONE] sentinel for generic farm phrase, got: %s", genericRes.Body)
 	}
 
+	commercialFarm := models.Farm{TeamID: team.ID, Name: "Acme Commercial Farm", FarmType: "crop", Status: "active"}
+	if err := model.Create(client.Context(), &commercialFarm); err != nil {
+		t.Fatalf("create commercial farm: %v", err)
+	}
+
 	// Explicit references to inaccessible/unknown farms must still return workspace_notice (unmatched).
 	for _, tc := range []struct {
 		message   string
@@ -1371,6 +1376,7 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		{message: "How are expenses on Nonexistent Farm?", reference: "Nonexistent Farm"},
 		{message: "Check Will's Farm", reference: "Will's Farm"},
 		{message: "Show expenses on May Farm", reference: "May Farm"},
+		{message: "Show expenses on Acme Organic Farm", reference: "Acme Organic Farm"},
 	} {
 		unmatchedRes := client.ActingAs(&owner).
 			PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{

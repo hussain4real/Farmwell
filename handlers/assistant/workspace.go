@@ -114,6 +114,11 @@ var (
 		"yesterday": true, "month": true, "week": true, "year": true, "money": true, "paid": true,
 		"cost": true, "price": true, "plan": true, "work": true, "wait": true, "hello": true,
 		"thank": true, "thanks": true, "look": true, "looks": true, "leaves": true, "leaf": true,
+	}
+	// Generic words filtered only during explicit workspace-reference extraction so
+	// phrases like "organic farm practices" or "upcoming farm tasks" are ignored
+	// without weakening target-name scoring in wsScoreTargets.
+	wsExtractionStopWords = map[string]bool{
 		"any": true, "all": true, "some": true, "each": true, "every": true, "none": true,
 		"your": true, "our": true, "their": true, "these": true, "those": true, "not": true,
 		"never": true, "only": true, "just": true, "also": true, "modify": true, "edit": true,
@@ -978,10 +983,19 @@ func wsCleanPrefix(raw string, isMatchClauseStart, possessive, suffixTitleCased 
 		words = words[:len(words)-1]
 	}
 	prefix := strings.TrimSpace(strings.Join(words, " "))
-	if prefix == "" || len(wsDistinctiveTokens(wsTokenize(wsNormalize(prefix)))) == 0 {
+	if prefix == "" || !wsHasExtractionDistinctiveToken(prefix) {
 		return ""
 	}
 	return prefix
+}
+
+func wsHasExtractionDistinctiveToken(prefix string) bool {
+	for _, tok := range wsDistinctiveTokens(wsTokenize(wsNormalize(prefix))) {
+		if !wsExtractionStopWords[tok] {
+			return true
+		}
+	}
+	return false
 }
 
 func wsIsTitleCased(word string) bool {
