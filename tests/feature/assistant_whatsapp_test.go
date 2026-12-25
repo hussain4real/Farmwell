@@ -1334,3 +1334,93 @@ func TestAssistantConversationsPaginationSearchAndRename(t *testing.T) {
 		AssertOK()
 }
 
+func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Alpha Farm", "alpha-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Organic Acres Farm", "organic-acres-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Limits Holdings", "limits-holdings", enums.WorkspacePlanInvestor, owner)
+
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("OK"),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Show open tasks"},
+		}),
+	)
+
+	// Generic farm phrase must NOT be intercepted as an unmatched workspace notice.
+	genericRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "For a UI display check only (do not record or modify any farm data), reply with OK.",
+		}).
+		AssertOK()
+	if strings.Contains(genericRes.Body, `"workspace_notice"`) || strings.Contains(genericRes.Body, `"unmatched"`) {
+		t.Fatalf("expected generic farm phrase to reach assistant, got: %s", genericRes.Body)
+	}
+	if !strings.Contains(genericRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] sentinel for generic farm phrase, got: %s", genericRes.Body)
+	}
+
+	// Generic organic farm phrase must NOT route via partial match to Organic Acres Farm.
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Rotate crops and compost regularly."),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Show open tasks"},
+		}),
+	)
+	organicGenericRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "How do I improve my organic farm practices?",
+		}).
+		AssertOK()
+	if strings.Contains(organicGenericRes.Body, `"workspace_notice"`) ||
+		strings.Contains(organicGenericRes.Body, `"unmatched"`) ||
+		strings.Contains(organicGenericRes.Body, `"switched"`) {
+		t.Fatalf("expected generic organic farm phrase to stay in current workspace, got: %s", organicGenericRes.Body)
+	}
+	if !strings.Contains(organicGenericRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] sentinel for generic organic farm phrase, got: %s", organicGenericRes.Body)
+	}
+
+	commercialFarm := models.Farm{TeamID: team.ID, Name: "Acme Commercial Farm", FarmType: "crop", Status: "active"}
+	if err := model.Create(client.Context(), &commercialFarm); err != nil {
+		t.Fatalf("create commercial farm: %v", err)
+	}
+
+	// Explicit references to inaccessible/unknown farms must still return workspace_notice (unmatched).
+	for _, tc := range []struct {
+		message   string
+		reference string
+	}{
+		{message: "How are expenses on Nonexistent Farm?", reference: "Nonexistent Farm"},
+		{message: "Check Will's Farm", reference: "Will's Farm"},
+		{message: "Show expenses on May Farm", reference: "May Farm"},
+		{message: "Show expenses on Acme Organic Farm", reference: "Acme Organic Farm"},
+		{message: "Show expenses on Small Organic Farm", reference: "Small Organic Farm"},
+		{message: "Check No Limits Farm", reference: "No Limits Farm"},
+	} {
+		unmatchedRes := client.ActingAs(&owner).
+			PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+				"message": tc.message,
+			}).
+			AssertOK()
+
+		var notice struct {
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Reference string `json:"reference"`
+		}
+		if err := json.Unmarshal([]byte(unmatchedRes.Body), &notice); err != nil {
+			t.Fatalf("decode unmatched notice for %q (%s): %v", tc.message, unmatchedRes.Body, err)
+		}
+		if notice.Type != "workspace_notice" || notice.Status != "unmatched" || notice.Reference != tc.reference {
+			t.Fatalf("unexpected unmatched notice for %q: %+v (body=%s)", tc.message, notice, unmatchedRes.Body)
+		}
+	}
+}
