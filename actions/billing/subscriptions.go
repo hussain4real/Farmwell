@@ -1727,7 +1727,8 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			updates["paystack_plan_code"] = m.planCode
 		}
 		var updatedPeriodEnd *time.Time
-		if m.nextPayment != nil && m.nextPayment.After(now) &&
+		if enums.SubscriptionStatus(lockedSub.Status) == enums.SubscriptionStatusActive &&
+			m.nextPayment != nil && m.nextPayment.After(now) &&
 			(lockedSub.CurrentPeriodEnd == nil || m.nextPayment.After(lockedSub.CurrentPeriodEnd.UTC())) {
 			np := m.nextPayment.UTC()
 			updates["current_period_end"] = np
@@ -1836,12 +1837,7 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 	}
 
 	updates := db.Values{}
-	lockedStatus := enums.SubscriptionStatus(locked.Status)
-	canActivate := lockedStatus == enums.SubscriptionStatusActive || lockedStatus == enums.SubscriptionStatusPastDue
-	if canActivate {
-		updates["status"] = enums.SubscriptionStatusActive.String()
-		updates["canceled_at"] = nil
-	}
+	isActive := enums.SubscriptionStatus(locked.Status) == enums.SubscriptionStatusActive
 	if subCode != "" {
 		updates["paystack_subscription_code"] = subCode
 	}
@@ -1854,8 +1850,9 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 	if planCode != "" {
 		updates["paystack_plan_code"] = planCode
 	}
-	if canActivate && nextPayment != nil && nextPayment.After(now) {
-		updates["current_period_end"] = *nextPayment
+	if isActive && nextPayment != nil && nextPayment.After(now) &&
+		(locked.CurrentPeriodEnd == nil || nextPayment.After(locked.CurrentPeriodEnd.UTC())) {
+		updates["current_period_end"] = nextPayment.UTC()
 	}
 	if len(updates) == 0 {
 		return webhookHandleResult{markProcessed: true}, nil

@@ -4040,6 +4040,136 @@ func TestBillingCancelLocallyExpiredPastDueSubscriptionDisablesRemotely(t *testi
 	}
 }
 
+func TestBillingDelayedSubscriptionCreatePreservesPastDueStatus(t *testing.T) {
+	client := billingNewClient(t, nil)
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+	oldStart := now.Add(-32 * 24 * time.Hour)
+	oldEnd := now.Add(-2 * 24 * time.Hour)
+
+	// Sub-case A: delayed subscription.create webhook arrives after invoice.payment_failed.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Past Due Create WH", "past-due-create-wh", enums.WorkspacePlanPro, owner1)
+	cust1, code1, plan1, email1 := "CUS_pd_create", "SUB_pd_create", "PLN_pro_monthly", "pd-create@farmwell.test"
+	sub1Seed := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusPastDue.String(),
+		PaystackCustomerCode:     &cust1,
+		PaystackSubscriptionCode: &code1,
+		PaystackEmailToken:       nil,
+		PaystackPlanCode:         &plan1,
+		BillingEmail:             &email1,
+		CurrentPeriodStart:       &oldStart,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub1Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_pd_create",
+			"email_token": "tok_pd_create",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_pd_create", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, now.Add(28*24*time.Hour).Format(time.RFC3339), email1))
+	sig := billingModernSignature(body, billingTestWebhookSecret, now.Unix())
+	client.WithHeader("Paystack-Signature", sig).
+		PostBody("/webhooks/paystack", "application/json", body).
+		AssertOK()
+
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1After.Status != enums.SubscriptionStatusPastDue.String() {
+		t.Fatalf("expected status to remain past_due, got %+v", sub1After)
+	}
+	if sub1After.PaystackEmailToken == nil || *sub1After.PaystackEmailToken != "tok_pd_create" {
+		t.Fatalf("expected tok_pd_create attached, got %+v", sub1After)
+	}
+	if sub1After.CurrentPeriodEnd == nil || !sub1After.CurrentPeriodEnd.UTC().Equal(oldEnd) {
+		t.Fatalf("expected current_period_end unchanged (%s), got %v", oldEnd, sub1After.CurrentPeriodEnd)
+	}
+
+	// Sub-case B: preserved subscription.create event reconciled on a past_due row preserves status and period end.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Past Due Create Sched", "past-due-create-sched", enums.WorkspacePlanPro, owner2)
+	cust2, code2, plan2, email2 := "CUS_pd_sched", "SUB_pd_sched", "PLN_pro_monthly", "pd-sched@farmwell.test"
+	sub2Seed := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusPastDue.String(),
+		PaystackCustomerCode:     &cust2,
+		PaystackSubscriptionCode: &code2,
+		PaystackEmailToken:       nil,
+		PaystackPlanCode:         &plan2,
+		BillingEmail:             &email2,
+		CurrentPeriodStart:       &oldStart,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub2Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	schedPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_pd_sched",
+			"email_token": "tok_pd_sched",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_pd_sched", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, now.Add(28*24*time.Hour).Format(time.RFC3339), email2)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "pd-sched-create-ev",
+		"event_type": "subscription.create",
+		"payload":    schedPayload,
+		"created_at": now.Add(-1 * time.Hour),
+		"updated_at": now.Add(-1 * time.Hour),
+	}); err != nil {
+		t.Fatalf("insert preserved event: %v", err)
+	}
+
+	linked, err := billingactions.ReconcilePendingSubscriptionCreates(client.Context())
+	if err != nil || linked != 1 {
+		t.Fatalf("expected ReconcilePendingSubscriptionCreates linked=1 err=nil, got linked=%d err=%v", linked, err)
+	}
+	sub2After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub2After.Status != enums.SubscriptionStatusPastDue.String() {
+		t.Fatalf("expected scheduled correlation to keep past_due, got %+v", sub2After)
+	}
+	if sub2After.PaystackEmailToken == nil || *sub2After.PaystackEmailToken != "tok_pd_sched" {
+		t.Fatalf("expected tok_pd_sched attached, got %+v", sub2After)
+	}
+	if sub2After.CurrentPeriodEnd == nil || !sub2After.CurrentPeriodEnd.UTC().Equal(oldEnd) {
+		t.Fatalf("expected current_period_end unchanged (%s), got %v", oldEnd, sub2After.CurrentPeriodEnd)
+	}
+
+	// Advancing past the 7-day grace window still expires both past_due subscriptions to Starter.
+	client.Travel(6 * 24 * time.Hour)
+	res, err := billingactions.ReconcileSubscriptions(client.Context())
+	if err != nil || res.ExpiredSubscriptions != 2 {
+		t.Fatalf("expected 2 expired subscriptions after grace window, got %+v err=%v", res, err)
+	}
+	for _, team := range []models.Team{team1, team2} {
+		ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+		if err != nil || ent.EffectivePlan != enums.WorkspacePlanStarter || ent.Status != enums.SubscriptionStatusExpired.String() {
+			t.Fatalf("team %d: expected expired Starter, got %+v err=%v", team.ID, ent, err)
+		}
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")
