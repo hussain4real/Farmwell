@@ -124,7 +124,7 @@ func assistantWASeedStarterQuotaExhausted(t *testing.T, client *laraveltest.Clie
 			TeamID:        &team.ID,
 			UserID:        &user.ID,
 			Feature:       enums.AiUsageFeatureAssistant.String(),
-			AgentClass:    "farmwell-assistant",
+			AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
 			Provider:      "gemini",
 			ModelName:     "gemini-4-hydrogen",
 			Status:        "completed",

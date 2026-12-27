@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/ai"
+	"go.laravel.com/aitest"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
@@ -23,6 +25,7 @@ import (
 
 	billingactions "app/actions/billing"
 	teamactions "app/actions/teams"
+	"app/agents"
 	"app/bootstrap"
 	"app/database/factories"
 	"app/enums"
@@ -221,26 +224,77 @@ func TestBillingStarterAssistantMonthlyQuotaAndReset(t *testing.T) {
 	owner := client.Create(factories.User)
 	team, _ := billingSeedWorkspace(t, client, "Starter AI Farm", "starter-ai-farm", enums.WorkspacePlanStarter, owner)
 
-	// Prompts 1–5 are allowed on Starter.
-	for i := range 5 {
-		ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
-		if err != nil {
-			t.Fatalf("ResolveWorkspaceEntitlement before prompt %d: %v", i+1, err)
-		}
-		if ent.StarterAIPromptsUsed != i || ent.StarterAIPromptsLimit != 5 || !ent.CanUseAssistant {
-			t.Fatalf("prompt %d: unexpected entitlement used=%d limit=%d canUse=%v", i+1, ent.StarterAIPromptsUsed, ent.StarterAIPromptsLimit, ent.CanUseAssistant)
-		}
+	// Prompt 1: execute a real web assistant turn so usage attribution matches production.
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Starter farm check looks good."),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Show open tasks"},
+		}),
+	)
 
+	sendRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "How is Starter AI Farm doing?",
+		}).
+		AssertOK()
+	if !strings.Contains(sendRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] sentinel, got: %s", sendRes.Body)
+	}
+	client.AssertDatabaseHas("ai_usage_events", db.Values{
+		"team_id":     team.ID,
+		"feature":     enums.AiUsageFeatureAssistant.String(),
+		"agent_class": "App\\Ai\\Agents\\FarmwellAssistant",
+	})
+
+	entAfterWeb, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement after web turn: %v", err)
+	}
+	if entAfterWeb.StarterAIPromptsUsed != 1 || entAfterWeb.StarterAIPromptsLimit != 5 || !entAfterWeb.CanUseAssistant {
+		t.Fatalf("expected used=1 limit=5 canUse=true after real web turn (excluding follow-ups/routing), got used=%d limit=%d canUse=%v",
+			entAfterWeb.StarterAIPromptsUsed, entAfterWeb.StarterAIPromptsLimit, entAfterWeb.CanUseAssistant)
+	}
+
+	// Prompt 2: whatsapp_assistant usage with production agent class counts toward Starter allowance too.
+	waEvt := models.AiUsageEvent{
+		InvocationID:  "billing-quota-wa-2",
+		TeamID:        &team.ID,
+		UserID:        &owner.ID,
+		Feature:       enums.AiUsageFeatureWhatsappAssistant.String(),
+		AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
+		Provider:      "gemini",
+		ModelName:     "gemini-4-hydrogen",
+		Status:        "completed",
+		PricingStatus: "unpriced",
+		OccurredAt:    date.Now(client.Context()).UTC(),
+	}
+	if err := model.Create(client.Context(), &waEvt); err != nil {
+		t.Fatalf("seed whatsapp usage event: %v", err)
+	}
+	entAfterWA, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement after whatsapp turn: %v", err)
+	}
+	if entAfterWA.StarterAIPromptsUsed != 2 || !entAfterWA.CanUseAssistant {
+		t.Fatalf("expected used=2 canUse=true after whatsapp turn, got used=%d canUse=%v", entAfterWA.StarterAIPromptsUsed, entAfterWA.CanUseAssistant)
+	}
+
+	// Prompts 3–5 fill the remaining monthly allowance using the production agent class.
+	for i := 3; i <= 5; i++ {
 		client.ActingAs(&owner).
 			GetJSON(middleware.TeamPath(team.Slug, "assistant")).
 			AssertOK()
 
 		evt := models.AiUsageEvent{
-			InvocationID:  fmt.Sprintf("billing-quota-%d", i+1),
+			InvocationID:  fmt.Sprintf("billing-quota-%d", i),
 			TeamID:        &team.ID,
 			UserID:        &owner.ID,
 			Feature:       enums.AiUsageFeatureAssistant.String(),
-			AgentClass:    "farmwell-assistant",
+			AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
 			Provider:      "gemini",
 			ModelName:     "gemini-4-hydrogen",
 			Status:        "completed",
@@ -248,7 +302,7 @@ func TestBillingStarterAssistantMonthlyQuotaAndReset(t *testing.T) {
 			OccurredAt:    date.Now(client.Context()).UTC(),
 		}
 		if err := model.Create(client.Context(), &evt); err != nil {
-			t.Fatalf("seed usage event %d: %v", i+1, err)
+			t.Fatalf("seed usage event %d: %v", i, err)
 		}
 	}
 
@@ -1769,6 +1823,240 @@ func TestBillingReconcileNonRenewingAndRecoveredSubscriptions(t *testing.T) {
 		if err != nil || ent.Status != "active" || ent.EffectivePlan != tc.plan {
 			t.Fatalf("%s: expected active %s, got %+v err=%v", tc.name, tc.plan, ent, err)
 		}
+	}
+}
+
+func TestBillingSubscriptionCreateBeforeCheckoutActivationPreservesNewSubscription(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+		lastInitRef   string
+		initTeamByRef = map[string]int64{}
+		verifyPaidAt  time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var tid int64
+			if v, ok := req.Metadata["team_id"].(float64); ok {
+				tid = int64(v)
+			}
+			mu.Lock()
+			lastInitRef = req.Reference
+			initTeamByRef[req.Reference] = tid
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/" + req.Reference,
+					"access_code":       "acc_" + req.Reference,
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			mu.Lock()
+			tid := initTeamByRef[ref]
+			paidAt := verifyPaidAt
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":           71001,
+					"status":       "success",
+					"reference":    ref,
+					"amount":       1500000,
+					"currency":     "NGN",
+					"paid_at":      paidAt.Format(time.RFC3339),
+					"plan":         "PLN_pro_monthly",
+					"customer":     map[string]any{"customer_code": "CUS_early", "email": "early-cb@farmwell.test"},
+					"subscription": map[string]any{},
+					"metadata": map[string]any{
+						"team_id":          tid,
+						"plan":             "pro",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Case 1: subscription.create arrives before checkout callback (verify omits subscription_code).
+	owner1 := client.Create(factories.User)
+	email1 := "early-cb@farmwell.test"
+	if err := model.Update(client.Context(), &owner1, db.Values{"email": email1}); err != nil {
+		t.Fatal(err)
+	}
+	owner1.Email = &email1
+	team1, _ := billingSeedWorkspace(t, client, "Early CB Farm", "early-cb-farm", enums.WorkspacePlanStarter, owner1)
+
+	client.ActingAs(&owner1).
+		Post(middleware.TeamPath(team1.Slug, "billing/trial"), url.Values{"plan": {"investor"}}).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	checkout1 := billingInertiaClient(client.ActingAs(&owner1)).
+		Post(middleware.TeamPath(team1.Slug, "billing/checkout"), url.Values{
+			"plan":     {"pro"},
+			"interval": {"monthly"},
+			"email":    {email1},
+		})
+	checkout1.AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref1 := lastInitRef
+	mu.Unlock()
+
+	tx1, err := model.Query[models.BillingTransaction]().WhereEq("reference", ref1).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx1.Metadata == nil {
+		t.Fatal("expected local checkout metadata to be recorded")
+	}
+	if prior, ok := tx1.Metadata.V["prior_subscription_code"]; !ok || prior != "" {
+		t.Fatalf("expected prior_subscription_code=\"\" in pending tx metadata, got ok=%v val=%#v", ok, prior)
+	}
+
+	// Early subscription.create attaches SUB_early via billing_email without flipping trial to active.
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_early",
+			"email_token": "tok_early",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_early", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, date.Now(client.Context()).UTC().Add(30*24*time.Hour).Format(time.RFC3339), email1)))
+
+	sub1, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1.Status != enums.SubscriptionStatusTrialing.String() {
+		t.Fatalf("expected subscription.create on trialing workspace to stay trialing, got %q", sub1.Status)
+	}
+	if sub1.PaystackSubscriptionCode == nil || *sub1.PaystackSubscriptionCode != "SUB_early" {
+		t.Fatalf("expected SUB_early attached before callback, got %+v", sub1)
+	}
+
+	mu.Lock()
+	verifyPaidAt = date.Now(client.Context()).UTC()
+	mu.Unlock()
+	client.ActingAs(&owner1).
+		Get(middleware.TeamPath(team1.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref1)).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	sub1, err = model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1.Status != enums.SubscriptionStatusActive.String() ||
+		sub1.Plan != enums.WorkspacePlanPro.String() ||
+		sub1.BillingInterval == nil || *sub1.BillingInterval != enums.BillingIntervalMonthly.String() ||
+		sub1.PaystackSubscriptionCode == nil || *sub1.PaystackSubscriptionCode != "SUB_early" ||
+		sub1.PaystackEmailToken == nil || *sub1.PaystackEmailToken != "tok_early" {
+		t.Fatalf("expected active pro/monthly preserving SUB_early:tok_early after callback, got %+v", sub1)
+	}
+
+	// Case 2: subscription.create arrives before charge.success webhook (omitting subscription_code).
+	owner2 := client.Create(factories.User)
+	email2 := "early-wh@farmwell.test"
+	if err := model.Update(client.Context(), &owner2, db.Values{"email": email2}); err != nil {
+		t.Fatal(err)
+	}
+	owner2.Email = &email2
+	team2, _ := billingSeedWorkspace(t, client, "Early WH Farm", "early-wh-farm", enums.WorkspacePlanStarter, owner2)
+
+	client.ActingAs(&owner2).
+		Post(middleware.TeamPath(team2.Slug, "billing/trial"), url.Values{"plan": {"investor"}}).
+		AssertRedirect(middleware.TeamPath(team2.Slug, "billing"))
+
+	checkout2 := billingInertiaClient(client.ActingAs(&owner2)).
+		Post(middleware.TeamPath(team2.Slug, "billing/checkout"), url.Values{
+			"plan":     {"pro"},
+			"interval": {"monthly"},
+			"email":    {email2},
+		})
+	checkout2.AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref2 := lastInitRef
+	mu.Unlock()
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_early_wh",
+			"email_token": "tok_early_wh",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_early_wh", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, date.Now(client.Context()).UTC().Add(30*24*time.Hour).Format(time.RFC3339), email2)))
+
+	sub2, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub2.Status != enums.SubscriptionStatusTrialing.String() || sub2.PaystackSubscriptionCode == nil || *sub2.PaystackSubscriptionCode != "SUB_early_wh" {
+		t.Fatalf("expected trialing with SUB_early_wh attached before charge.success, got %+v", sub2)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 71002,
+			"reference": "%s",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_early_wh", "email": "%s"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, ref2, date.Now(client.Context()).UTC().Format(time.RFC3339), email2, team2.ID)))
+
+	sub2, err = model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub2.Status != enums.SubscriptionStatusActive.String() ||
+		sub2.Plan != enums.WorkspacePlanPro.String() ||
+		sub2.BillingInterval == nil || *sub2.BillingInterval != enums.BillingIntervalMonthly.String() ||
+		sub2.PaystackSubscriptionCode == nil || *sub2.PaystackSubscriptionCode != "SUB_early_wh" ||
+		sub2.PaystackEmailToken == nil || *sub2.PaystackEmailToken != "tok_early_wh" {
+		t.Fatalf("expected active pro/monthly preserving SUB_early_wh:tok_early_wh after webhook, got %+v", sub2)
+	}
+
+	mu.Lock()
+	gotDisabled := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotDisabled) != 0 {
+		t.Fatalf("expected DisableSubscription not called for early subscription.create links, got %v", gotDisabled)
 	}
 }
 

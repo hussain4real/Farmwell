@@ -113,7 +113,24 @@ func InitializeCheckout(
 	if actorID != nil {
 		meta["user_id"] = *actorID
 	}
-	metaJSON := db.NewJSON(meta)
+	priorSubCode := ""
+	existingSub, subErr := model.Query[models.WorkspaceSubscription]().
+		WhereEq("team_id", team.ID).
+		First(ctx)
+	if subErr == nil {
+		if existingSub.PaystackSubscriptionCode != nil {
+			priorSubCode = strings.TrimSpace(*existingSub.PaystackSubscriptionCode)
+		}
+	} else if !isNotFound(subErr) {
+		return CheckoutResult{}, subErr
+	}
+
+	txMeta := make(map[string]any, len(meta)+1)
+	for k, v := range meta {
+		txMeta[k] = v
+	}
+	txMeta["prior_subscription_code"] = priorSubCode
+	txMetaJSON := db.NewJSON(txMeta)
 
 	txRecord := models.BillingTransaction{
 		TeamID:          team.ID,
@@ -124,7 +141,7 @@ func InitializeCheckout(
 		AmountMinor:     amountMinor,
 		Currency:        "NGN",
 		Status:          enums.BillingTransactionStatusPending.String(),
-		Metadata:        &metaJSON,
+		Metadata:        &txMetaJSON,
 	}
 	if err := model.Create(ctx, &txRecord); err != nil {
 		return CheckoutResult{}, err
@@ -282,7 +299,7 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			return nil
 		}
 
-		sub, prevCode, prevToken, err := activateSubscription(txCtx, team, plan, interval, verified, paidAt, txPtr != nil)
+		sub, prevCode, prevToken, err := activateSubscription(txCtx, team, plan, interval, verified, paidAt, txPtr)
 		if err != nil {
 			return err
 		}
@@ -994,7 +1011,7 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 			return nil
 		}
 
-		_, prevCode, prevToken, err := activateSubscription(txCtx, &team, plan, interval, verified, paidAt, txPtr != nil)
+		_, prevCode, prevToken, err := activateSubscription(txCtx, &team, plan, interval, verified, paidAt, txPtr)
 		if err != nil {
 			return err
 		}
@@ -1067,9 +1084,8 @@ func handleSubscriptionCreateWebhook(ctx context.Context, data map[string]any, n
 
 		updates := db.Values{}
 		lockedStatus := enums.SubscriptionStatus(locked.Status)
-		if lockedStatus != enums.SubscriptionStatusNonRenewing &&
-			lockedStatus != enums.SubscriptionStatusCanceled &&
-			lockedStatus != enums.SubscriptionStatusExpired {
+		canActivate := lockedStatus == enums.SubscriptionStatusActive || lockedStatus == enums.SubscriptionStatusPastDue
+		if canActivate {
 			updates["status"] = enums.SubscriptionStatusActive.String()
 			updates["canceled_at"] = nil
 		}
@@ -1085,7 +1101,7 @@ func handleSubscriptionCreateWebhook(ctx context.Context, data map[string]any, n
 		if planCode != "" {
 			updates["paystack_plan_code"] = planCode
 		}
-		if nextPayment != nil && nextPayment.After(now) {
+		if canActivate && nextPayment != nil && nextPayment.After(now) {
 			updates["current_period_end"] = *nextPayment
 		}
 		if len(updates) == 0 {
@@ -1320,7 +1336,7 @@ func activateSubscription(
 	interval enums.BillingInterval,
 	verified services.PaystackTransaction,
 	paidAt time.Time,
-	isNewCheckout bool,
+	localTx *models.BillingTransaction,
 ) (models.WorkspaceSubscription, string, string, error) {
 	existing, err := model.Query[models.WorkspaceSubscription]().
 		LockForUpdate().
@@ -1353,12 +1369,42 @@ func activateSubscription(
 	authCode := nullString(verified.Authorization.AuthorizationCode)
 	billingEmail := nullString(verified.Customer.Email)
 
+	isNewCheckout := localTx != nil
+	hasCheckoutPriorSub := false
+	checkoutPriorSubCode := ""
+	if localTx != nil && localTx.Metadata != nil {
+		if raw, ok := localTx.Metadata.V["prior_subscription_code"]; ok {
+			hasCheckoutPriorSub = true
+			checkoutPriorSubCode = strings.TrimSpace(anyToString(raw))
+		}
+	}
+
+	existingPlanCode := ""
+	if hasExisting && existing.PaystackPlanCode != nil {
+		existingPlanCode = strings.TrimSpace(*existing.PaystackPlanCode)
+	}
+	incomingPlanCode := ""
+	if planCode != nil {
+		incomingPlanCode = strings.TrimSpace(*planCode)
+	}
+	paystackPlanDiffers := existingPlanCode != "" && incomingPlanCode != "" && existingPlanCode != incomingPlanCode
+	paystackPlanMatches := existingPlanCode != "" && incomingPlanCode != "" && existingPlanCode == incomingPlanCode
+
+	attachedForThisCheckout := false
+	if hasExisting && subCode == nil && priorSubCode != "" && !paystackPlanDiffers {
+		if hasCheckoutPriorSub {
+			attachedForThisCheckout = priorSubCode != checkoutPriorSubCode
+		} else if paystackPlanMatches && existing.CurrentPeriodStart == nil {
+			attachedForThisCheckout = true
+		}
+	}
+
 	planChanged := false
 	priorWasEnded := false
 	if hasExisting {
 		planChanged = plan.String() != existing.Plan ||
 			existing.BillingInterval == nil || *existing.BillingInterval != intervalStr ||
-			(planCode != nil && existing.PaystackPlanCode != nil && strings.TrimSpace(*existing.PaystackPlanCode) != "" && *planCode != strings.TrimSpace(*existing.PaystackPlanCode))
+			paystackPlanDiffers
 		existingStatus := enums.SubscriptionStatus(existing.Status)
 		priorWasEnded = existingStatus == enums.SubscriptionStatusCanceled ||
 			existingStatus == enums.SubscriptionStatusNonRenewing ||
@@ -1390,7 +1436,7 @@ func activateSubscription(
 				updates["paystack_email_token"] = *emailToken
 			}
 			replacedSub = priorSubCode != "" && *subCode != priorSubCode && !priorWasEnded
-		} else if priorSubCode != "" && (planChanged || isNewCheckout || priorWasEnded) {
+		} else if priorSubCode != "" && !attachedForThisCheckout && (planChanged || isNewCheckout || priorWasEnded) {
 			updates["paystack_subscription_code"] = nil
 			updates["paystack_email_token"] = nil
 			replacedSub = (planChanged || isNewCheckout) && !priorWasEnded
@@ -1422,7 +1468,7 @@ func activateSubscription(
 			if emailToken != nil {
 				existing.PaystackEmailToken = emailToken
 			}
-		} else if priorSubCode != "" && (planChanged || isNewCheckout || priorWasEnded) {
+		} else if priorSubCode != "" && !attachedForThisCheckout && (planChanged || isNewCheckout || priorWasEnded) {
 			existing.PaystackSubscriptionCode = nil
 			existing.PaystackEmailToken = nil
 		}

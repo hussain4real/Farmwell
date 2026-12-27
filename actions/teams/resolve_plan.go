@@ -25,9 +25,6 @@ const (
 
 	// PastDueGracePeriod keeps paid access active briefly while Paystack retries a failed renewal.
 	PastDueGracePeriod = 7 * 24 * time.Hour
-
-	assistantUsageFeature    = "assistant"
-	assistantUsageAgentClass = "farmwell-assistant"
 )
 
 // WorkspaceBillingSummary is the compact billing state shared in Inertia currentTeamFeatures.billing.
@@ -516,8 +513,14 @@ func countMonthlyStarterAssistantPrompts(ctx context.Context, teamID int64, now 
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	return db.Table("ai_usage_events").
 		Where("team_id", "=", teamID).
-		Where("feature", "=", assistantUsageFeature).
-		Where("agent_class", "=", assistantUsageAgentClass).
+		WhereIn("feature", []string{
+			enums.AiUsageFeatureAssistant.String(),
+			enums.AiUsageFeatureWhatsappAssistant.String(),
+		}).
+		WhereIn("agent_class", []string{
+			"App\\Ai\\Agents\\FarmwellAssistant",
+			"farmwell-assistant",
+		}).
 		Where("occurred_at", ">=", monthStart).
 		Count(ctx)
 }
