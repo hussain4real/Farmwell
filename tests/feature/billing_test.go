@@ -4939,6 +4939,44 @@ func TestBillingRenewalDeliveredAfterCancelPreservesPaidPeriod(t *testing.T) {
 	}
 }
 
+func TestBillingOpsNextQueueWakeSchedulesPendingCleanups(t *testing.T) {
+	client := billingNewClient(t, nil)
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Wake Cleanup Farm", "wake-cleanup-farm", enums.WorkspacePlanStarter, owner)
+
+	now := date.Now(client.Context()).UTC()
+	expected := now.Truncate(15 * time.Minute).Add(15 * time.Minute).Unix()
+
+	client.Command("ops:next-queue-wake").AssertSuccessful().AssertOutputContains("0")
+
+	cleanup := models.BillingSubscriptionCleanup{
+		TeamID:                   team.ID,
+		PaystackSubscriptionCode: "SUB_wake_cleanup",
+		PaystackEmailToken:       "tok_wake_cleanup",
+		Attempts:                 0,
+	}
+	if err := model.Create(client.Context(), &cleanup); err != nil {
+		t.Fatal(err)
+	}
+
+	out := client.Command("ops:next-queue-wake").AssertSuccessful()
+	if !strings.Contains(out.Stdout, fmt.Sprintf("%d", expected)) {
+		t.Fatalf("expected next queue wake %d for pending cleanup, got %q", expected, out.Stdout)
+	}
+
+	// Exhausting rapid retry attempts stops 15-minute wakes (still retried at housekeeping hours).
+	if err := model.Update(client.Context(), &cleanup, db.Values{"attempts": 12}); err != nil {
+		t.Fatal(err)
+	}
+	client.Command("ops:next-queue-wake").AssertSuccessful().AssertOutputContains("0")
+
+	// Completed cleanups never wake the queue.
+	if err := model.Update(client.Context(), &cleanup, db.Values{"attempts": 1, "completed_at": now}); err != nil {
+		t.Fatal(err)
+	}
+	client.Command("ops:next-queue-wake").AssertSuccessful().AssertOutputContains("0")
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

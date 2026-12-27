@@ -21,6 +21,7 @@ import (
 	notifact "app/actions/notifications"
 	"app/actions/teams"
 	"app/enums"
+	"app/middleware"
 	"app/models"
 	"app/services"
 )
@@ -1612,6 +1613,9 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 					"attempts", locked.Attempts+1,
 					"error", disableErr,
 				)
+				if locked.Attempts+1 < 12 {
+					middleware.SignalNotificationDueAt(txCtx, now.Truncate(15*time.Minute).Add(15*time.Minute))
+				}
 			}
 			return model.Update(txCtx, &locked, updates)
 		}); err != nil {

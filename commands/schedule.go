@@ -23,7 +23,7 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 		WithoutOverlapping()
 
 	s.Command("farmwell:reconcile-subscriptions").
-		DailyAt("06:30").
+		DailyAt("07:00").
 		When(dailyScheduleEnabled).
 		WithoutOverlapping()
 

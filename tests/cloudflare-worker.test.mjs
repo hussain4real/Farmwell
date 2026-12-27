@@ -1176,6 +1176,14 @@ test('the queue container runs scheduled tasks before draining queued jobs', asy
     assert.equal(started[0][1], '-c');
     assert.match(
         started[0][2],
+        /if \[ "\$2" = 7 \] && \[ "\$\(date -u \+%H:%M\)" != 07:00 \]; then \/var\/www\/html\/farmwell farmwell:send-daily-reminders --no-interaction >&2; \/var\/www\/html\/farmwell farmwell:reconcile-subscriptions --no-interaction >&2; fi/,
+    );
+    assert.match(
+        started[0][2],
+        /if \[ -n "\$2" \] && \[ "\$2" != 7 \] && \[ "\$\(date -u \+%M\)" != 00 \]; then \/var\/www\/html\/farmwell farmwell:retry-billing-cleanups --no-interaction >&2; fi/,
+    );
+    assert.match(
+        started[0][2],
         /\/var\/www\/html\/farmwell schedule:run.*\n\/var\/www\/html\/farmwell queue:work database "\$1" --max-time=300 --no-interaction >&2\nexec \/var\/www\/html\/farmwell ops:next-queue-wake --no-interaction/,
     );
     assert.doesNotMatch(started[0][2], /php artisan|--timeout=110|--tries=3/);
@@ -1266,6 +1274,24 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
         WHATSAPP_CLOUD_VERIFY_TOKEN: 'wa-verify',
         WHATSAPP_CLOUD_APP_SECRET: 'wa-secret',
         WHATSAPP_CLOUD_DISPLAY_PHONE: '97431249263',
+        PAYSTACK_SECRET_KEY: 'sk_live_do-not-use',
+        PAYSTACK_PUBLIC_KEY: 'pk_live_do-not-use',
+        PAYSTACK_WEBHOOK_SECRET: 'whsec_do-not-use',
+        PAYSTACK_PLAN_PRO_MONTHLY: 'PLN_pro_m',
+        PAYSTACK_PLAN_PRO_ANNUAL: 'PLN_pro_a',
+        PAYSTACK_PLAN_INVESTOR_MONTHLY: 'PLN_inv_m',
+        PAYSTACK_PLAN_INVESTOR_ANNUAL: 'PLN_inv_a',
+        PAYSTACK_BASE_URL: 'https://paystack.example',
+        BILLING_TRIAL_DAYS: '60',
+        BILLING_STARTER_AI_MONTHLY_LIMIT: '5',
+        BILLING_PRO_MONTHLY_NGN: '1500000',
+        BILLING_PRO_ANNUAL_NGN: '15000000',
+        BILLING_PRO_USD_DISPLAY: '10',
+        BILLING_INVESTOR_MONTHLY_NGN: '4500000',
+        BILLING_INVESTOR_ANNUAL_NGN: '45000000',
+        BILLING_INVESTOR_USD_DISPLAY: '30',
+        MARKETING_SUPPORT_EMAIL: 'hello@farmwell.app',
+        MARKETING_WHATSAPP_URL: 'https://wa.me/2348000000000',
         CLOUDFLARE_KEY: 'do-not-use',
     };
     assert.equal('SESSION_COOKIE' in environment(settings), false);
@@ -1279,6 +1305,24 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
     assert.equal(environment(settings).WHATSAPP_CLOUD_ACCESS_TOKEN, 'wa-token');
     assert.equal(environment(settings).WHATSAPP_CLOUD_APP_SECRET, 'wa-secret');
     assert.equal(environment(settings).WHATSAPP_CLOUD_API_VERSION, 'v25.0');
+    assert.equal(environment(settings).PAYSTACK_SECRET_KEY, 'sk_live_do-not-use');
+    assert.equal(environment(settings).PAYSTACK_PUBLIC_KEY, 'pk_live_do-not-use');
+    assert.equal(environment(settings).PAYSTACK_WEBHOOK_SECRET, 'whsec_do-not-use');
+    assert.equal(environment(settings).PAYSTACK_PLAN_PRO_MONTHLY, 'PLN_pro_m');
+    assert.equal(environment(settings).PAYSTACK_PLAN_PRO_ANNUAL, 'PLN_pro_a');
+    assert.equal(environment(settings).PAYSTACK_PLAN_INVESTOR_MONTHLY, 'PLN_inv_m');
+    assert.equal(environment(settings).PAYSTACK_PLAN_INVESTOR_ANNUAL, 'PLN_inv_a');
+    assert.equal(environment(settings).PAYSTACK_BASE_URL, 'https://paystack.example');
+    assert.equal(environment(settings).BILLING_TRIAL_DAYS, '60');
+    assert.equal(environment(settings).BILLING_STARTER_AI_MONTHLY_LIMIT, '5');
+    assert.equal(environment(settings).BILLING_PRO_MONTHLY_NGN, '1500000');
+    assert.equal(environment(settings).BILLING_PRO_ANNUAL_NGN, '15000000');
+    assert.equal(environment(settings).BILLING_PRO_USD_DISPLAY, '10');
+    assert.equal(environment(settings).BILLING_INVESTOR_MONTHLY_NGN, '4500000');
+    assert.equal(environment(settings).BILLING_INVESTOR_ANNUAL_NGN, '45000000');
+    assert.equal(environment(settings).BILLING_INVESTOR_USD_DISPLAY, '30');
+    assert.equal(environment(settings).MARKETING_SUPPORT_EMAIL, 'hello@farmwell.app');
+    assert.equal(environment(settings).MARKETING_WHATSAPP_URL, 'https://wa.me/2348000000000');
     const result = environment({
         ...settings,
         REHEARSAL_MODE: 'true',
@@ -1294,6 +1338,10 @@ test('rehearsal containers suppress mail and AI credentials without changing sta
     assert.equal(result.WHATSAPP_CLOUD_PHONE_NUMBER_ID, '');
     assert.equal(result.WHATSAPP_CLOUD_VERIFY_TOKEN, '');
     assert.equal(result.WHATSAPP_CLOUD_APP_SECRET, '');
+    assert.equal(result.PAYSTACK_SECRET_KEY, '');
+    assert.equal(result.PAYSTACK_PUBLIC_KEY, '');
+    assert.equal(result.PAYSTACK_WEBHOOK_SECRET, '');
+    assert.equal(result.PAYSTACK_PLAN_PRO_MONTHLY, 'PLN_pro_m');
     assert.equal(result.CLOUDFLARE_KEY, '');
     assert.equal(result.CLOUDFLARE_API_TOKEN, '');
     assert.equal(result.DATABASE_URL, 'postgres://db.example/test');
