@@ -239,7 +239,7 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 		updatedSub      models.WorkspaceSubscription
 		priorSubCode    string
 		priorEmailToken string
-		alreadyApplied  bool
+		skipActivation  bool
 	)
 
 	err = db.Transaction(ctx, func(txCtx context.Context) error {
@@ -253,7 +253,7 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 				return ErrCrossTeamTransaction
 			}
 			if lockedTx.Status == enums.BillingTransactionStatusSucceeded.String() {
-				alreadyApplied = true
+				skipActivation = true
 				currentSub, subErr := model.Query[models.WorkspaceSubscription]().
 					WhereEq("team_id", team.ID).
 					First(txCtx)
@@ -269,23 +269,20 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			return findErr
 		}
 
-		if txPtr == nil {
-			currentSub, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt)
-			if subErr != nil {
-				return subErr
-			}
-			if stale {
-				alreadyApplied = true
-				updatedSub = currentSub
-				return nil
-			}
+		currentSub, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt)
+		if subErr != nil {
+			return subErr
 		}
-
 		if err := upsertSucceededTransaction(txCtx, team.ID, ref, txPtr, plan, interval, verified, paidAt); err != nil {
 			return err
 		}
+		if stale {
+			skipActivation = true
+			updatedSub = currentSub
+			return nil
+		}
 
-		sub, prevCode, prevToken, err := activateSubscription(txCtx, team, plan, interval, verified, paidAt)
+		sub, prevCode, prevToken, err := activateSubscription(txCtx, team, plan, interval, verified, paidAt, txPtr != nil)
 		if err != nil {
 			return err
 		}
@@ -317,9 +314,9 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 		return nil, err
 	}
 
-	if !alreadyApplied {
-		// Only disable the old Paystack subscription after the new payment and DB activation commit.
-		disableSupersededSubscription(ctx, svc, team.ID, priorSubCode, priorEmailToken, verified.Subscription.SubscriptionCode)
+	if !skipActivation {
+		// Only disable the old Paystack subscription when activation actually replaced it.
+		disableSupersededSubscription(ctx, svc, team.ID, priorSubCode, priorEmailToken)
 	}
 
 	return &updatedSub, nil
@@ -412,8 +409,13 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 		return nil, ErrNoActiveSubscription
 	}
 
+	var priorSubCode string
+	if sub.PaystackSubscriptionCode != nil {
+		priorSubCode = strings.TrimSpace(*sub.PaystackSubscriptionCode)
+	}
+
 	svc := services.From(ctx)
-	if sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "" &&
+	if priorSubCode != "" &&
 		sub.PaystackEmailToken != nil && strings.TrimSpace(*sub.PaystackEmailToken) != "" &&
 		svc != nil && svc.Paystack != nil && svc.Paystack.Enabled() {
 		if err := svc.Paystack.DisableSubscription(ctx, *sub.PaystackSubscriptionCode, *sub.PaystackEmailToken); err != nil {
@@ -422,13 +424,10 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 	}
 
 	now := date.Now(ctx).UTC()
-	nextStatus := enums.SubscriptionStatusCanceled
-	downgradeToStarter := true
-	if (status == enums.SubscriptionStatusActive || status == enums.SubscriptionStatusPastDue) &&
-		sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.UTC().After(now) {
-		nextStatus = enums.SubscriptionStatusNonRenewing
-		downgradeToStarter = false
-	}
+	var (
+		nextStatus         enums.SubscriptionStatus
+		downgradeToStarter bool
+	)
 
 	err = db.Transaction(ctx, func(txCtx context.Context) error {
 		locked, err := model.Query[models.WorkspaceSubscription]().
@@ -437,6 +436,25 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 			First(txCtx)
 		if err != nil {
 			return err
+		}
+
+		lockedStatus := enums.SubscriptionStatus(locked.Status)
+		if lockedStatus != enums.SubscriptionStatusActive &&
+			lockedStatus != enums.SubscriptionStatusPastDue &&
+			lockedStatus != enums.SubscriptionStatusTrialing {
+			return ErrNoActiveSubscription
+		}
+		if priorSubCode != "" && (locked.PaystackSubscriptionCode == nil || strings.TrimSpace(*locked.PaystackSubscriptionCode) != priorSubCode) {
+			sub = locked
+			return nil
+		}
+
+		nextStatus = enums.SubscriptionStatusCanceled
+		downgradeToStarter = true
+		if (lockedStatus == enums.SubscriptionStatusActive || lockedStatus == enums.SubscriptionStatusPastDue) &&
+			locked.CurrentPeriodEnd != nil && locked.CurrentPeriodEnd.UTC().After(now) {
+			nextStatus = enums.SubscriptionStatusNonRenewing
+			downgradeToStarter = false
 		}
 
 		if err := model.Update(txCtx, &locked, db.Values{
@@ -524,18 +542,24 @@ func ReconcileSubscriptions(ctx context.Context) (ReconcileResult, error) {
 
 		case enums.SubscriptionStatusNonRenewing:
 			if sub.CurrentPeriodEnd != nil && !sub.CurrentPeriodEnd.UTC().After(now) {
-				if err := expireSubscription(ctx, &team, &sub, "billing.subscription_expired", now); err != nil {
+				expired, err := expireSubscription(ctx, &team, sub.ID, enums.SubscriptionStatusNonRenewing, "billing.subscription_expired", now)
+				if err != nil {
 					return result, err
 				}
-				result.ExpiredSubscriptions++
+				if expired {
+					result.ExpiredSubscriptions++
+				}
 			}
 
 		case enums.SubscriptionStatusPastDue:
 			if sub.CurrentPeriodEnd != nil && !sub.CurrentPeriodEnd.UTC().Add(teams.PastDueGracePeriod).After(now) {
-				if err := expireSubscription(ctx, &team, &sub, "billing.past_due_expired", now); err != nil {
+				expired, err := expireSubscription(ctx, &team, sub.ID, enums.SubscriptionStatusPastDue, "billing.past_due_expired", now)
+				if err != nil {
 					return result, err
 				}
-				result.ExpiredSubscriptions++
+				if expired {
+					result.ExpiredSubscriptions++
+				}
 			}
 		}
 	}
@@ -549,19 +573,33 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 	reminders := cloneReminderMap(sub.TrialRemindersSent)
 
 	if remaining <= 0 {
-		if _, sent := reminders["0d"]; !sent {
-			eventKey := fmt.Sprintf("billing.trial_expired:%d:%d", team.ID, endsAt.Unix())
-			if err := notifyBillingAdmins(ctx, *team, "billing.trial_expired", eventKey, map[string]any{
-				"message": "Your free trial has ended. Your workspace is now on Starter (Free) with all farm records preserved.",
-			}); err != nil {
+		var (
+			didExpire    bool
+			notifyExpire bool
+			expiredEnds  time.Time
+		)
+		if err := db.Transaction(ctx, func(txCtx context.Context) error {
+			locked, err := model.Query[models.WorkspaceSubscription]().
+				LockForUpdate().
+				WhereEq("id", sub.ID).
+				First(txCtx)
+			if err != nil {
+				if isNotFound(err) {
+					return nil
+				}
 				return err
 			}
-			reminders["0d"] = now.Format(time.RFC3339)
-		}
-
-		if err := db.Transaction(ctx, func(txCtx context.Context) error {
-			remJSON := db.NewJSON(reminders)
-			if err := model.Update(txCtx, sub, db.Values{
+			if locked.Status != enums.SubscriptionStatusTrialing.String() || locked.TrialEndsAt == nil || locked.TrialEndsAt.UTC().After(now) {
+				return nil
+			}
+			lockedReminders := cloneReminderMap(locked.TrialRemindersSent)
+			expiredEnds = locked.TrialEndsAt.UTC()
+			if _, sent := lockedReminders["0d"]; !sent {
+				notifyExpire = true
+				lockedReminders["0d"] = now.Format(time.RFC3339)
+			}
+			remJSON := db.NewJSON(lockedReminders)
+			if err := model.Update(txCtx, &locked, db.Values{
 				"status":               enums.SubscriptionStatusExpired.String(),
 				"trial_reminders_sent": remJSON,
 			}); err != nil {
@@ -571,8 +609,8 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 				return err
 			}
 			teamID := team.ID
-			subjectType, subjectID := audit.SubjectRef("workspace_subscription", sub.ID)
-			_, err := audit.Record(txCtx, audit.Input{
+			subjectType, subjectID := audit.SubjectRef("workspace_subscription", locked.ID)
+			_, err = audit.Record(txCtx, audit.Input{
 				TeamID:      &teamID,
 				Action:      "billing.trial_expired",
 				SubjectType: subjectType,
@@ -582,11 +620,25 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 					"plan":   enums.WorkspacePlanStarter.String(),
 				},
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			didExpire = true
+			return nil
 		}); err != nil {
 			return err
 		}
-		result.ExpiredTrials++
+		if didExpire {
+			result.ExpiredTrials++
+			if notifyExpire {
+				eventKey := fmt.Sprintf("billing.trial_expired:%d:%d", team.ID, expiredEnds.Unix())
+				if err := notifyBillingAdmins(ctx, *team, "billing.trial_expired", eventKey, map[string]any{
+					"message": "Your free trial has ended. Your workspace is now on Starter (Free) with all farm records preserved.",
+				}); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
 	}
 
@@ -608,18 +660,51 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 		return nil
 	}
 
+	var shouldNotify bool
+	if err := db.Transaction(ctx, func(txCtx context.Context) error {
+		locked, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("id", sub.ID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if locked.Status != enums.SubscriptionStatusTrialing.String() || locked.TrialEndsAt == nil || !locked.TrialEndsAt.UTC().After(now) {
+			return nil
+		}
+		lockedRemaining := locked.TrialEndsAt.UTC().Sub(now)
+		if (milestone == "3d" && lockedRemaining > 3*24*time.Hour) ||
+			(milestone == "14d" && lockedRemaining > 14*24*time.Hour) {
+			return nil
+		}
+		lockedReminders := cloneReminderMap(locked.TrialRemindersSent)
+		if _, sent := lockedReminders[milestone]; sent {
+			return nil
+		}
+		lockedReminders[milestone] = now.Format(time.RFC3339)
+		remJSON := db.NewJSON(lockedReminders)
+		if err := model.Update(txCtx, &locked, db.Values{
+			"trial_reminders_sent": remJSON,
+		}); err != nil {
+			return err
+		}
+		endsAt = locked.TrialEndsAt.UTC()
+		shouldNotify = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !shouldNotify {
+		return nil
+	}
+
 	eventKey := fmt.Sprintf("billing.trial_reminder:%d:%s:%d", team.ID, milestone, endsAt.Unix())
 	if err := notifyBillingAdmins(ctx, *team, "billing.trial_reminder", eventKey, map[string]any{
 		"milestone": milestone,
 		"message":   message,
-	}); err != nil {
-		return err
-	}
-
-	reminders[milestone] = now.Format(time.RFC3339)
-	remJSON := db.NewJSON(reminders)
-	if err := model.Update(ctx, sub, db.Values{
-		"trial_reminders_sent": remJSON,
 	}); err != nil {
 		return err
 	}
@@ -632,9 +717,31 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 	return nil
 }
 
-func expireSubscription(ctx context.Context, team *models.Team, sub *models.WorkspaceSubscription, auditAction string, _ time.Time) error {
-	return db.Transaction(ctx, func(txCtx context.Context) error {
-		if err := model.Update(txCtx, sub, db.Values{
+func expireSubscription(ctx context.Context, team *models.Team, subID int64, expectedStatus enums.SubscriptionStatus, auditAction string, now time.Time) (bool, error) {
+	var expired bool
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		locked, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("id", subID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if locked.Status != expectedStatus.String() || locked.CurrentPeriodEnd == nil {
+			return nil
+		}
+		deadline := locked.CurrentPeriodEnd.UTC()
+		if expectedStatus == enums.SubscriptionStatusPastDue {
+			deadline = deadline.Add(teams.PastDueGracePeriod)
+		}
+		if deadline.After(now) {
+			return nil
+		}
+
+		if err := model.Update(txCtx, &locked, db.Values{
 			"status": enums.SubscriptionStatusExpired.String(),
 		}); err != nil {
 			return err
@@ -643,8 +750,8 @@ func expireSubscription(ctx context.Context, team *models.Team, sub *models.Work
 			return err
 		}
 		teamID := team.ID
-		subjectType, subjectID := audit.SubjectRef("workspace_subscription", sub.ID)
-		_, err := audit.Record(txCtx, audit.Input{
+		subjectType, subjectID := audit.SubjectRef("workspace_subscription", locked.ID)
+		_, err = audit.Record(txCtx, audit.Input{
 			TeamID:      &teamID,
 			Action:      auditAction,
 			SubjectType: subjectType,
@@ -654,8 +761,13 @@ func expireSubscription(ctx context.Context, team *models.Team, sub *models.Work
 				"plan":   enums.WorkspacePlanStarter.String(),
 			},
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		expired = true
+		return nil
 	})
+	return expired, err
 }
 
 func handleWebhookEvent(ctx context.Context, eventType string, data map[string]any, now time.Time) error {
@@ -696,9 +808,21 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 		}
 	}
 
+	svc := services.From(ctx)
+	var billingCfg services.BillingConfig
+	if svc != nil {
+		billingCfg = svc.Billing
+	}
+	plan, interval := resolvePlanAndInterval(billingCfg, localTx, meta, planCode)
+	if !plan.Valid() || plan == enums.WorkspacePlanStarter || !interval.Valid() {
+		return nil
+	}
+
 	var team models.Team
 	var hasTeam bool
+	var identified bool
 	if localTx != nil {
+		identified = true
 		found, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", localTx.TeamID).First(ctx)
 		if err == nil {
 			team = found
@@ -707,8 +831,9 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 			return err
 		}
 	}
-	if !hasTeam {
+	if !hasTeam && !identified {
 		if teamID, ok := metadataInt64(meta, "team_id"); ok {
+			identified = true
 			found, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", teamID).First(ctx)
 			if err == nil {
 				team = found
@@ -718,19 +843,24 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 			}
 		}
 	}
-	if !hasTeam {
-		if subCode := stringField(subObj, "subscription_code"); subCode != "" {
-			if existing, err := model.Query[models.WorkspaceSubscription]().WhereEq("paystack_subscription_code", subCode).First(ctx); err == nil {
-				if found, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", existing.TeamID).First(ctx); err == nil {
-					team = found
-					hasTeam = true
-				}
+	subCode := stringField(subObj, "subscription_code")
+	if !hasTeam && !identified && subCode != "" {
+		existing, err := model.Query[models.WorkspaceSubscription]().WhereEq("paystack_subscription_code", subCode).First(ctx)
+		if err == nil {
+			identified = true
+			found, teamErr := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", existing.TeamID).First(ctx)
+			if teamErr == nil {
+				team = found
+				hasTeam = true
+			} else if !isNotFound(teamErr) {
+				return teamErr
 			}
+		} else if !isNotFound(err) {
+			return err
 		}
 	}
-	if !hasTeam {
+	if !hasTeam && !identified {
 		if custCode := stringField(customer, "customer_code"); custCode != "" {
-			subCode := stringField(subObj, "subscription_code")
 			candidates, err := model.Query[models.WorkspaceSubscription]().
 				WhereEq("paystack_customer_code", custCode).
 				OrderByDesc("id").
@@ -738,33 +868,59 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 			if err != nil {
 				return err
 			}
+			type subTeamPair struct {
+				sub  models.WorkspaceSubscription
+				team models.Team
+			}
+			var matched []subTeamPair
+			trimmedPlan := strings.TrimSpace(planCode)
 			for _, candidate := range candidates {
-				if subCode != "" && !matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
+				if subCode != "" {
+					if !matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
+						continue
+					}
+				} else if trimmedPlan != "" && candidate.PaystackPlanCode != nil && strings.TrimSpace(*candidate.PaystackPlanCode) != "" {
+					if strings.TrimSpace(*candidate.PaystackPlanCode) != trimmedPlan {
+						continue
+					}
+				} else if candidate.Plan != plan.String() || (candidate.BillingInterval != nil && *candidate.BillingInterval != interval.String()) {
 					continue
 				}
 				found, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", candidate.TeamID).First(ctx)
 				if err == nil {
-					team = found
-					hasTeam = true
-					break
-				}
-				if !isNotFound(err) {
+					matched = append(matched, subTeamPair{sub: candidate, team: found})
+				} else if !isNotFound(err) {
 					return err
 				}
+			}
+			if len(matched) > 1 {
+				if authCode := stringField(auth, "authorization_code"); authCode != "" {
+					var narrowed []subTeamPair
+					for _, pair := range matched {
+						if pair.sub.PaystackAuthorizationCode != nil && strings.TrimSpace(*pair.sub.PaystackAuthorizationCode) == authCode {
+							narrowed = append(narrowed, pair)
+						}
+					}
+					if len(narrowed) == 1 {
+						matched = narrowed
+					}
+				}
+			}
+			if len(matched) == 1 {
+				team = matched[0].team
+				hasTeam = true
+			} else if len(matched) > 1 {
+				slog.WarnContext(ctx, "Skipping ambiguous Paystack charge.success webhook without unique team identifier.",
+					"reference", ref,
+					"customer_code", custCode,
+					"plan_code", planCode,
+					"match_count", len(matched),
+				)
+				return nil
 			}
 		}
 	}
 	if !hasTeam {
-		return nil
-	}
-
-	svc := services.From(ctx)
-	var billingCfg services.BillingConfig
-	if svc != nil {
-		billingCfg = svc.Billing
-	}
-	plan, interval := resolvePlanAndInterval(billingCfg, localTx, meta, planCode)
-	if !plan.Valid() || plan == enums.WorkspacePlanStarter || !interval.Valid() {
 		return nil
 	}
 
@@ -800,7 +956,7 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 	var (
 		priorSubCode    string
 		priorEmailToken string
-		alreadyApplied  bool
+		skipActivation  bool
 	)
 
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
@@ -815,35 +971,30 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 					return ErrCrossTeamTransaction
 				}
 				if lockedTx.Status == enums.BillingTransactionStatusSucceeded.String() {
-					alreadyApplied = true
+					skipActivation = true
 					return nil
 				}
 				txPtr = &lockedTx
 			} else if !isNotFound(findErr) {
 				return findErr
 			}
+		}
 
-			if txPtr == nil {
-				if _, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt); subErr != nil {
-					return subErr
-				} else if stale {
-					alreadyApplied = true
-					return nil
-				}
-			}
-
+		_, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt)
+		if subErr != nil {
+			return subErr
+		}
+		if ref != "" {
 			if err := upsertSucceededTransaction(txCtx, team.ID, ref, txPtr, plan, interval, verified, paidAt); err != nil {
 				return err
 			}
-		} else {
-			if _, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt); subErr != nil {
-				return subErr
-			} else if stale {
-				alreadyApplied = true
-				return nil
-			}
 		}
-		_, prevCode, prevToken, err := activateSubscription(txCtx, &team, plan, interval, verified, paidAt)
+		if stale {
+			skipActivation = true
+			return nil
+		}
+
+		_, prevCode, prevToken, err := activateSubscription(txCtx, &team, plan, interval, verified, paidAt, txPtr != nil)
 		if err != nil {
 			return err
 		}
@@ -855,20 +1006,19 @@ func handleChargeSuccessWebhook(ctx context.Context, data map[string]any, now ti
 		return err
 	}
 
-	if !alreadyApplied {
-		disableSupersededSubscription(ctx, svc, team.ID, priorSubCode, priorEmailToken, verified.Subscription.SubscriptionCode)
+	if !skipActivation {
+		disableSupersededSubscription(ctx, svc, team.ID, priorSubCode, priorEmailToken)
 	}
 	return nil
 }
 
-func disableSupersededSubscription(ctx context.Context, svc *services.Services, teamID int64, priorSubCode, priorEmailToken, newSubCode string) {
+func disableSupersededSubscription(ctx context.Context, svc *services.Services, teamID int64, priorSubCode, priorEmailToken string) {
 	if svc == nil || svc.Paystack == nil || !svc.Paystack.Enabled() {
 		return
 	}
 	priorCode := strings.TrimSpace(priorSubCode)
 	priorToken := strings.TrimSpace(priorEmailToken)
-	nextCode := strings.TrimSpace(newSubCode)
-	if priorCode == "" || priorCode == nextCode || priorToken == "" {
+	if priorCode == "" || priorToken == "" {
 		return
 	}
 	if disableErr := svc.Paystack.DisableSubscription(ctx, priorCode, priorToken); disableErr != nil {
@@ -895,27 +1045,55 @@ func handleSubscriptionCreateWebhook(ctx context.Context, data map[string]any, n
 		return err
 	}
 
-	updates := db.Values{
-		"status": enums.SubscriptionStatusActive.String(),
-	}
-	if subCode != "" {
-		updates["paystack_subscription_code"] = subCode
-	}
-	if emailToken != "" {
-		updates["paystack_email_token"] = emailToken
-	}
-	if custCode != "" {
-		updates["paystack_customer_code"] = custCode
-	}
-	if planCode != "" {
-		updates["paystack_plan_code"] = planCode
-	}
-	if nextPayment != nil && nextPayment.After(now) {
-		updates["current_period_end"] = *nextPayment
-	}
-	updates["canceled_at"] = nil
+	return db.Transaction(ctx, func(txCtx context.Context) error {
+		locked, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("id", sub.ID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if locked.PaystackSubscriptionCode != nil && strings.TrimSpace(*locked.PaystackSubscriptionCode) != "" &&
+			strings.TrimSpace(*locked.PaystackSubscriptionCode) != subCode {
+			return nil
+		}
+		if locked.PaystackPlanCode != nil && strings.TrimSpace(*locked.PaystackPlanCode) != "" &&
+			planCode != "" && strings.TrimSpace(*locked.PaystackPlanCode) != planCode {
+			return nil
+		}
 
-	return model.Update(ctx, &sub, updates)
+		updates := db.Values{}
+		lockedStatus := enums.SubscriptionStatus(locked.Status)
+		if lockedStatus != enums.SubscriptionStatusNonRenewing &&
+			lockedStatus != enums.SubscriptionStatusCanceled &&
+			lockedStatus != enums.SubscriptionStatusExpired {
+			updates["status"] = enums.SubscriptionStatusActive.String()
+			updates["canceled_at"] = nil
+		}
+		if subCode != "" {
+			updates["paystack_subscription_code"] = subCode
+		}
+		if emailToken != "" {
+			updates["paystack_email_token"] = emailToken
+		}
+		if custCode != "" {
+			updates["paystack_customer_code"] = custCode
+		}
+		if planCode != "" {
+			updates["paystack_plan_code"] = planCode
+		}
+		if nextPayment != nil && nextPayment.After(now) {
+			updates["current_period_end"] = *nextPayment
+		}
+		if len(updates) == 0 {
+			return nil
+		}
+
+		return model.Update(txCtx, &locked, updates)
+	})
 }
 
 func handleSubscriptionNotRenewWebhook(ctx context.Context, data map[string]any, now time.Time) error {
@@ -927,15 +1105,32 @@ func handleSubscriptionNotRenewWebhook(ctx context.Context, data map[string]any,
 	}
 
 	return db.Transaction(ctx, func(txCtx context.Context) error {
-		if err := model.Update(txCtx, &sub, db.Values{
+		locked, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("id", sub.ID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if subCode != "" && (locked.PaystackSubscriptionCode == nil || strings.TrimSpace(*locked.PaystackSubscriptionCode) != subCode) {
+			return nil
+		}
+		lockedStatus := enums.SubscriptionStatus(locked.Status)
+		if lockedStatus == enums.SubscriptionStatusCanceled || lockedStatus == enums.SubscriptionStatusExpired {
+			return nil
+		}
+		if err := model.Update(txCtx, &locked, db.Values{
 			"status":      enums.SubscriptionStatusNonRenewing.String(),
 			"canceled_at": now,
 		}); err != nil {
 			return err
 		}
-		teamID := sub.TeamID
-		subjectType, subjectID := audit.SubjectRef("workspace_subscription", sub.ID)
-		_, err := audit.Record(txCtx, audit.Input{
+		teamID := locked.TeamID
+		subjectType, subjectID := audit.SubjectRef("workspace_subscription", locked.ID)
+		_, err = audit.Record(txCtx, audit.Input{
 			TeamID:      &teamID,
 			Action:      "billing.subscription_not_renewing",
 			SubjectType: subjectType,
@@ -954,29 +1149,41 @@ func handleSubscriptionDisableWebhook(ctx context.Context, data map[string]any, 
 		return err
 	}
 
-	// If paid period still remains, transition to non_renewing rather than cutting off prepaid access.
-	nextStatus := enums.SubscriptionStatusCanceled
-	downgrade := true
-	if sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.UTC().After(now) {
-		nextStatus = enums.SubscriptionStatusNonRenewing
-		downgrade = false
-	}
-
 	return db.Transaction(ctx, func(txCtx context.Context) error {
-		if err := model.Update(txCtx, &sub, db.Values{
+		locked, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("id", sub.ID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if subCode != "" && (locked.PaystackSubscriptionCode == nil || strings.TrimSpace(*locked.PaystackSubscriptionCode) != subCode) {
+			return nil
+		}
+		// If paid period still remains, transition to non_renewing rather than cutting off prepaid access.
+		nextStatus := enums.SubscriptionStatusCanceled
+		downgrade := true
+		if locked.CurrentPeriodEnd != nil && locked.CurrentPeriodEnd.UTC().After(now) {
+			nextStatus = enums.SubscriptionStatusNonRenewing
+			downgrade = false
+		}
+		if err := model.Update(txCtx, &locked, db.Values{
 			"status":      nextStatus.String(),
 			"canceled_at": now,
 		}); err != nil {
 			return err
 		}
 		if downgrade {
-			if err := teams.SetWorkspacePlan(txCtx, &models.Team{ID: sub.TeamID}, enums.WorkspacePlanStarter, nil); err != nil {
+			if err := teams.SetWorkspacePlan(txCtx, &models.Team{ID: locked.TeamID}, enums.WorkspacePlanStarter, nil); err != nil {
 				return err
 			}
 		}
-		teamID := sub.TeamID
-		subjectType, subjectID := audit.SubjectRef("workspace_subscription", sub.ID)
-		_, err := audit.Record(txCtx, audit.Input{
+		teamID := locked.TeamID
+		subjectType, subjectID := audit.SubjectRef("workspace_subscription", locked.ID)
+		_, err = audit.Record(txCtx, audit.Input{
 			TeamID:      &teamID,
 			Action:      "billing.subscription_disabled",
 			SubjectType: subjectType,
@@ -996,24 +1203,49 @@ func handleInvoicePaymentFailedWebhook(ctx context.Context, data map[string]any,
 		return err
 	}
 
+	var updated bool
 	if err := db.Transaction(ctx, func(txCtx context.Context) error {
-		if err := model.Update(txCtx, &sub, db.Values{
+		locked, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("id", sub.ID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if subCode != "" && (locked.PaystackSubscriptionCode == nil || strings.TrimSpace(*locked.PaystackSubscriptionCode) != subCode) {
+			return nil
+		}
+		lockedStatus := enums.SubscriptionStatus(locked.Status)
+		if lockedStatus == enums.SubscriptionStatusCanceled || lockedStatus == enums.SubscriptionStatusExpired {
+			return nil
+		}
+		if err := model.Update(txCtx, &locked, db.Values{
 			"status": enums.SubscriptionStatusPastDue.String(),
 		}); err != nil {
 			return err
 		}
-		teamID := sub.TeamID
-		subjectType, subjectID := audit.SubjectRef("workspace_subscription", sub.ID)
-		_, err := audit.Record(txCtx, audit.Input{
+		teamID := locked.TeamID
+		subjectType, subjectID := audit.SubjectRef("workspace_subscription", locked.ID)
+		_, err = audit.Record(txCtx, audit.Input{
 			TeamID:      &teamID,
 			Action:      "billing.payment_failed",
 			SubjectType: subjectType,
 			SubjectID:   subjectID,
 			NewValues:   map[string]any{"status": enums.SubscriptionStatusPastDue.String()},
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		updated = true
+		return nil
 	}); err != nil {
 		return err
+	}
+	if !updated {
+		return nil
 	}
 
 	team, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", sub.TeamID).First(ctx)
@@ -1088,6 +1320,7 @@ func activateSubscription(
 	interval enums.BillingInterval,
 	verified services.PaystackTransaction,
 	paidAt time.Time,
+	isNewCheckout bool,
 ) (models.WorkspaceSubscription, string, string, error) {
 	existing, err := model.Query[models.WorkspaceSubscription]().
 		LockForUpdate().
@@ -1112,13 +1345,6 @@ func activateSubscription(
 		}
 	}
 
-	periodEnd := addBillingInterval(paidAt, interval)
-	if hasExisting && existing.CurrentPeriodEnd != nil && existing.CurrentPeriodEnd.UTC().After(periodEnd) &&
-		existing.PaystackSubscriptionCode != nil && verified.Subscription.SubscriptionCode != "" &&
-		*existing.PaystackSubscriptionCode == verified.Subscription.SubscriptionCode {
-		periodEnd = existing.CurrentPeriodEnd.UTC()
-	}
-
 	intervalStr := interval.String()
 	custCode := nullString(verified.Customer.CustomerCode)
 	subCode := nullString(verified.Subscription.SubscriptionCode)
@@ -1126,6 +1352,24 @@ func activateSubscription(
 	planCode := nullString(verified.PlanCode)
 	authCode := nullString(verified.Authorization.AuthorizationCode)
 	billingEmail := nullString(verified.Customer.Email)
+
+	planChanged := false
+	priorWasEnded := false
+	if hasExisting {
+		planChanged = plan.String() != existing.Plan ||
+			existing.BillingInterval == nil || *existing.BillingInterval != intervalStr ||
+			(planCode != nil && existing.PaystackPlanCode != nil && strings.TrimSpace(*existing.PaystackPlanCode) != "" && *planCode != strings.TrimSpace(*existing.PaystackPlanCode))
+		existingStatus := enums.SubscriptionStatus(existing.Status)
+		priorWasEnded = existingStatus == enums.SubscriptionStatusCanceled ||
+			existingStatus == enums.SubscriptionStatusNonRenewing ||
+			existingStatus == enums.SubscriptionStatusExpired
+	}
+
+	periodEnd := addBillingInterval(paidAt, interval)
+	if hasExisting && existing.CurrentPeriodEnd != nil && existing.CurrentPeriodEnd.UTC().After(periodEnd) &&
+		priorSubCode != "" && !planChanged && !isNewCheckout && !priorWasEnded && (subCode == nil || *subCode == priorSubCode) {
+		periodEnd = existing.CurrentPeriodEnd.UTC()
+	}
 
 	if hasExisting {
 		updates := db.Values{
@@ -1139,14 +1383,17 @@ func activateSubscription(
 		if custCode != nil {
 			updates["paystack_customer_code"] = *custCode
 		}
+		replacedSub := false
 		if subCode != nil {
 			updates["paystack_subscription_code"] = *subCode
 			if emailToken != nil {
 				updates["paystack_email_token"] = *emailToken
 			}
-		} else if priorSubCode != "" && (planCode == nil || existing.PaystackPlanCode == nil || *planCode != *existing.PaystackPlanCode) {
+			replacedSub = priorSubCode != "" && *subCode != priorSubCode && !priorWasEnded
+		} else if priorSubCode != "" && (planChanged || isNewCheckout || priorWasEnded) {
 			updates["paystack_subscription_code"] = nil
 			updates["paystack_email_token"] = nil
+			replacedSub = (planChanged || isNewCheckout) && !priorWasEnded
 		}
 		if planCode != nil {
 			updates["paystack_plan_code"] = *planCode
@@ -1175,7 +1422,7 @@ func activateSubscription(
 			if emailToken != nil {
 				existing.PaystackEmailToken = emailToken
 			}
-		} else if priorSubCode != "" && (planCode == nil || existing.PaystackPlanCode == nil || *planCode != *existing.PaystackPlanCode) {
+		} else if priorSubCode != "" && (planChanged || isNewCheckout || priorWasEnded) {
 			existing.PaystackSubscriptionCode = nil
 			existing.PaystackEmailToken = nil
 		}
@@ -1187,6 +1434,9 @@ func activateSubscription(
 		}
 		if billingEmail != nil {
 			existing.BillingEmail = billingEmail
+		}
+		if !replacedSub {
+			return existing, "", "", nil
 		}
 		return existing, priorSubCode, priorEmailToken, nil
 	}
@@ -1225,15 +1475,21 @@ func findSubscriptionForLifecycleWebhook(ctx context.Context, subCode, custCode 
 		return models.WorkspaceSubscription{}, false, nil
 	}
 	if custCode != "" {
-		sub, err := model.Query[models.WorkspaceSubscription]().
+		candidates, err := model.Query[models.WorkspaceSubscription]().
 			WhereEq("paystack_customer_code", custCode).
 			OrderByDesc("id").
-			First(ctx)
-		if err == nil {
-			return sub, true, nil
-		}
-		if !isNotFound(err) {
+			Get(ctx)
+		if err != nil {
 			return models.WorkspaceSubscription{}, false, err
+		}
+		if len(candidates) == 1 {
+			return candidates[0], true, nil
+		}
+		if len(candidates) > 1 {
+			slog.WarnContext(ctx, "Skipping ambiguous Paystack lifecycle webhook without subscription_code.",
+				"customer_code", custCode,
+				"match_count", len(candidates),
+			)
 		}
 	}
 	return models.WorkspaceSubscription{}, false, nil
@@ -1259,10 +1515,22 @@ func findSubscriptionForCreateWebhook(ctx context.Context, subCode, custCode, em
 		if err != nil {
 			return models.WorkspaceSubscription{}, false, err
 		}
+		var matches []models.WorkspaceSubscription
 		for _, candidate := range candidates {
 			if matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
-				return candidate, true, nil
+				matches = append(matches, candidate)
 			}
+		}
+		if len(matches) == 1 {
+			return matches[0], true, nil
+		}
+		if len(matches) > 1 {
+			slog.WarnContext(ctx, "Skipping ambiguous Paystack subscription.create webhook by customer_code.",
+				"customer_code", custCode,
+				"plan_code", planCode,
+				"match_count", len(matches),
+			)
+			return models.WorkspaceSubscription{}, false, nil
 		}
 	}
 	if trimmedEmail := strings.TrimSpace(email); trimmedEmail != "" {
@@ -1273,10 +1541,20 @@ func findSubscriptionForCreateWebhook(ctx context.Context, subCode, custCode, em
 		if err != nil {
 			return models.WorkspaceSubscription{}, false, err
 		}
+		var matches []models.WorkspaceSubscription
 		for _, candidate := range candidates {
 			if matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
-				return candidate, true, nil
+				matches = append(matches, candidate)
 			}
+		}
+		if len(matches) == 1 {
+			return matches[0], true, nil
+		}
+		if len(matches) > 1 {
+			slog.WarnContext(ctx, "Skipping ambiguous Paystack subscription.create webhook by billing_email.",
+				"plan_code", planCode,
+				"match_count", len(matches),
+			)
 		}
 	}
 	return models.WorkspaceSubscription{}, false, nil
@@ -1305,6 +1583,9 @@ func findStaleSubscription(ctx context.Context, teamID int64, paidAt time.Time) 
 		return models.WorkspaceSubscription{}, false, err
 	}
 	if existing.CurrentPeriodStart != nil && paidAt.Before(existing.CurrentPeriodStart.UTC()) {
+		return existing, true, nil
+	}
+	if existing.CanceledAt != nil && paidAt.Before(existing.CanceledAt.UTC()) {
 		return existing, true, nil
 	}
 	return existing, false, nil
