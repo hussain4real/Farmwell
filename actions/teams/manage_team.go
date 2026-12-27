@@ -249,21 +249,26 @@ func DeleteTeam(ctx context.Context, actor *models.User, team *models.Team) erro
 }
 
 // CandidateTeamIDsWithoutOtherBillingAdmins returns active team IDs (sorted ascending) that user
-// belongs to where the team is personal or no other owner/admin remains.
+// owns or administers where the team is a personal workspace owned by user or no other owner/admin remains.
 func CandidateTeamIDsWithoutOtherBillingAdmins(ctx context.Context, user *models.User) ([]int64, error) {
 	if user == nil {
 		return nil, nil
 	}
 
-	teamIDs, err := sortedUserTeamIDs(ctx, user.ID)
+	memberships, err := sortedUserMemberships(ctx, user.ID)
 	if err != nil {
 		return nil, err
 	}
 
-	candidates := make([]int64, 0, len(teamIDs))
-	for _, teamID := range teamIDs {
+	candidates := make([]int64, 0, len(memberships))
+	for _, m := range memberships {
+		role := enums.TeamRole(m.Role)
+		if role != enums.TeamRoleOwner && role != enums.TeamRoleAdmin {
+			continue
+		}
+
 		team, err := model.Query[models.Team]().
-			WhereEq("id", teamID).
+			WhereEq("id", m.TeamID).
 			WhereNull("deleted_at").
 			First(ctx)
 		if err != nil {
@@ -272,16 +277,16 @@ func CandidateTeamIDsWithoutOtherBillingAdmins(ctx context.Context, user *models
 			}
 			return nil, err
 		}
-		if team.IsPersonal {
-			candidates = append(candidates, teamID)
+		if team.IsPersonal && role == enums.TeamRoleOwner {
+			candidates = append(candidates, m.TeamID)
 			continue
 		}
-		otherAdmins, err := otherBillingAdminCount(ctx, teamID, user.ID)
+		otherAdmins, err := otherBillingAdminCount(ctx, m.TeamID, user.ID)
 		if err != nil {
 			return nil, err
 		}
 		if otherAdmins == 0 {
-			candidates = append(candidates, teamID)
+			candidates = append(candidates, m.TeamID)
 		}
 	}
 
@@ -289,8 +294,9 @@ func CandidateTeamIDsWithoutOtherBillingAdmins(ctx context.Context, user *models
 }
 
 // DeleteUserAccount atomically prepares recurring billing cleanup on any active team that would
-// be left without another owner/admin (and on personal teams), soft-deletes personal teams,
-// and deletes user. It returns team IDs that received newly queued Paystack cleanups.
+// be left without another owner/admin (and on personal teams owned by user), soft-deletes owned
+// personal teams after switching remaining members off them, and deletes user. It returns team
+// IDs that received newly queued Paystack cleanups.
 func DeleteUserAccount(ctx context.Context, user *models.User) ([]int64, error) {
 	if user == nil {
 		return nil, errors.New("teams: user is required")
@@ -298,15 +304,15 @@ func DeleteUserAccount(ctx context.Context, user *models.User) ([]int64, error) 
 
 	var queuedTeamIDs []int64
 	err := db.Transaction(ctx, func(tx context.Context) error {
-		teamIDs, err := sortedUserTeamIDs(tx, user.ID)
+		memberships, err := sortedUserMemberships(tx, user.ID)
 		if err != nil {
 			return err
 		}
 
 		now := date.Now(tx).UTC()
-		for _, teamID := range teamIDs {
+		for _, m := range memberships {
 			lockedTeam, err := model.Query[models.Team]().
-				WhereEq("id", teamID).
+				WhereEq("id", m.TeamID).
 				LockForUpdate().
 				First(tx)
 			if err != nil {
@@ -319,7 +325,26 @@ func DeleteUserAccount(ctx context.Context, user *models.User) ([]int64, error) 
 				continue
 			}
 
-			shouldCancelBilling := lockedTeam.IsPersonal
+			currentMembership, err := model.Query[models.Membership]().
+				WhereEq("team_id", lockedTeam.ID).
+				WhereEq("user_id", user.ID).
+				First(tx)
+			if err != nil {
+				if _, missing := errors.AsType[*db.NotFoundError](err); missing {
+					continue
+				}
+				return err
+			}
+
+			role := enums.TeamRole(currentMembership.Role)
+			isOwner := role == enums.TeamRoleOwner
+			isBillingAdmin := isOwner || role == enums.TeamRoleAdmin
+			if !isBillingAdmin {
+				continue
+			}
+
+			ownsPersonalTeam := lockedTeam.IsPersonal && isOwner
+			shouldCancelBilling := ownsPersonalTeam
 			if !shouldCancelBilling {
 				otherAdmins, err := otherBillingAdminCount(tx, lockedTeam.ID, user.ID)
 				if err != nil {
@@ -339,8 +364,23 @@ func DeleteUserAccount(ctx context.Context, user *models.User) ([]int64, error) 
 				queuedTeamIDs = append(queuedTeamIDs, lockedTeam.ID)
 			}
 
-			if lockedTeam.IsPersonal {
+			if ownsPersonalTeam {
+				affected, err := model.Query[models.User]().
+					WhereEq("current_team_id", lockedTeam.ID).
+					WhereNe("id", user.ID).
+					Get(tx)
+				if err != nil {
+					return err
+				}
+				for i := range affected {
+					if err := SwitchAfterLeaving(tx, &affected[i], &lockedTeam); err != nil {
+						return err
+					}
+				}
 				if _, err := db.Table("team_invitations").Where("team_id", "=", lockedTeam.ID).Delete(tx); err != nil {
+					return err
+				}
+				if _, err := db.Table("team_members").Where("team_id", "=", lockedTeam.ID).Delete(tx); err != nil {
 					return err
 				}
 				if err := model.Update(tx, &lockedTeam, db.Values{"deleted_at": now}); err != nil {
@@ -358,7 +398,7 @@ func DeleteUserAccount(ctx context.Context, user *models.User) ([]int64, error) 
 	return queuedTeamIDs, nil
 }
 
-func sortedUserTeamIDs(ctx context.Context, userID int64) ([]int64, error) {
+func sortedUserMemberships(ctx context.Context, userID int64) ([]models.Membership, error) {
 	memberships, err := model.Query[models.Membership]().
 		WhereEq("user_id", userID).
 		Get(ctx)
@@ -367,16 +407,16 @@ func sortedUserTeamIDs(ctx context.Context, userID int64) ([]int64, error) {
 	}
 
 	seen := make(map[int64]struct{}, len(memberships))
-	ids := make([]int64, 0, len(memberships))
+	out := make([]models.Membership, 0, len(memberships))
 	for _, m := range memberships {
 		if _, exists := seen[m.TeamID]; exists {
 			continue
 		}
 		seen[m.TeamID] = struct{}{}
-		ids = append(ids, m.TeamID)
+		out = append(out, m)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids, nil
+	sort.Slice(out, func(i, j int) bool { return out[i].TeamID < out[j].TeamID })
+	return out, nil
 }
 
 func otherBillingAdminCount(ctx context.Context, teamID, excludeUserID int64) (int, error) {

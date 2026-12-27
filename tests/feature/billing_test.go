@@ -4527,6 +4527,161 @@ func TestBillingDeletingSubscribedWorkspaceQueuesAndDisablesRecurringSubscriptio
 	}
 }
 
+func TestBillingInvitedMemberAccountDeletionSparesOwnersPersonalWorkspace(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+	start := now.Add(-10 * 24 * time.Hour)
+	end := now.Add(20 * 24 * time.Hour)
+
+	personalOwner := client.Create(factories.User)
+	ownerPers := models.Team{Name: "Owner Personal", Slug: "owner-personal-inv", IsPersonal: true}
+	if personalOwner.CurrentTeamID != nil {
+		if existing, err := model.Find[models.Team](client.Context(), *personalOwner.CurrentTeamID); err == nil && existing.IsPersonal {
+			ownerPers = existing
+		} else {
+			if err := model.Create(client.Context(), &ownerPers); err != nil {
+				t.Fatal(err)
+			}
+			if err := model.Create(client.Context(), &models.Membership{TeamID: ownerPers.ID, UserID: personalOwner.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		if err := model.Create(client.Context(), &ownerPers); err != nil {
+			t.Fatal(err)
+		}
+		if err := model.Create(client.Context(), &models.Membership{TeamID: ownerPers.ID, UserID: personalOwner.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cust, code, tok, plan, email := "CUS_owner_pers", "SUB_owner_pers", "tok_owner_pers", "PLN_pro_monthly", "ownerpers@farmwell.test"
+	sub := models.WorkspaceSubscription{
+		TeamID:                   ownerPers.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust,
+		PaystackSubscriptionCode: &code,
+		PaystackEmailToken:       &tok,
+		PaystackPlanCode:         &plan,
+		BillingEmail:             &email,
+		CurrentPeriodStart:       &start,
+		CurrentPeriodEnd:         &end,
+	}
+	if err := model.Create(client.Context(), &sub); err != nil {
+		t.Fatal(err)
+	}
+
+	invitedOperator := client.Create(factories.User)
+	invitedAdmin := client.Create(factories.User)
+	invitedMember := client.Create(factories.User)
+	for _, entry := range []struct {
+		user models.User
+		role enums.TeamRole
+	}{
+		{invitedOperator, enums.TeamRoleOperator},
+		{invitedAdmin, enums.TeamRoleAdmin},
+		{invitedMember, enums.TeamRoleMember},
+	} {
+		if err := model.Create(client.Context(), &models.Membership{
+			TeamID: ownerPers.ID,
+			UserID: entry.user.ID,
+			Role:   entry.role.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := model.Update(client.Context(), &invitedMember, db.Values{"current_team_id": ownerPers.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertOwnerPersIntact := func(label string) {
+		t.Helper()
+		client.Refresh(&ownerPers)
+		if ownerPers.DeletedAt != nil {
+			t.Fatalf("%s: expected owner personal workspace kept alive, got deleted_at=%v", label, ownerPers.DeletedAt)
+		}
+		gotSub, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", ownerPers.ID).First(client.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotSub.Status != enums.SubscriptionStatusActive.String() || gotSub.PaystackSubscriptionCode == nil || *gotSub.PaystackSubscriptionCode != code {
+			t.Fatalf("%s: expected owner personal subscription active (%s), got %+v", label, code, gotSub)
+		}
+		mu.Lock()
+		calls := append([]string(nil), disabledCalls...)
+		mu.Unlock()
+		if len(calls) != 0 {
+			t.Fatalf("%s: expected no Paystack disable calls, got %v", label, calls)
+		}
+	}
+
+	// Deleting an invited operator leaves the owner's personal workspace and billing intact.
+	client.ActingAs(&invitedOperator).WithoutRedirects().
+		DeleteJSON("/settings/profile", map[string]any{"password": "password"}).
+		AssertRedirect("/").
+		AssertGuest()
+	client.AssertModelMissing(&invitedOperator)
+	assertOwnerPersIntact("after operator deletion")
+
+	// Deleting an invited admin leaves the owner's personal workspace and billing intact.
+	client.ActingAs(&invitedAdmin).WithoutRedirects().
+		DeleteJSON("/settings/profile", map[string]any{"password": "password"}).
+		AssertRedirect("/").
+		AssertGuest()
+	client.AssertModelMissing(&invitedAdmin)
+	assertOwnerPersIntact("after admin deletion")
+
+	// Deleting the personal workspace owner soft-deletes it, disables Paystack, clears memberships,
+	// and switches the remaining member off the deleted personal workspace.
+	client.ActingAs(&personalOwner).WithoutRedirects().
+		DeleteJSON("/settings/profile", map[string]any{"password": "password"}).
+		AssertRedirect("/").
+		AssertGuest()
+	client.AssertModelMissing(&personalOwner)
+
+	client.Refresh(&ownerPers)
+	if ownerPers.DeletedAt == nil {
+		t.Fatalf("expected owner personal workspace soft-deleted after owner deletion")
+	}
+	remainingMembers, err := db.Table("team_members").Where("team_id", "=", ownerPers.ID).Count(client.Context())
+	if err != nil || remainingMembers != 0 {
+		t.Fatalf("expected owner personal workspace members cleared, got count=%d err=%v", remainingMembers, err)
+	}
+	client.Refresh(&invitedMember)
+	if invitedMember.CurrentTeamID != nil && *invitedMember.CurrentTeamID == ownerPers.ID {
+		t.Fatalf("expected remaining member switched off deleted personal workspace %d", ownerPers.ID)
+	}
+	mu.Lock()
+	finalCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(finalCalls) != 1 || finalCalls[0] != "SUB_owner_pers:tok_owner_pers" {
+		t.Fatalf("expected [SUB_owner_pers:tok_owner_pers] disabled on owner deletion, got %v", finalCalls)
+	}
+}
+
 func TestBillingRenewalDeliveredAfterCancelPreservesPaidPeriod(t *testing.T) {
 	var (
 		mu            sync.Mutex
