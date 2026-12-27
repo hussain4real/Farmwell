@@ -5,6 +5,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"app/enums"
 	"app/middleware"
 	"app/models"
+	"app/services"
 	"app/support"
 )
 
@@ -777,4 +779,307 @@ func TestBillingReconcileSubscriptionsRemindersAndExpiry(t *testing.T) {
 			t.Fatalf("%s: expected farm data preserved, count=%d err=%v", tc.name, farms, err)
 		}
 	}
+}
+
+func TestBillingPartialPlanConfigRejectsCheckout(t *testing.T) {
+	var initCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/transaction/initialize" {
+			initCalls++
+		}
+		http.Error(w, "unexpected paystack call", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{
+		"PAYSTACK_BASE_URL":        srv.URL,
+		"PAYSTACK_PLAN_PRO_ANNUAL": "",
+	})
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Partial Plan Farm", "partial-plan-farm", enums.WorkspacePlanStarter, owner)
+
+	_, err := billingactions.InitializeCheckout(
+		client.Context(),
+		&team,
+		&owner,
+		enums.WorkspacePlanPro,
+		enums.BillingIntervalAnnual,
+		"owner@farmwell.test",
+		"https://app.farmwell.test/partial-plan-farm/billing/callback",
+	)
+	if !errors.Is(err, billingactions.ErrBillingUnavailable) {
+		t.Fatalf("expected ErrBillingUnavailable for missing annual plan code, got %v", err)
+	}
+	if initCalls != 0 {
+		t.Fatalf("expected 0 Paystack initialize calls, got %d", initCalls)
+	}
+}
+
+func TestBillingCallbackIdempotentAfterCancel(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+		refA          string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			refA = req.Reference
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/idem",
+					"access_code":       "acc_idem",
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":        55501,
+					"status":    "success",
+					"reference": ref,
+					"amount":    1500000,
+					"currency":  "NGN",
+					"paid_at":   "2026-12-27T09:00:00Z",
+					"plan":      "PLN_pro_monthly",
+					"customer": map[string]any{
+						"customer_code": "CUS_idem",
+						"email":         "idem@farmwell.test",
+					},
+					"subscription": map[string]any{
+						"subscription_code": "SUB_idem",
+						"email_token":       "tok_idem",
+					},
+					"metadata": map[string]any{
+						"team_id":          teamIDFromRef(t, ref),
+						"plan":             "pro",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Idempotent Farm", "idempotent-farm", enums.WorkspacePlanStarter, owner)
+
+	checkoutRes := billingInertiaClient(client.ActingAs(&owner)).
+		PostJSON(middleware.TeamPath(team.Slug, "billing/checkout"), map[string]any{
+			"plan":     "pro",
+			"interval": "monthly",
+			"email":    "idem@farmwell.test",
+		})
+	checkoutRes.AssertStatus(http.StatusConflict)
+
+	client.ActingAs(&owner).
+		Get(middleware.TeamPath(team.Slug, "billing/callback") + "?reference=" + url.QueryEscape(refA)).
+		AssertRedirect(middleware.TeamPath(team.Slug, "billing"))
+
+	client.ActingAs(&owner).
+		Post(middleware.TeamPath(team.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team.Slug, "billing"))
+
+	// Revisiting the already-succeeded callback must not resurrect active status or clear canceled_at.
+	client.ActingAs(&owner).
+		Get(middleware.TeamPath(team.Slug, "billing/callback") + "?reference=" + url.QueryEscape(refA)).
+		AssertRedirect(middleware.TeamPath(team.Slug, "billing"))
+
+	sub, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Status != enums.SubscriptionStatusNonRenewing.String() || sub.CanceledAt == nil {
+		t.Fatalf("expected replayed callback to keep non_renewing with canceled_at set, got %+v", sub)
+	}
+	mu.Lock()
+	gotCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 1 || gotCalls[0] != "SUB_idem:tok_idem" {
+		t.Fatalf("expected only cancel disable call, got %v", gotCalls)
+	}
+}
+
+func TestBillingWebhookUpgradeCleanupAndSupersededEventsIgnored(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+		upgradeRef    = "fw-upgrade-wh-1"
+	)
+	var teamID int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":        77702,
+					"status":    "success",
+					"reference": upgradeRef,
+					"amount":    4500000,
+					"currency":  "NGN",
+					"paid_at":   "2026-12-27T10:00:00Z",
+					"plan":      "PLN_investor_monthly",
+					"customer": map[string]any{
+						"customer_code": "CUS_upg",
+						"email":         "upg@farmwell.test",
+					},
+					"metadata": map[string]any{
+						"team_id":          teamID,
+						"plan":             "investor",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Upgrade WH Farm", "upgrade-wh-farm", enums.WorkspacePlanPro, owner)
+	teamID = team.ID
+
+	now := date.Now(client.Context()).UTC()
+	oldCode := "SUB_old"
+	oldToken := "tok_old"
+	oldCust := "CUS_upg"
+	oldPlan := "PLN_pro_monthly"
+	oldEnd := now.Add(20 * 24 * time.Hour)
+	oldSub := models.WorkspaceSubscription{
+		TeamID:                   team.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &oldCust,
+		PaystackSubscriptionCode: &oldCode,
+		PaystackEmailToken:       &oldToken,
+		PaystackPlanCode:         &oldPlan,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &oldSub); err != nil {
+		t.Fatal(err)
+	}
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Webhook-first upgrade charge without a subscription_code clears the old link and disables SUB_old post-commit.
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 77702,
+			"reference": "%s",
+			"amount": 4500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_investor_monthly",
+			"customer": {"customer_code": "CUS_upg", "email": "upg@farmwell.test"},
+			"metadata": {"team_id": %d, "plan": "investor", "billing_interval": "monthly"}
+		}
+	}`, upgradeRef, now.Format(time.RFC3339), team.ID)))
+
+	mu.Lock()
+	gotDisabled := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotDisabled) != 1 || gotDisabled[0] != "SUB_old:tok_old" {
+		t.Fatalf("expected webhook-first upgrade to disable SUB_old:tok_old once, got %v", gotDisabled)
+	}
+
+	// Intermediate state: subscription code is NULL awaiting subscription.create for PLN_investor_monthly.
+	sub, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.PaystackSubscriptionCode != nil || sub.Plan != enums.WorkspacePlanInvestor.String() || sub.Status != enums.SubscriptionStatusActive.String() {
+		t.Fatalf("unexpected intermediate upgraded subscription: %+v", sub)
+	}
+
+	// Superseded lifecycle events for SUB_old must be ignored even while subscription_code is NULL.
+	sendModern([]byte(`{"event":"subscription.disable","data":{"subscription_code":"SUB_old","customer":{"customer_code":"CUS_upg"}}}`))
+	sendModern([]byte(`{"event":"subscription.not_renew","data":{"subscription_code":"SUB_old","customer":{"customer_code":"CUS_upg"}}}`))
+	sendModern([]byte(`{"event":"invoice.payment_failed","data":{"invoice_code":"INV_old","subscription":{"subscription_code":"SUB_old"},"customer":{"customer_code":"CUS_upg"}}}`))
+
+	// Stale subscription.create for SUB_old (PLN_pro_monthly) must not attach to PLN_investor_monthly row.
+	sendModern([]byte(`{"event":"subscription.create","data":{"subscription_code":"SUB_old","email_token":"tok_old","customer":{"customer_code":"CUS_upg","email":"upg@farmwell.test"},"plan":{"plan_code":"PLN_pro_monthly"}}}`))
+
+	sub, _ = model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if sub.Status != enums.SubscriptionStatusActive.String() || sub.Plan != enums.WorkspacePlanInvestor.String() || sub.PaystackSubscriptionCode != nil {
+		t.Fatalf("expected superseded events ignored while unlinked, got %+v", sub)
+	}
+
+	// Matching subscription.create for PLN_investor_monthly attaches SUB_new cleanly.
+	sendModern([]byte(`{"event":"subscription.create","data":{"subscription_code":"SUB_new","email_token":"tok_new","customer":{"customer_code":"CUS_upg","email":"upg@farmwell.test"},"plan":{"plan_code":"PLN_investor_monthly"}}}`))
+	sub, _ = model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if sub.PaystackSubscriptionCode == nil || *sub.PaystackSubscriptionCode != "SUB_new" {
+		t.Fatalf("expected SUB_new attached, got %+v", sub)
+	}
+
+	// Late browser callback for the already-succeeded upgrade ref is a safe no-op.
+	client.ActingAs(&owner).
+		Get(middleware.TeamPath(team.Slug, "billing/callback") + "?reference=" + url.QueryEscape(upgradeRef)).
+		AssertRedirect(middleware.TeamPath(team.Slug, "billing"))
+
+	// Superseded lifecycle events for SUB_old remain ignored after SUB_new is linked.
+	sendModern([]byte(`{"event":"subscription.disable","data":{"subscription_code":"SUB_old","customer":{"customer_code":"CUS_upg"}}}`))
+	sendModern([]byte(`{"event":"invoice.payment_failed","data":{"invoice_code":"INV_old_2","subscription":{"subscription_code":"SUB_old"},"customer":{"customer_code":"CUS_upg"}}}`))
+
+	sub, _ = model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if sub.Status != enums.SubscriptionStatusActive.String() || sub.PaystackSubscriptionCode == nil || *sub.PaystackSubscriptionCode != "SUB_new" {
+		t.Fatalf("expected SUB_new to stay active after late SUB_old events, got %+v", sub)
+	}
+	mu.Lock()
+	gotFinalDisabled := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotFinalDisabled) != 1 {
+		t.Fatalf("expected SUB_old disabled only once, got %v", gotFinalDisabled)
+	}
+}
+
+func teamIDFromRef(t *testing.T, ref string) int64 {
+	t.Helper()
+	parts := strings.Split(ref, "-")
+	if len(parts) < 3 {
+		t.Fatalf("unexpected reference format: %q", ref)
+	}
+	var id int64
+	if _, err := fmt.Sscanf(parts[1], "%d", &id); err != nil {
+		t.Fatalf("parse team id from %q: %v", ref, err)
+	}
+	return id
 }

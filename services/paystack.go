@@ -80,8 +80,8 @@ type PublicPlanPrice struct {
 	MonthlyUsdDisplay        int    `json:"monthlyUsdDisplay"`
 	AnnualUsdDisplay         int    `json:"annualUsdDisplay"`
 	Popular                  bool   `json:"popular,omitempty"`
-	CheckoutAvailableMonthly bool   `json:"checkoutAvailableMonthly,omitempty"`
-	CheckoutAvailableAnnual  bool   `json:"checkoutAvailableAnnual,omitempty"`
+	CheckoutAvailableMonthly bool   `json:"checkoutAvailableMonthly"`
+	CheckoutAvailableAnnual  bool   `json:"checkoutAvailableAnnual"`
 }
 
 // PaystackEnabled reports whether Paystack checkout is configured with a secret key.

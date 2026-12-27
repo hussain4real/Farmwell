@@ -321,3 +321,41 @@ func TestPaystackClientEndpoints(t *testing.T) {
 		t.Fatal("expected error for 404 verify response")
 	}
 }
+
+func TestPublicCatalogSerializesFalseCheckoutAvailability(t *testing.T) {
+	cfg := services.BillingConfig{
+		PaystackSecretKey:      "sk_test_secret",
+		PaystackPlanProMonthly: "PLN_pro_monthly",
+		PaystackPlanProAnnual:  "",
+	}
+
+	raw, err := json.Marshal(cfg.PublicCatalog())
+	if err != nil {
+		t.Fatalf("marshal catalog: %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal catalog: %v", err)
+	}
+	plans, _ := decoded["plans"].([]any)
+	var pro map[string]any
+	for _, entry := range plans {
+		m, _ := entry.(map[string]any)
+		if m["key"] == "pro" {
+			pro = m
+			break
+		}
+	}
+	if pro == nil {
+		t.Fatalf("expected pro plan in catalog: %s", string(raw))
+	}
+	monthly, hasMonthly := pro["checkoutAvailableMonthly"]
+	annual, hasAnnual := pro["checkoutAvailableAnnual"]
+	if !hasMonthly || monthly != true {
+		t.Fatalf("expected checkoutAvailableMonthly=true present, got %v (present=%v): %s", monthly, hasMonthly, string(raw))
+	}
+	if !hasAnnual || annual != false {
+		t.Fatalf("expected checkoutAvailableAnnual=false present, got %v (present=%v): %s", annual, hasAnnual, string(raw))
+	}
+}
