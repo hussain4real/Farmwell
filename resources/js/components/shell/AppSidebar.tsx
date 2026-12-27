@@ -53,10 +53,11 @@ export function AppSidebar() {
 
     const slug = currentTeam?.slug ?? '';
     const investorMode = currentTeamFeatures?.investorMode === true;
-    const allowsAssistant =
-        currentTeamFeatures?.billing?.canUseAssistant ??
-        currentTeamFeatures?.plan?.allowsAssistant === true;
     const billing = currentTeamFeatures?.billing;
+    const allowsAssistant =
+        billing?.effectivePlan === 'starter' ||
+        (billing?.canUseAssistant ??
+            currentTeamFeatures?.plan?.allowsAssistant === true);
 
     const investorOnly =
         currentTeamPermissions?.canViewInvestorPortal === true &&

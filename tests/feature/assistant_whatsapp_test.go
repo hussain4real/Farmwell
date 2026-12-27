@@ -217,9 +217,14 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
 	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
 
-	// Starter plan is rejected with 403 after monthly assistant quota is exhausted.
+	// Starter plan keeps history readable after monthly quota exhaustion, while new prompts return 403.
 	client.ActingAs(&owner).
 		GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant")).
+		AssertOK()
+	client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(starterTeam.Slug, "assistant/messages"), map[string]any{
+			"message": "Should be blocked after quota exhaustion",
+		}).
 		AssertForbidden()
 
 	// Inertia shell renders assistant/Index.
@@ -1167,9 +1172,12 @@ func TestAssistantConversationsPaginationSearchAndRename(t *testing.T) {
 	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
 	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
 
-	// Unauthenticated requests are rejected; starter plan is forbidden once quota is exhausted.
+	// Unauthenticated requests are rejected; starter plan keeps history readable at quota limit while blocking new prompts.
 	client.GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations")).AssertUnauthorized()
-	client.ActingAs(&owner).GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant/conversations")).AssertForbidden()
+	client.ActingAs(&owner).GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant/conversations")).AssertOK()
+	client.ActingAs(&owner).PostJSON(middleware.TeamPath(starterTeam.Slug, "assistant/messages"), map[string]any{
+		"message": "Blocked after monthly quota",
+	}).AssertForbidden()
 
 	ownerUserID := assistant.OwnerForMembership(ownerMembership).UserID
 	otherUserID := assistant.OwnerForMembership(otherMembership).UserID

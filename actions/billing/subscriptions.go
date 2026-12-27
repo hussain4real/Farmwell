@@ -358,8 +358,8 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 		return nil, err
 	}
 
-	if !skipActivation && updatedSub.ID != 0 && (updatedSub.PaystackSubscriptionCode == nil || strings.TrimSpace(*updatedSub.PaystackSubscriptionCode) == "") {
-		if reconciled, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, checkoutCreatedAt, priorSubCode); recErr != nil {
+	if !skipActivation && updatedSub.ID != 0 && subscriptionNeedsPaystackCredentials(updatedSub) {
+		if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, checkoutCreatedAt, priorSubCode); recErr != nil {
 			slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event after checkout.",
 				"team_id", team.ID,
 				"error", recErr,
@@ -1086,11 +1086,11 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 	teamID := team.ID
 	buildPostCommits := func() []func(context.Context) {
 		var fns []func(context.Context)
-		if !skipActivation && updatedSub.ID != 0 && (updatedSub.PaystackSubscriptionCode == nil || strings.TrimSpace(*updatedSub.PaystackSubscriptionCode) == "") {
+		if !skipActivation && updatedSub.ID != 0 && subscriptionNeedsPaystackCredentials(updatedSub) {
 			capturedCreatedAt := checkoutCreatedAt
 			capturedPrior := priorSubCode
 			fns = append(fns, func(postCtx context.Context) {
-				if _, recErr := reconcilePendingSubscriptionCreateForTeam(postCtx, teamID, capturedCreatedAt, capturedPrior); recErr != nil {
+				if _, _, recErr := reconcilePendingSubscriptionCreateForTeam(postCtx, teamID, capturedCreatedAt, capturedPrior); recErr != nil {
 					slog.WarnContext(postCtx, "Failed to correlate pending Paystack subscription.create event after charge.success.",
 						"team_id", teamID,
 						"error", recErr,
@@ -1319,8 +1319,13 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 	return completedCount, nil
 }
 
+func subscriptionNeedsPaystackCredentials(sub models.WorkspaceSubscription) bool {
+	return sub.PaystackSubscriptionCode == nil || strings.TrimSpace(*sub.PaystackSubscriptionCode) == "" ||
+		sub.PaystackEmailToken == nil || strings.TrimSpace(*sub.PaystackEmailToken) == ""
+}
+
 // ReconcilePendingSubscriptionCreates correlates preserved subscription.create webhook events
-// with active or past_due workspace subscriptions that are still awaiting a Paystack subscription code.
+// with active or past_due workspace subscriptions that are still awaiting a Paystack subscription code or email token.
 func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 	subs, err := model.Query[models.WorkspaceSubscription]().
 		WhereIn("status", []string{
@@ -1335,23 +1340,26 @@ func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 
 	linked := 0
 	for _, sub := range subs {
-		if sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "" {
+		if !subscriptionNeedsPaystackCredentials(sub) {
 			continue
 		}
-		reconciled, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, sub.TeamID, nil, "")
+		_, updated, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, sub.TeamID, nil, "")
 		if recErr != nil {
 			return linked, recErr
 		}
-		if reconciled != nil && reconciled.PaystackSubscriptionCode != nil && strings.TrimSpace(*reconciled.PaystackSubscriptionCode) != "" {
+		if updated {
 			linked++
 		}
 	}
 	return linked, nil
 }
 
-func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64, checkoutCreatedAt *time.Time, priorSubCode string) (*models.WorkspaceSubscription, error) {
+func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64, checkoutCreatedAt *time.Time, priorSubCode string) (*models.WorkspaceSubscription, bool, error) {
 	now := date.Now(ctx).UTC()
-	var result *models.WorkspaceSubscription
+	var (
+		result  *models.WorkspaceSubscription
+		updated bool
+	)
 
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		// Strict lock order: billing_webhook_events before workspace_subscriptions.
@@ -1376,11 +1384,16 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			return err
 		}
 		result = &lockedSub
-		if lockedSub.PaystackSubscriptionCode != nil && strings.TrimSpace(*lockedSub.PaystackSubscriptionCode) != "" {
+		if !subscriptionNeedsPaystackCredentials(lockedSub) {
 			return nil
 		}
 		if len(pendingEvents) == 0 {
 			return nil
+		}
+
+		existingSubCode := ""
+		if lockedSub.PaystackSubscriptionCode != nil {
+			existingSubCode = strings.TrimSpace(*lockedSub.PaystackSubscriptionCode)
 		}
 
 		type pendingMatch struct {
@@ -1401,16 +1414,25 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 		}
 
 		for _, ev := range pendingEvents {
-			if ev.CreatedAt.UTC().Before(cutoff) {
-				continue
-			}
-			if checkoutCutoff != nil && ev.CreatedAt.UTC().Before(*checkoutCutoff) {
-				continue
-			}
 			data := mapField(ev.Payload.V, "data")
 			subCode := stringField(data, "subscription_code")
-			if subCode == "" || (priorTrimmed != "" && subCode == priorTrimmed) {
+			if subCode == "" {
 				continue
+			}
+			exactCodeMatch := existingSubCode != "" && subCode == existingSubCode
+			if existingSubCode != "" && !exactCodeMatch {
+				continue
+			}
+			if !exactCodeMatch {
+				if ev.CreatedAt.UTC().Before(cutoff) {
+					continue
+				}
+				if checkoutCutoff != nil && ev.CreatedAt.UTC().Before(*checkoutCutoff) {
+					continue
+				}
+				if priorTrimmed != "" && subCode == priorTrimmed {
+					continue
+				}
 			}
 			superseded, supErr := isSupersededSubscriptionCodeTx(txCtx, subCode)
 			if supErr != nil {
@@ -1434,6 +1456,16 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			planObj := mapField(data, "plan")
 			planCode := firstNonEmpty(stringField(planObj, "plan_code"), stringField(data, "plan"))
 			nextPayment := parseWebhookTime(stringField(data, "next_payment_date"))
+
+			if exactCodeMatch {
+				if emailToken == "" {
+					continue
+				}
+				if lockedSub.PaystackPlanCode != nil && strings.TrimSpace(*lockedSub.PaystackPlanCode) != "" &&
+					planCode != "" && strings.TrimSpace(*lockedSub.PaystackPlanCode) != planCode {
+					continue
+				}
+			}
 
 			matchedSub, found, findErr := findSubscriptionForCreateWebhook(txCtx, subCode, custCode, custEmail, planCode)
 			if findErr != nil {
@@ -1463,8 +1495,9 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 		}
 
 		m := matches[0]
-		updates := db.Values{
-			"paystack_subscription_code": m.subCode,
+		updates := db.Values{}
+		if existingSubCode == "" {
+			updates["paystack_subscription_code"] = m.subCode
 		}
 		if m.emailToken != "" {
 			updates["paystack_email_token"] = m.emailToken
@@ -1482,6 +1515,9 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			updates["current_period_end"] = np
 			updatedPeriodEnd = &np
 		}
+		if len(updates) == 0 {
+			return nil
+		}
 		if err := model.Update(txCtx, &lockedSub, updates); err != nil {
 			return err
 		}
@@ -1491,8 +1527,10 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 		}); err != nil {
 			return err
 		}
-		subCodeCopy := m.subCode
-		lockedSub.PaystackSubscriptionCode = &subCodeCopy
+		if existingSubCode == "" {
+			subCodeCopy := m.subCode
+			lockedSub.PaystackSubscriptionCode = &subCodeCopy
+		}
 		if m.emailToken != "" {
 			tokCopy := m.emailToken
 			lockedSub.PaystackEmailToken = &tokCopy
@@ -1508,13 +1546,14 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 		if updatedPeriodEnd != nil {
 			lockedSub.CurrentPeriodEnd = updatedPeriodEnd
 		}
+		updated = true
 		result = &lockedSub
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return result, nil
+	return result, updated, nil
 }
 
 func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]any, now time.Time) (webhookHandleResult, error) {
@@ -1622,7 +1661,17 @@ func handleSubscriptionNotRenewWebhookTx(txCtx context.Context, data map[string]
 		return webhookHandleResult{markProcessed: true}, nil
 	}
 	lockedStatus := enums.SubscriptionStatus(locked.Status)
-	if lockedStatus == enums.SubscriptionStatusCanceled || lockedStatus == enums.SubscriptionStatusExpired {
+	if lockedStatus == enums.SubscriptionStatusCanceled {
+		return webhookHandleResult{markProcessed: true}, nil
+	}
+	if lockedStatus == enums.SubscriptionStatusExpired {
+		if locked.CanceledAt == nil {
+			if err := model.Update(txCtx, &locked, db.Values{
+				"canceled_at": now,
+			}); err != nil {
+				return webhookHandleResult{}, err
+			}
+		}
 		return webhookHandleResult{markProcessed: true}, nil
 	}
 	if err := model.Update(txCtx, &locked, db.Values{
@@ -1964,6 +2013,7 @@ func activateSubscription(
 
 	planChanged := false
 	priorWasEnded := false
+	priorRemotelyCanceled := false
 	if hasExisting {
 		planChanged = plan.String() != existing.Plan ||
 			existing.BillingInterval == nil || *existing.BillingInterval != intervalStr ||
@@ -1972,6 +2022,9 @@ func activateSubscription(
 		priorWasEnded = existingStatus == enums.SubscriptionStatusCanceled ||
 			existingStatus == enums.SubscriptionStatusNonRenewing ||
 			existingStatus == enums.SubscriptionStatusExpired
+		priorRemotelyCanceled = existingStatus == enums.SubscriptionStatusCanceled ||
+			existingStatus == enums.SubscriptionStatusNonRenewing ||
+			(existingStatus == enums.SubscriptionStatusExpired && existing.CanceledAt != nil)
 	}
 
 	periodEnd := addBillingInterval(paidAt, interval)
@@ -1997,12 +2050,14 @@ func activateSubscription(
 			updates["paystack_subscription_code"] = *subCode
 			if emailToken != nil {
 				updates["paystack_email_token"] = *emailToken
+			} else if priorSubCode != "" && *subCode != priorSubCode {
+				updates["paystack_email_token"] = nil
 			}
-			replacedSub = priorSubCode != "" && *subCode != priorSubCode && !priorWasEnded
-		} else if priorSubCode != "" && !attachedForThisCheckout && (planChanged || isNewCheckout || priorWasEnded) {
+			replacedSub = priorSubCode != "" && *subCode != priorSubCode && !priorRemotelyCanceled
+		} else if priorSubCode != "" && !attachedForThisCheckout && (planChanged || isNewCheckout || priorRemotelyCanceled) {
 			updates["paystack_subscription_code"] = nil
 			updates["paystack_email_token"] = nil
-			replacedSub = (planChanged || isNewCheckout) && !priorWasEnded
+			replacedSub = (planChanged || isNewCheckout) && !priorRemotelyCanceled
 		}
 		if planCode != nil {
 			updates["paystack_plan_code"] = *planCode
@@ -2030,8 +2085,10 @@ func activateSubscription(
 			existing.PaystackSubscriptionCode = subCode
 			if emailToken != nil {
 				existing.PaystackEmailToken = emailToken
+			} else if priorSubCode != "" && *subCode != priorSubCode {
+				existing.PaystackEmailToken = nil
 			}
-		} else if priorSubCode != "" && !attachedForThisCheckout && (planChanged || isNewCheckout || priorWasEnded) {
+		} else if priorSubCode != "" && !attachedForThisCheckout && (planChanged || isNewCheckout || priorRemotelyCanceled) {
 			existing.PaystackSubscriptionCode = nil
 			existing.PaystackEmailToken = nil
 		}

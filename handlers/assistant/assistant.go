@@ -39,7 +39,7 @@ func Index(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -270,7 +270,7 @@ func Conversations(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -304,7 +304,7 @@ func Update(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -605,7 +605,7 @@ func Attachment(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -679,7 +679,7 @@ func Suggestions(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -745,6 +745,14 @@ func Suggestions(r *web.Request) *web.Response {
 		if normalized := normalizeSuggestions(items); len(normalized) > 0 {
 			return web.JSON(map[string]any{"suggestions": normalized})
 		}
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		return web.JSON(map[string]any{"suggestions": []string{}})
 	}
 
 	var lines []string
@@ -897,7 +905,7 @@ func Destroy(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}

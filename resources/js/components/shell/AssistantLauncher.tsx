@@ -66,18 +66,33 @@ function AssistantLauncherTrigger({
                                 for unlimited Web &amp; WhatsApp AI assistance.
                             </p>
                         </div>
-                        <Button asChild size="sm" className="w-full">
-                            <Link
-                                href={routes.billing.show(teamSlug)}
-                                onClick={() => setOpen(false)}
+                        <div className="flex flex-col gap-2">
+                            <Button asChild size="sm" className="w-full">
+                                <Link
+                                    href={routes.billing.show(teamSlug)}
+                                    onClick={() => setOpen(false)}
+                                >
+                                    View plans &amp; billing
+                                    <ArrowRight
+                                        className="ml-1.5 size-3.5"
+                                        aria-hidden="true"
+                                    />
+                                </Link>
+                            </Button>
+                            <Button
+                                asChild
+                                size="sm"
+                                variant="outline"
+                                className="w-full"
                             >
-                                View plans &amp; billing
-                                <ArrowRight
-                                    className="ml-1.5 size-3.5"
-                                    aria-hidden="true"
-                                />
-                            </Link>
-                        </Button>
+                                <Link
+                                    href={routes.assistant.index(teamSlug)}
+                                    onClick={() => setOpen(false)}
+                                >
+                                    View past conversations
+                                </Link>
+                            </Button>
+                        </div>
                     </PopoverContent>
                 </Popover>
             </div>

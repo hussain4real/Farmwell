@@ -232,10 +232,20 @@ export function useFarmwellAssistant(
 ) {
     const page = usePage();
     const currentTeam = page.props.currentTeam ?? null;
+    const billing = page.props.currentTeamFeatures?.billing;
+    const allowsAssistantPlan =
+        page.props.currentTeamFeatures?.plan?.allowsAssistant === true;
+    const canAccessAssistant = Boolean(
+        currentTeam &&
+        !page.props.platformAccess &&
+        (allowsAssistantPlan ||
+            billing?.effectivePlan === 'starter' ||
+            billing?.canUseAssistant === true),
+    );
     const canUseAssistant = Boolean(
         currentTeam &&
         !page.props.platformAccess &&
-        page.props.currentTeamFeatures?.plan?.allowsAssistant === true,
+        (billing?.canUseAssistant ?? allowsAssistantPlan),
     );
     const draftAuthScope = assistantDraftAuthScope({
         userId: page.props.auth?.user?.id,
@@ -617,6 +627,7 @@ export function useFarmwellAssistant(
     const isCrossWorkspaceContext = Boolean(
         scopedTeam && currentTeam && scopedTeam.slug !== currentTeam.slug,
     );
+    const canSendPrompts = isCrossWorkspaceContext || canUseAssistant;
 
     const assistantScopeKey = [
         currentTeam?.slug ?? '',
@@ -658,6 +669,7 @@ export function useFarmwellAssistant(
     }, []);
 
     const canSend =
+        canSendPrompts &&
         !streaming &&
         !loadingHistory &&
         pendingApprovals.length === 0 &&
@@ -936,7 +948,7 @@ export function useFarmwellAssistant(
             if (
                 !slug ||
                 !conversationId ||
-                !canUseAssistant ||
+                !canSendPrompts ||
                 streamingRef.current ||
                 pendingApprovalsRef.current.length > 0
             ) {
@@ -992,7 +1004,7 @@ export function useFarmwellAssistant(
                 }
             }
         },
-        [canUseAssistant, scrollDown, setFollowUpSuggestionsSync],
+        [canSendPrompts, scrollDown, setFollowUpSuggestionsSync],
     );
 
     const loadHistory = useCallback(
@@ -1004,7 +1016,7 @@ export function useFarmwellAssistant(
             const team = activeTeamRef.current;
             const slug = team?.slug;
 
-            if (!slug || !canUseAssistant) {
+            if (!slug || !canAccessAssistant) {
                 return;
             }
 
@@ -1214,7 +1226,7 @@ export function useFarmwellAssistant(
         },
         [
             applyPendingRenames,
-            canUseAssistant,
+            canAccessAssistant,
             isCrossWorkspaceContext,
             refreshActiveServerSearch,
             revokeOptimisticPreviewUrls,
@@ -1870,6 +1882,7 @@ export function useFarmwellAssistant(
 
             if (
                 !slug ||
+                !canSendPrompts ||
                 (!text && filesToSend.length === 0) ||
                 countMessageChars(text) > MAX_ASSISTANT_MESSAGE_LENGTH ||
                 streamingRef.current ||
@@ -2126,6 +2139,7 @@ export function useFarmwellAssistant(
         },
         [
             abortActiveStream,
+            canSendPrompts,
             fetchFollowUpSuggestions,
             handleAssistantResponse,
             loadHistory,
@@ -2421,7 +2435,7 @@ export function useFarmwellAssistant(
         const trimmed = conversationSearchQuery.trim();
         const slug = activeTeam?.slug;
 
-        if (!trimmed || !slug || !canUseAssistant || !hasMoreConversations) {
+        if (!trimmed || !slug || !canAccessAssistant || !hasMoreConversations) {
             abortConversationSearch();
             serverSearchActiveRef.current = false;
 
@@ -2563,7 +2577,7 @@ export function useFarmwellAssistant(
         abortConversationSearch,
         activeTeam?.slug,
         applyPendingRenames,
-        canUseAssistant,
+        canAccessAssistant,
         conversationSearchQuery,
         hasMoreConversations,
         searchRevision,
@@ -2609,7 +2623,11 @@ export function useFarmwellAssistant(
     const loadMoreConversations = useCallback(async (): Promise<void> => {
         const slug = activeTeamRef.current?.slug;
 
-        if (!slug || !canUseAssistant || loadingMoreConversationsRef.current) {
+        if (
+            !slug ||
+            !canAccessAssistant ||
+            loadingMoreConversationsRef.current
+        ) {
             return;
         }
 
@@ -2729,7 +2747,7 @@ export function useFarmwellAssistant(
         }
     }, [
         applyPendingRenames,
-        canUseAssistant,
+        canAccessAssistant,
         setConversationsSync,
         setErrorMessageSync,
         setHasMoreConversationsSync,
@@ -2745,7 +2763,7 @@ export function useFarmwellAssistant(
         ): Promise<AssistantRenameResult> => {
             const slug = activeTeamRef.current?.slug;
 
-            if (!slug || !id || !canUseAssistant) {
+            if (!slug || !id || !canAccessAssistant) {
                 return { ok: false, error: 'Unable to rename right now.' };
             }
 
@@ -2897,7 +2915,7 @@ export function useFarmwellAssistant(
             }
         },
         [
-            canUseAssistant,
+            canAccessAssistant,
             refreshActiveServerSearch,
             setConversationsSync,
             setRenamingConversationIdSync,

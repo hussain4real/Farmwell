@@ -307,7 +307,7 @@ func TestBillingStarterAssistantMonthlyQuotaAndReset(t *testing.T) {
 		}
 	}
 
-	// 6th prompt is blocked with 403 once monthly allowance is exhausted.
+	// Past conversations remain readable at 5/5, while starting a 6th prompt is blocked with 403.
 	entExhausted, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
 	if err != nil {
 		t.Fatalf("ResolveWorkspaceEntitlement exhausted: %v", err)
@@ -317,7 +317,18 @@ func TestBillingStarterAssistantMonthlyQuotaAndReset(t *testing.T) {
 	}
 	client.ActingAs(&owner).
 		GetJSON(middleware.TeamPath(team.Slug, "assistant")).
+		AssertOK()
+	client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations")).
+		AssertOK()
+	blockedRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "One more prompt",
+		}).
 		AssertForbidden()
+	if !strings.Contains(blockedRes.Body, "monthly Starter AI prompt limit") {
+		t.Fatalf("expected helpful quota message on 403 JSON response, got: %s", blockedRes.Body)
+	}
 
 	// Advancing into the next UTC month resets the Starter AI quota cleanly.
 	client.Travel(32 * 24 * time.Hour)
@@ -328,9 +339,17 @@ func TestBillingStarterAssistantMonthlyQuotaAndReset(t *testing.T) {
 	if entReset.StarterAIPromptsUsed != 0 || !entReset.CanUseAssistant {
 		t.Fatalf("expected reset quota in next month, got used=%d canUse=%v", entReset.StarterAIPromptsUsed, entReset.CanUseAssistant)
 	}
-	client.ActingAs(&owner).
-		GetJSON(middleware.TeamPath(team.Slug, "assistant")).
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Quota reset works for next month."),
+	)
+	resetSendRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "Checking next month allowance",
+		}).
 		AssertOK()
+	if !strings.Contains(resetSendRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] after monthly reset, got: %s", resetSendRes.Body)
+	}
 }
 
 func TestBillingCheckoutCallbackManageLinkAndCancel(t *testing.T) {
@@ -3006,12 +3025,72 @@ func TestBillingStarterPendingApprovalCompletesAtQuotaLimit(t *testing.T) {
 		t.Fatalf("expected exhausted Starter quota (5/5), got %+v err=%v", ent, err)
 	}
 
+	// Seed a user + assistant message so follow-up suggestions exercise the quota guard once pending approvals clear.
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              "11111111-2222-3333-4444-555555555556",
+		"conversation_id": convID,
+		"user_id":         ownerUserID,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            "user",
+		"status":          "completed",
+		"content":         "Record an expense for feed",
+		"parts":           "[]",
+		"meta":            "{}",
+		"created_at":      now,
+		"updated_at":      now,
+	}); err != nil {
+		t.Fatalf("insert user message: %v", err)
+	}
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              "11111111-2222-3333-4444-555555555557",
+		"conversation_id": convID,
+		"user_id":         ownerUserID,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            "assistant",
+		"status":          "completed",
+		"content":         "I prepared that expense entry for your confirmation.",
+		"parts":           "[]",
+		"meta":            "{}",
+		"created_at":      now.Add(time.Second),
+		"updated_at":      now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("insert assistant message: %v", err)
+	}
+
 	// Starting a new prompt is blocked with 403.
 	client.ActingAs(&owner).
 		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
 			"message": "One more prompt",
 		}).
 		AssertForbidden()
+
+	// History, pending approval cards, conversation list, and rename remain accessible at 5/5.
+	assistantWAInertiaGet(client.ActingAs(&owner), middleware.TeamPath(team.Slug, "assistant")).
+		AssertOK().
+		AssertJSONPath("component", "assistant/Index")
+
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).
+		AssertOK()
+	if !strings.Contains(histRes.Body, "Fifth prompt") || !strings.Contains(histRes.Body, "call_5th") {
+		t.Fatalf("expected history JSON to include conversation title and pending approval call_5th, got: %s", histRes.Body)
+	}
+
+	listRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations")).
+		AssertOK()
+	if !strings.Contains(listRes.Body, convID) {
+		t.Fatalf("expected conversation list to include %s, got: %s", convID, listRes.Body)
+	}
+
+	renameRes := client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s", convID)), map[string]any{
+			"title": "Fifth prompt (renamed)",
+		}).
+		AssertOK()
+	if !strings.Contains(renameRes.Body, "Fifth prompt (renamed)") {
+		t.Fatalf("expected renamed title in response, got: %s", renameRes.Body)
+	}
 
 	// Resolving the already-pending approval on the 5th prompt succeeds cleanly.
 	fakeAI := aitest.New(client).PreventStrayPrompts()
@@ -3029,11 +3108,24 @@ func TestBillingStarterPendingApprovalCompletesAtQuotaLimit(t *testing.T) {
 		t.Fatalf("expected SSE [DONE] from ResolveApprovals, got: %s", resolveRes.Body)
 	}
 
-	// Once pending_state is cleared, calling approvals again at quota limit returns 403.
+	// Once pending_state is cleared, calling approvals again at quota limit returns 403,
+	// while suggestions return an empty list without invoking any AI model.
 	if _, err := db.Table("agent_conversations").WhereEq("id", convID).Update(client.Context(), db.Values{
 		"pending_state": nil,
 	}); err != nil {
 		t.Fatalf("clear pending_state: %v", err)
+	}
+	sugRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	var sugBody struct {
+		Suggestions []string `json:"suggestions"`
+	}
+	if err := json.Unmarshal([]byte(sugRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 0 {
+		t.Fatalf("expected empty suggestions without LLM call at quota limit, got: %#v", sugBody.Suggestions)
 	}
 	client.ActingAs(&owner).
 		PostJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/approvals", convID)), map[string]any{
@@ -3042,6 +3134,435 @@ func TestBillingStarterPendingApprovalCompletesAtQuotaLimit(t *testing.T) {
 			},
 		}).
 		AssertForbidden()
+	client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "Still blocked after resolving approval",
+		}).
+		AssertForbidden()
+}
+
+func TestBillingLocallyExpiredPastDueReplacementEnqueuesCleanup(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		disabledCalls  []string
+		lastInitRef    string
+		initTeamByRef  = map[string]int64{}
+		verifySubByRef = map[string]map[string]any{}
+		verifyPaidAt   time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var tid int64
+			if v, ok := req.Metadata["team_id"].(float64); ok {
+				tid = int64(v)
+			}
+			mu.Lock()
+			lastInitRef = req.Reference
+			initTeamByRef[req.Reference] = tid
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/" + req.Reference,
+					"access_code":       "acc_" + req.Reference,
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			mu.Lock()
+			tid := initTeamByRef[ref]
+			paidAt := verifyPaidAt
+			subPayload := verifySubByRef[ref]
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":           82001,
+					"status":       "success",
+					"reference":    ref,
+					"amount":       1500000,
+					"currency":     "NGN",
+					"paid_at":      paidAt.Format(time.RFC3339),
+					"plan":         "PLN_pro_monthly",
+					"customer":     map[string]any{"customer_code": "CUS_expired_rep", "email": "exp@farmwell.test"},
+					"subscription": subPayload,
+					"metadata": map[string]any{
+						"team_id":          tid,
+						"plan":             "pro",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	// Team 1: past_due subscription expired locally (canceled_at = nil) must enqueue remote cleanup on replacement.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Past Due Expired Farm", "past-due-expired-farm", enums.WorkspacePlanPro, owner1)
+	oldCust1, oldCode1, oldTok1, oldPlan1 := "CUS_pd_exp", "SUB_pastdue_old", "tok_pastdue_old", "PLN_pro_monthly"
+	email1 := "pd-exp@farmwell.test"
+	pdStart := now.Add(-38 * 24 * time.Hour)
+	pdEnd := now.Add(-8 * 24 * time.Hour)
+	sub1Seed := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusPastDue.String(),
+		PaystackCustomerCode:     &oldCust1,
+		PaystackSubscriptionCode: &oldCode1,
+		PaystackEmailToken:       &oldTok1,
+		PaystackPlanCode:         &oldPlan1,
+		BillingEmail:             &email1,
+		CurrentPeriodStart:       &pdStart,
+		CurrentPeriodEnd:         &pdEnd,
+	}
+	if err := model.Create(client.Context(), &sub1Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Team 2: non_renewing subscription with confirmed remote cancellation (canceled_at != nil) must not re-disable.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Non Renewing Expired Farm", "non-renewing-expired-farm", enums.WorkspacePlanPro, owner2)
+	oldCust2, oldCode2, oldTok2, oldPlan2 := "CUS_nr_exp", "SUB_nonrenew_old", "tok_nonrenew_old", "PLN_pro_monthly"
+	email2 := "nr-exp@farmwell.test"
+	nrStart := now.Add(-31 * 24 * time.Hour)
+	nrEnd := now.Add(-1 * 24 * time.Hour)
+	nrCanceled := now.Add(-10 * 24 * time.Hour)
+	sub2Seed := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusNonRenewing.String(),
+		PaystackCustomerCode:     &oldCust2,
+		PaystackSubscriptionCode: &oldCode2,
+		PaystackEmailToken:       &oldTok2,
+		PaystackPlanCode:         &oldPlan2,
+		BillingEmail:             &email2,
+		CurrentPeriodStart:       &nrStart,
+		CurrentPeriodEnd:         &nrEnd,
+		CanceledAt:               &nrCanceled,
+	}
+	if err := model.Create(client.Context(), &sub2Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := billingactions.ReconcileSubscriptions(client.Context()); err != nil {
+		t.Fatalf("ReconcileSubscriptions: %v", err)
+	}
+
+	sub1Exp, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil || sub1Exp.Status != enums.SubscriptionStatusExpired.String() || sub1Exp.CanceledAt != nil {
+		t.Fatalf("expected team1 locally expired with canceled_at=nil, got %+v err=%v", sub1Exp, err)
+	}
+	sub2Exp, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil || sub2Exp.Status != enums.SubscriptionStatusExpired.String() || sub2Exp.CanceledAt == nil {
+		t.Fatalf("expected team2 expired with canceled_at set, got %+v err=%v", sub2Exp, err)
+	}
+
+	// Replace team1 subscription via checkout callback.
+	billingInertiaClient(client.ActingAs(&owner1)).
+		Post(middleware.TeamPath(team1.Slug, "billing/checkout"), url.Values{
+			"plan":     {"pro"},
+			"interval": {"monthly"},
+			"email":    {email1},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref1 := lastInitRef
+	verifyPaidAt = now
+	verifySubByRef[ref1] = map[string]any{
+		"subscription_code": "SUB_replacement",
+		"email_token":       "tok_replacement",
+	}
+	mu.Unlock()
+	client.ActingAs(&owner1).
+		Get(middleware.TeamPath(team1.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref1)).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	cleanup1, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", oldCode1).First(client.Context())
+	if err != nil || cleanup1.CompletedAt == nil || cleanup1.PaystackEmailToken != oldTok1 {
+		t.Fatalf("expected completed cleanup for %s:%s, got %+v err=%v", oldCode1, oldTok1, cleanup1, err)
+	}
+
+	// Replace team2 subscription via checkout callback.
+	billingInertiaClient(client.ActingAs(&owner2)).
+		Post(middleware.TeamPath(team2.Slug, "billing/checkout"), url.Values{
+			"plan":     {"pro"},
+			"interval": {"monthly"},
+			"email":    {email2},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref2 := lastInitRef
+	verifySubByRef[ref2] = map[string]any{
+		"subscription_code": "SUB_replacement_2",
+		"email_token":       "tok_replacement_2",
+	}
+	mu.Unlock()
+	client.ActingAs(&owner2).
+		Get(middleware.TeamPath(team2.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref2)).
+		AssertRedirect(middleware.TeamPath(team2.Slug, "billing"))
+
+	cleanupCount2, err := db.Table("billing_subscription_cleanups").
+		Where("paystack_subscription_code", "=", oldCode2).
+		Count(client.Context())
+	if err != nil || cleanupCount2 != 0 {
+		t.Fatalf("expected no cleanup row for remotely canceled %s, got count=%d err=%v", oldCode2, cleanupCount2, err)
+	}
+
+	mu.Lock()
+	gotCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 1 || gotCalls[0] != "SUB_pastdue_old:tok_pastdue_old" {
+		t.Fatalf("expected only [SUB_pastdue_old:tok_pastdue_old] disabled, got %v", gotCalls)
+	}
+}
+
+func TestBillingReplacementCodeWithoutEmailTokenRecoversFromPreservedCreate(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+		lastInitRef   string
+		initTeamByRef = map[string]int64{}
+		verifyPaidAt  time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var tid int64
+			if v, ok := req.Metadata["team_id"].(float64); ok {
+				tid = int64(v)
+			}
+			mu.Lock()
+			lastInitRef = req.Reference
+			initTeamByRef[req.Reference] = tid
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/" + req.Reference,
+					"access_code":       "acc_" + req.Reference,
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			mu.Lock()
+			tid := initTeamByRef[ref]
+			paidAt := verifyPaidAt
+			mu.Unlock()
+			// Replacement subscription_code is supplied WITHOUT email_token.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":           83001,
+					"status":       "success",
+					"reference":    ref,
+					"amount":       4500000,
+					"currency":     "NGN",
+					"paid_at":      paidAt.Format(time.RFC3339),
+					"plan":         "PLN_investor_monthly",
+					"customer":     map[string]any{"customer_code": "CUS_tok_recover", "email": "chg-tok@farmwell.test"},
+					"subscription": map[string]any{"subscription_code": "SUB_new_inv"},
+					"metadata": map[string]any{
+						"team_id":          tid,
+						"plan":             "investor",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Case 1: post-commit correlation recovers email_token for replacement subscription_code.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Token Recover Farm", "token-recover-farm", enums.WorkspacePlanPro, owner1)
+	oldCust1, oldCode1, oldTok1, oldPlan1 := "CUS_tok_recover", "SUB_old_pro", "tok_old_pro", "PLN_pro_monthly"
+	email1 := "chg-tok@farmwell.test"
+	oldStart := now.Add(-15 * 24 * time.Hour)
+	oldEnd := now.Add(15 * 24 * time.Hour)
+	sub1Seed := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &oldCust1,
+		PaystackSubscriptionCode: &oldCode1,
+		PaystackEmailToken:       &oldTok1,
+		PaystackPlanCode:         &oldPlan1,
+		BillingEmail:             &email1,
+		CurrentPeriodStart:       &oldStart,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub1Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	billingInertiaClient(client.ActingAs(&owner1)).
+		Post(middleware.TeamPath(team1.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {email1},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref1 := lastInitRef
+	verifyPaidAt = now
+	mu.Unlock()
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_new_inv",
+			"email_token": "tok_new_inv",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_tok_recover", "email": "%s"},
+			"plan": {"plan_code": "PLN_investor_monthly"}
+		}
+	}`, now.Add(30*24*time.Hour).Format(time.RFC3339), email1)))
+
+	sub1Mid, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil || sub1Mid.PaystackSubscriptionCode == nil || *sub1Mid.PaystackSubscriptionCode != "SUB_old_pro" {
+		t.Fatalf("expected SUB_old_pro still linked before activation, got %+v err=%v", sub1Mid, err)
+	}
+	ev1Mid, err := model.Query[models.BillingWebhookEvent]().WhereEq("event_type", "subscription.create").First(client.Context())
+	if err != nil || ev1Mid.ProcessedAt != nil {
+		t.Fatalf("expected early subscription.create preserved with processed_at=nil, got %+v err=%v", ev1Mid, err)
+	}
+
+	client.ActingAs(&owner1).
+		Get(middleware.TeamPath(team1.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref1)).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1After.PaystackSubscriptionCode == nil || *sub1After.PaystackSubscriptionCode != "SUB_new_inv" ||
+		sub1After.PaystackEmailToken == nil || *sub1After.PaystackEmailToken != "tok_new_inv" {
+		t.Fatalf("expected SUB_new_inv:tok_new_inv recovered after callback, got %+v", sub1After)
+	}
+	ev1After, err := model.Query[models.BillingWebhookEvent]().WhereEq("id", ev1Mid.ID).First(client.Context())
+	if err != nil || ev1After.ProcessedAt == nil {
+		t.Fatalf("expected preserved subscription.create marked processed, got %+v err=%v", ev1After, err)
+	}
+	cleanup1, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", "SUB_old_pro").First(client.Context())
+	if err != nil || cleanup1.CompletedAt == nil {
+		t.Fatalf("expected SUB_old_pro cleanup completed, got %+v err=%v", cleanup1, err)
+	}
+
+	client.ActingAs(&owner1).
+		Post(middleware.TeamPath(team1.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	mu.Lock()
+	gotCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 2 || gotCalls[0] != "SUB_old_pro:tok_old_pro" || gotCalls[1] != "SUB_new_inv:tok_new_inv" {
+		t.Fatalf("expected [SUB_old_pro:tok_old_pro, SUB_new_inv:tok_new_inv] disabled, got %v", gotCalls)
+	}
+
+	// Case 2: scheduled ReconcilePendingSubscriptionCreates recovers a missing email_token on an already-linked code.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Sched Token Recover", "sched-token-recover", enums.WorkspacePlanInvestor, owner2)
+	schedCust, schedCode, schedPlan := "CUS_sched_recover", "SUB_sched_new", "PLN_investor_monthly"
+	email2 := "sched-tok@farmwell.test"
+	end2 := now.Add(30 * 24 * time.Hour)
+	sub2Seed := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanInvestor.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &schedCust,
+		PaystackSubscriptionCode: &schedCode,
+		PaystackEmailToken:       nil,
+		PaystackPlanCode:         &schedPlan,
+		BillingEmail:             &email2,
+		CurrentPeriodStart:       &now,
+		CurrentPeriodEnd:         &end2,
+	}
+	if err := model.Create(client.Context(), &sub2Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	payloadJSON := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_sched_new",
+			"email_token": "tok_sched_new",
+			"customer": {"customer_code": "CUS_sched_recover", "email": "%s"},
+			"plan": {"plan_code": "PLN_investor_monthly"}
+		}
+	}`, email2)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "sched-tok-recover-ev",
+		"event_type": "subscription.create",
+		"payload":    payloadJSON,
+		"created_at": now.Add(-48 * time.Hour),
+		"updated_at": now.Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatalf("insert preserved event: %v", err)
+	}
+
+	linked, err := billingactions.ReconcilePendingSubscriptionCreates(client.Context())
+	if err != nil || linked != 1 {
+		t.Fatalf("expected ReconcilePendingSubscriptionCreates linked=1 err=nil, got linked=%d err=%v", linked, err)
+	}
+	sub2After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil || sub2After.PaystackEmailToken == nil || *sub2After.PaystackEmailToken != "tok_sched_new" {
+		t.Fatalf("expected tok_sched_new recovered by scheduler, got %+v err=%v", sub2After, err)
+	}
+	ev2After, err := model.Query[models.BillingWebhookEvent]().WhereEq("event_key", "sched-tok-recover-ev").First(client.Context())
+	if err != nil || ev2After.ProcessedAt == nil {
+		t.Fatalf("expected preserved scheduler event marked processed, got %+v err=%v", ev2After, err)
+	}
 }
 
 func teamIDFromRef(t *testing.T, ref string) int64 {
