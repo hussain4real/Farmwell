@@ -1147,6 +1147,10 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		}
 	}
 
+	nextPayment := parseWebhookTime(firstNonEmpty(
+		stringField(subObj, "next_payment_date"),
+		stringField(data, "next_payment_date"),
+	))
 	verified := services.PaystackTransaction{
 		ID:        anyToString(data["id"]),
 		Status:    "success",
@@ -1165,6 +1169,7 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		Subscription: services.PaystackSubscriptionRef{
 			SubscriptionCode: stringField(subObj, "subscription_code"),
 			EmailToken:       stringField(subObj, "email_token"),
+			NextPaymentDate:  nextPayment,
 		},
 		Metadata: meta,
 	}
@@ -1723,12 +1728,13 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 		}
 
 		type pendingMatch struct {
-			event       models.BillingWebhookEvent
-			subCode     string
-			emailToken  string
-			custCode    string
-			planCode    string
-			nextPayment *time.Time
+			event          models.BillingWebhookEvent
+			subCode        string
+			emailToken     string
+			custCode       string
+			planCode       string
+			nextPayment    *time.Time
+			eventCreatedAt *time.Time
 		}
 		var matches []pendingMatch
 		priorTrimmed := strings.TrimSpace(priorSubCode)
@@ -1783,6 +1789,7 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			planObj := mapField(data, "plan")
 			planCode := firstNonEmpty(stringField(planObj, "plan_code"), stringField(data, "plan"))
 			nextPayment := parseWebhookTime(stringField(data, "next_payment_date"))
+			eventCreatedAt := firstWebhookTime(data, "createdAt", "created_at")
 
 			if exactCodeMatch {
 				if emailToken == "" {
@@ -1800,12 +1807,13 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			}
 			if found && matchedSub.ID == lockedSub.ID {
 				matches = append(matches, pendingMatch{
-					event:       ev,
-					subCode:     subCode,
-					emailToken:  emailToken,
-					custCode:    custCode,
-					planCode:    planCode,
-					nextPayment: nextPayment,
+					event:          ev,
+					subCode:        subCode,
+					emailToken:     emailToken,
+					custCode:       custCode,
+					planCode:       planCode,
+					nextPayment:    nextPayment,
+					eventCreatedAt: eventCreatedAt,
 				})
 			}
 		}
@@ -1836,9 +1844,7 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			updates["paystack_plan_code"] = m.planCode
 		}
 		var updatedPeriodEnd *time.Time
-		if enums.SubscriptionStatus(lockedSub.Status) == enums.SubscriptionStatusActive &&
-			m.nextPayment != nil && m.nextPayment.After(now) &&
-			(lockedSub.CurrentPeriodEnd == nil || m.nextPayment.After(lockedSub.CurrentPeriodEnd.UTC())) {
+		if shouldAdoptSubscriptionCreatePeriodEnd(lockedSub, m.nextPayment, m.eventCreatedAt, now) {
 			np := m.nextPayment.UTC()
 			updates["current_period_end"] = np
 			updatedPeriodEnd = &np
@@ -1893,6 +1899,7 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 	planObj := mapField(data, "plan")
 	planCode := firstNonEmpty(stringField(planObj, "plan_code"), stringField(data, "plan"))
 	nextPayment := parseWebhookTime(stringField(data, "next_payment_date"))
+	eventCreatedAt := firstWebhookTime(data, "createdAt", "created_at")
 
 	if subCode != "" {
 		superseded, cleanupTeamID, err := hydrateSupersededCleanupTokenTx(txCtx, subCode, emailToken, now)
@@ -1946,7 +1953,6 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 	}
 
 	updates := db.Values{}
-	isActive := enums.SubscriptionStatus(locked.Status) == enums.SubscriptionStatusActive
 	if subCode != "" {
 		updates["paystack_subscription_code"] = subCode
 	}
@@ -1959,8 +1965,7 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 	if planCode != "" {
 		updates["paystack_plan_code"] = planCode
 	}
-	if isActive && nextPayment != nil && nextPayment.After(now) &&
-		(locked.CurrentPeriodEnd == nil || nextPayment.After(locked.CurrentPeriodEnd.UTC())) {
+	if shouldAdoptSubscriptionCreatePeriodEnd(locked, nextPayment, eventCreatedAt, now) {
 		updates["current_period_end"] = nextPayment.UTC()
 	}
 	if len(updates) == 0 {
@@ -2150,26 +2155,24 @@ func handleInvoicePaymentFailedWebhookTx(txCtx context.Context, data map[string]
 	}
 
 	invoiceKey := firstNonEmpty(stringField(data, "invoice_code"), now.Format("2006-01-02"))
-	return webhookHandleResult{
-		markProcessed: true,
-		postCommits: []func(context.Context){
-			func(postCtx context.Context) {
-				team, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", teamID).First(postCtx)
-				if err != nil {
-					if !isNotFound(err) {
-						slog.WarnContext(postCtx, "Failed to load team for billing.past_due notification.", "team_id", teamID, "error", err)
-					}
-					return
-				}
-				eventKey := fmt.Sprintf("billing.past_due:%d:%s", team.ID, invoiceKey)
-				if err := notifyBillingAdmins(postCtx, team, "billing.past_due", eventKey, map[string]any{
-					"message": "Your latest subscription payment failed. Update your payment method within 7 days to avoid downgrading to Starter (Free).",
-				}); err != nil {
-					slog.WarnContext(postCtx, "Failed to queue billing.past_due notification.", "team_id", teamID, "error", err)
-				}
-			},
-		},
-	}, nil
+	team, err := model.Query[models.Team]().
+		WhereNull("deleted_at").
+		WhereEq("id", teamID).
+		First(txCtx)
+	if err != nil {
+		if !isNotFound(err) {
+			return webhookHandleResult{}, err
+		}
+		return webhookHandleResult{markProcessed: true}, nil
+	}
+	eventKey := fmt.Sprintf("billing.past_due:%d:%s", team.ID, invoiceKey)
+	if err := notifyBillingAdmins(txCtx, team, "billing.past_due", eventKey, map[string]any{
+		"message": "Your latest subscription payment failed. Update your payment method within 7 days to avoid downgrading to Starter (Free).",
+	}); err != nil {
+		return webhookHandleResult{}, err
+	}
+
+	return webhookHandleResult{markProcessed: true}, nil
 }
 
 func isSupersededInvoiceFailureTx(txCtx context.Context, sub models.WorkspaceSubscription, data map[string]any) (bool, error) {
@@ -2364,8 +2367,9 @@ func activateSubscription(
 			(existingStatus == enums.SubscriptionStatusExpired && existing.CanceledAt != nil)
 	}
 
-	periodEnd := addBillingInterval(paidAt, interval)
-	if hasExisting && existing.CurrentPeriodEnd != nil && existing.CurrentPeriodEnd.UTC().After(periodEnd) &&
+	periodEnd := resolveBillingPeriodEnd(paidAt, interval, verified.Subscription.NextPaymentDate)
+	hasProviderEnd := verified.Subscription.NextPaymentDate != nil && verified.Subscription.NextPaymentDate.UTC().After(paidAt.UTC())
+	if !hasProviderEnd && hasExisting && existing.CurrentPeriodEnd != nil && existing.CurrentPeriodEnd.UTC().After(periodEnd) &&
 		priorSubCode != "" && !planChanged && !isNewCheckout && !priorWasEnded && (subCode == nil || *subCode == priorSubCode) {
 		periodEnd = existing.CurrentPeriodEnd.UTC()
 	}
@@ -2649,7 +2653,7 @@ func isUnappliedRenewalOfCanceledSubscription(
 	default:
 		return false
 	}
-	newPeriodEnd := addBillingInterval(paidUTC, interval)
+	newPeriodEnd := resolveBillingPeriodEnd(paidUTC, interval, verified.Subscription.NextPaymentDate)
 	if existing.CurrentPeriodEnd != nil && !newPeriodEnd.After(existing.CurrentPeriodEnd.UTC()) {
 		return false
 	}
@@ -2702,7 +2706,7 @@ func applyCanceledRenewalTx(
 ) (models.WorkspaceSubscription, error) {
 	paidUTC := paidAt.UTC()
 	nowUTC := now.UTC()
-	newPeriodEnd := addBillingInterval(paidUTC, interval)
+	newPeriodEnd := resolveBillingPeriodEnd(paidUTC, interval, verified.Subscription.NextPaymentDate)
 	if existing.CurrentPeriodEnd != nil && existing.CurrentPeriodEnd.UTC().After(newPeriodEnd) {
 		newPeriodEnd = existing.CurrentPeriodEnd.UTC()
 	}
@@ -2861,10 +2865,83 @@ func resolvePlanAndInterval(cfg services.BillingConfig, localTx *models.BillingT
 
 func addBillingInterval(start time.Time, interval enums.BillingInterval) time.Time {
 	u := start.UTC()
+	years, months := 0, 1
 	if interval == enums.BillingIntervalAnnual {
-		return u.AddDate(1, 0, 0)
+		years, months = 1, 0
 	}
-	return u.AddDate(0, 1, 0)
+	return addClampedCalendarDate(u, years, months)
+}
+
+func addClampedCalendarDate(t time.Time, years, months int) time.Time {
+	u := t.UTC()
+	totalMonths := int(u.Month()) - 1 + months
+	targetYear := u.Year() + years + totalMonths/12
+	targetMonthZero := totalMonths % 12
+	if targetMonthZero < 0 {
+		targetMonthZero += 12
+		targetYear--
+	}
+	targetMonth := time.Month(targetMonthZero + 1)
+	lastDay := time.Date(targetYear, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	day := u.Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return time.Date(targetYear, targetMonth, day, u.Hour(), u.Minute(), u.Second(), u.Nanosecond(), time.UTC)
+}
+
+func resolveBillingPeriodEnd(paidAt time.Time, interval enums.BillingInterval, providerNextPayment *time.Time) time.Time {
+	paidUTC := paidAt.UTC()
+	if providerNextPayment != nil && providerNextPayment.UTC().After(paidUTC) {
+		return providerNextPayment.UTC()
+	}
+	return addBillingInterval(paidUTC, interval)
+}
+
+func shouldAdoptSubscriptionCreatePeriodEnd(
+	sub models.WorkspaceSubscription,
+	nextPayment *time.Time,
+	eventCreatedAt *time.Time,
+	now time.Time,
+) bool {
+	if enums.SubscriptionStatus(sub.Status) != enums.SubscriptionStatusActive || nextPayment == nil {
+		return false
+	}
+	np := nextPayment.UTC()
+	nowUTC := now.UTC()
+	if !np.After(nowUTC) {
+		return false
+	}
+	if sub.CurrentPeriodStart != nil && !np.After(sub.CurrentPeriodStart.UTC()) {
+		return false
+	}
+	if sub.CurrentPeriodEnd == nil {
+		return true
+	}
+	curEnd := sub.CurrentPeriodEnd.UTC()
+	if np.Equal(curEnd) {
+		return false
+	}
+	if np.After(curEnd) {
+		return true
+	}
+
+	// Tightening curEnd to an earlier authoritative provider boundary is only allowed
+	// when this subscription.create matches the current billing cycle (not a delayed
+	// cycle-1 event arriving after a later renewal has advanced CurrentPeriodStart).
+	if sub.CurrentPeriodStart == nil {
+		return false
+	}
+	startUTC := sub.CurrentPeriodStart.UTC()
+	if eventCreatedAt != nil && eventCreatedAt.UTC().Before(startUTC.Add(-24*time.Hour)) {
+		return false
+	}
+	periodLen := curEnd.Sub(startUTC)
+	if periodLen <= 0 {
+		return false
+	}
+	const maxTighten = 7 * 24 * time.Hour
+	return curEnd.Sub(np) <= maxTighten && np.Sub(startUTC) >= periodLen/2
 }
 
 func buildWebhookEventKey(eventType string, data map[string]any, rawBody []byte) string {

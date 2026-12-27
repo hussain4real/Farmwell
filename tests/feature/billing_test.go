@@ -4751,7 +4751,7 @@ func TestBillingRenewalDeliveredAfterCancelPreservesPaidPeriod(t *testing.T) {
 	}
 	canceledAt1 := sub1Canceled.CanceledAt.UTC()
 	paidAt1 := canceledAt1.Add(-5 * time.Minute).Truncate(time.Second)
-	expectedEnd1 := paidAt1.AddDate(0, 1, 0)
+	expectedEnd1 := billingAddClampedMonth(paidAt1)
 
 	sendModern([]byte(fmt.Sprintf(`{
 		"event": "charge.success",
@@ -4897,7 +4897,7 @@ func TestBillingRenewalDeliveredAfterCancelPreservesPaidPeriod(t *testing.T) {
 	}
 	canceledAt2 := sub2Canceled.CanceledAt.UTC()
 	paidAt2 := canceledAt2.Add(-30 * time.Minute).Truncate(time.Second)
-	expectedEnd2 := paidAt2.AddDate(0, 1, 0)
+	expectedEnd2 := billingAddClampedMonth(paidAt2)
 
 	sendModern([]byte(fmt.Sprintf(`{
 		"event": "charge.success",
@@ -5109,6 +5109,456 @@ func TestBillingTrialReminderMarkerRollsBackWhenNotificationQueueingFails(t *tes
 		Count(client.Context())
 	if err != nil || expNoticeAfter != 2 {
 		t.Fatalf("expected both billing admins notified on trial expiry, got count=%d err=%v", expNoticeAfter, err)
+	}
+}
+
+func billingAddClampedMonth(t time.Time) time.Time {
+	u := t.UTC()
+	totalMonths := int(u.Month()) - 1 + 1
+	targetYear := u.Year() + totalMonths/12
+	targetMonth := time.Month(totalMonths%12 + 1)
+	lastDay := time.Date(targetYear, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	day := u.Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return time.Date(targetYear, targetMonth, day, u.Hour(), u.Minute(), u.Second(), u.Nanosecond(), time.UTC)
+}
+
+func TestBillingMonthEndPeriodBoundaryClampingAndProviderSync(t *testing.T) {
+	client := billingNewClient(t, nil)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	travelTo := func(target time.Time) {
+		t.Helper()
+		client.Travel(target.Sub(date.Now(client.Context()).UTC()))
+	}
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	jan31 := time.Date(2027, time.January, 31, 15, 0, 0, 0, time.UTC)
+	feb28Midnight := time.Date(2027, time.February, 28, 0, 0, 0, 0, time.UTC)
+	feb28SameTime := time.Date(2027, time.February, 28, 15, 0, 0, 0, time.UTC)
+	mar03Overflow := time.Date(2027, time.March, 3, 15, 0, 0, 0, time.UTC)
+	travelTo(jan31)
+
+	// Sub-case A: monthly charge.success on 2027-01-31 without next_payment_date clamps to 2027-02-28 (not 2027-03-03).
+	ownerA := client.Create(factories.User)
+	teamA, _ := billingSeedWorkspace(t, client, "Month End Clamp A", "month-end-clamp-a", enums.WorkspacePlanStarter, ownerA)
+	emailA := "me-a@farmwell.test"
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 910001,
+			"reference": "fw-me-a",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_me_a", "email": "%s"},
+			"subscription": {"subscription_code": "SUB_me_a", "email_token": "tok_me_a"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, jan31.Format(time.RFC3339), emailA, teamA.ID)))
+
+	subA, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamA.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subA.CurrentPeriodEnd == nil || !subA.CurrentPeriodEnd.UTC().Equal(feb28SameTime) {
+		t.Fatalf("expected clamped period end %s, got %v", feb28SameTime, subA.CurrentPeriodEnd)
+	}
+
+	// Sub-case B1: direct subscription.create reporting 2027-02-28T00:00:00Z tightens CurrentPeriodEnd.
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_me_a",
+			"email_token": "tok_me_a",
+			"createdAt": "%s",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_me_a", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, jan31.Format(time.RFC3339), feb28Midnight.Format(time.RFC3339), emailA)))
+
+	subAAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamA.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subAAfter.CurrentPeriodEnd == nil || !subAAfter.CurrentPeriodEnd.UTC().Equal(feb28Midnight) {
+		t.Fatalf("expected tightened provider period end %s, got %v", feb28Midnight, subAAfter.CurrentPeriodEnd)
+	}
+
+	// Sub-case B2: existing overflowed row (2027-03-03) is tightened to 2027-02-28 by direct subscription.create.
+	ownerB := client.Create(factories.User)
+	teamB, _ := billingSeedWorkspace(t, client, "Month End Overflow B", "month-end-overflow-b", enums.WorkspacePlanPro, ownerB)
+	custB, codeB, planB, emailB := "CUS_me_b", "SUB_me_b", "PLN_pro_monthly", "me-b@farmwell.test"
+	subBSeed := models.WorkspaceSubscription{
+		TeamID:                   teamB.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &custB,
+		PaystackSubscriptionCode: &codeB,
+		PaystackPlanCode:         &planB,
+		BillingEmail:             &emailB,
+		CurrentPeriodStart:       &jan31,
+		CurrentPeriodEnd:         &mar03Overflow,
+	}
+	if err := model.Create(client.Context(), &subBSeed); err != nil {
+		t.Fatal(err)
+	}
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_me_b",
+			"email_token": "tok_me_b",
+			"createdAt": "%s",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_me_b", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, jan31.Format(time.RFC3339), feb28SameTime.Format(time.RFC3339), emailB)))
+
+	subBAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamB.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subBAfter.CurrentPeriodEnd == nil || !subBAfter.CurrentPeriodEnd.UTC().Equal(feb28SameTime) {
+		t.Fatalf("expected overflowed row tightened to %s, got %v", feb28SameTime, subBAfter.CurrentPeriodEnd)
+	}
+
+	// Sub-case C: preserved subscription.create correlated via ReconcilePendingSubscriptionCreates tightens overflowed end.
+	ownerC := client.Create(factories.User)
+	teamC, _ := billingSeedWorkspace(t, client, "Month End Sched C", "month-end-sched-c", enums.WorkspacePlanPro, ownerC)
+	custC, codeC, planC, emailC := "CUS_me_sched", "SUB_me_sched", "PLN_pro_monthly", "me-sched@farmwell.test"
+	subCSeed := models.WorkspaceSubscription{
+		TeamID:                   teamC.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &custC,
+		PaystackSubscriptionCode: &codeC,
+		PaystackEmailToken:       nil,
+		PaystackPlanCode:         &planC,
+		BillingEmail:             &emailC,
+		CurrentPeriodStart:       &jan31,
+		CurrentPeriodEnd:         &mar03Overflow,
+	}
+	if err := model.Create(client.Context(), &subCSeed); err != nil {
+		t.Fatal(err)
+	}
+	schedPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_me_sched",
+			"email_token": "tok_me_sched",
+			"created_at": "%s",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_me_sched", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, jan31.Format(time.RFC3339), feb28Midnight.Format(time.RFC3339), emailC)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "me-sched-create-ev",
+		"event_type": "subscription.create",
+		"payload":    schedPayload,
+		"created_at": jan31,
+		"updated_at": jan31,
+	}); err != nil {
+		t.Fatalf("insert preserved event: %v", err)
+	}
+
+	linked, err := billingactions.ReconcilePendingSubscriptionCreates(client.Context())
+	if err != nil || linked != 1 {
+		t.Fatalf("expected ReconcilePendingSubscriptionCreates linked=1 err=nil, got linked=%d err=%v", linked, err)
+	}
+	subCAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamC.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subCAfter.PaystackEmailToken == nil || *subCAfter.PaystackEmailToken != "tok_me_sched" {
+		t.Fatalf("expected tok_me_sched attached, got %+v", subCAfter)
+	}
+	if subCAfter.CurrentPeriodEnd == nil || !subCAfter.CurrentPeriodEnd.UTC().Equal(feb28Midnight) {
+		t.Fatalf("expected scheduled correlation tightened to %s, got %v", feb28Midnight, subCAfter.CurrentPeriodEnd)
+	}
+
+	// Sub-case D1: charge.success supplying subscription.next_payment_date uses that exact boundary immediately.
+	ownerD := client.Create(factories.User)
+	teamD, _ := billingSeedWorkspace(t, client, "Month End Provider D", "month-end-provider-d", enums.WorkspacePlanStarter, ownerD)
+	emailD := "me-d@farmwell.test"
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 910002,
+			"reference": "fw-me-d",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_me_d", "email": "%s"},
+			"subscription": {
+				"subscription_code": "SUB_me_d",
+				"email_token": "tok_me_d",
+				"next_payment_date": "%s"
+			},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, jan31.Format(time.RFC3339), emailD, feb28Midnight.Format(time.RFC3339), teamD.ID)))
+
+	subD, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamD.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subD.CurrentPeriodEnd == nil || !subD.CurrentPeriodEnd.UTC().Equal(feb28Midnight) {
+		t.Fatalf("expected provider charge.success period end %s, got %v", feb28Midnight, subD.CurrentPeriodEnd)
+	}
+
+	// Sub-case B3: stale delayed cycle-1 subscription.create does NOT shrink a renewed cycle-2 row.
+	feb28Start := time.Date(2027, time.February, 28, 10, 0, 0, 0, time.UTC)
+	feb28Now := time.Date(2027, time.February, 28, 11, 0, 0, 0, time.UTC)
+	mar28End := time.Date(2027, time.March, 28, 10, 0, 0, 0, time.UTC)
+	travelTo(feb28Now)
+
+	ownerCyc2 := client.Create(factories.User)
+	teamCyc2, _ := billingSeedWorkspace(t, client, "Cycle 2 Guard", "cycle-2-guard", enums.WorkspacePlanPro, ownerCyc2)
+	custCyc2, codeCyc2, planCyc2, emailCyc2 := "CUS_me_cyc2", "SUB_me_cyc2", "PLN_pro_monthly", "me-cyc2@farmwell.test"
+	subCyc2Seed := models.WorkspaceSubscription{
+		TeamID:                   teamCyc2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &custCyc2,
+		PaystackSubscriptionCode: &codeCyc2,
+		PaystackPlanCode:         &planCyc2,
+		BillingEmail:             &emailCyc2,
+		CurrentPeriodStart:       &feb28Start,
+		CurrentPeriodEnd:         &mar28End,
+	}
+	if err := model.Create(client.Context(), &subCyc2Seed); err != nil {
+		t.Fatal(err)
+	}
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_me_cyc2",
+			"email_token": "tok_me_cyc2",
+			"created_at": "%s",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_me_cyc2", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, jan31.Format(time.RFC3339), feb28SameTime.Format(time.RFC3339), emailCyc2)))
+
+	subCyc2After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamCyc2.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subCyc2After.CurrentPeriodEnd == nil || !subCyc2After.CurrentPeriodEnd.UTC().Equal(mar28End) {
+		t.Fatalf("expected cycle-2 period end preserved (%s), got %v", mar28End, subCyc2After.CurrentPeriodEnd)
+	}
+
+	// Sub-case D2: leap-year monthly on 2028-01-31 clamps to 2028-02-29.
+	leapJan31 := time.Date(2028, time.January, 31, 12, 0, 0, 0, time.UTC)
+	leapFeb29 := time.Date(2028, time.February, 29, 12, 0, 0, 0, time.UTC)
+	travelTo(leapJan31)
+
+	ownerLeapM := client.Create(factories.User)
+	teamLeapM, _ := billingSeedWorkspace(t, client, "Leap Monthly Farm", "leap-monthly-farm", enums.WorkspacePlanStarter, ownerLeapM)
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 910003,
+			"reference": "fw-me-leap-m",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_me_leap_m", "email": "leap-m@farmwell.test"},
+			"subscription": {"subscription_code": "SUB_me_leap_m", "email_token": "tok_me_leap_m"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, leapJan31.Format(time.RFC3339), teamLeapM.ID)))
+
+	subLeapM, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamLeapM.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subLeapM.CurrentPeriodEnd == nil || !subLeapM.CurrentPeriodEnd.UTC().Equal(leapFeb29) {
+		t.Fatalf("expected leap-year monthly clamped to %s, got %v", leapFeb29, subLeapM.CurrentPeriodEnd)
+	}
+
+	// Sub-case D3: annual on 2028-02-29 clamps to 2029-02-28.
+	nonLeapFeb28 := time.Date(2029, time.February, 28, 12, 0, 0, 0, time.UTC)
+	travelTo(leapFeb29)
+
+	ownerLeapA := client.Create(factories.User)
+	teamLeapA, _ := billingSeedWorkspace(t, client, "Leap Annual Farm", "leap-annual-farm", enums.WorkspacePlanStarter, ownerLeapA)
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 910004,
+			"reference": "fw-me-leap-a",
+			"amount": 15000000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_annual",
+			"customer": {"customer_code": "CUS_me_leap_a", "email": "leap-a@farmwell.test"},
+			"subscription": {"subscription_code": "SUB_me_leap_a", "email_token": "tok_me_leap_a"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "annual"}
+		}
+	}`, leapFeb29.Format(time.RFC3339), teamLeapA.ID)))
+
+	subLeapA, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamLeapA.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subLeapA.CurrentPeriodEnd == nil || !subLeapA.CurrentPeriodEnd.UTC().Equal(nonLeapFeb28) {
+		t.Fatalf("expected leap-year annual clamped to %s, got %v", nonLeapFeb28, subLeapA.CurrentPeriodEnd)
+	}
+}
+
+func TestBillingInvoicePaymentFailedWebhookRollsBackWhenNotificationQueueingFails(t *testing.T) {
+	client := billingNewClient(t, nil)
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	owner := client.Create(factories.User)
+	admin := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Atomic Past Due Farm", "atomic-past-due-farm", enums.WorkspacePlanPro, owner)
+	if err := model.Create(client.Context(), &models.Membership{
+		TeamID: team.ID,
+		UserID: admin.ID,
+		Role:   enums.TeamRoleAdmin.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cust, subCode, planCode := "CUS_atomic_pf", "SUB_atomic_pf", "PLN_pro_monthly"
+	periodStart := now.Add(-32 * 24 * time.Hour)
+	periodEnd := now.Add(-1 * 24 * time.Hour)
+	sub := models.WorkspaceSubscription{
+		TeamID:                   team.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust,
+		PaystackSubscriptionCode: &subCode,
+		PaystackPlanCode:         &planCode,
+		CurrentPeriodStart:       &periodStart,
+		CurrentPeriodEnd:         &periodEnd,
+	}
+	if err := model.Create(client.Context(), &sub); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Exec(client.Context(), `
+		CREATE TRIGGER fail_second_pf_notice
+		BEFORE INSERT ON workspace_notifications
+		WHEN (SELECT COUNT(*) FROM workspace_notifications WHERE event_key = NEW.event_key) >= 1
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated past_due notification failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	body := []byte(fmt.Sprintf(`{
+		"event": "invoice.payment_failed",
+		"data": {
+			"invoice_code": "INV_atomic_pf",
+			"created_at": "%s",
+			"period_start": "%s",
+			"period_end": "%s",
+			"paid": false,
+			"subscription": {"subscription_code": "SUB_atomic_pf"},
+			"customer": {"customer_code": "CUS_atomic_pf"}
+		}
+	}`, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(30*24*time.Hour).Format(time.RFC3339)))
+
+	sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+	client.WithHeader("Paystack-Signature", sig).
+		PostBody("/webhooks/paystack", "application/json", body).
+		AssertStatus(http.StatusInternalServerError)
+
+	subMid, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subMid.Status != enums.SubscriptionStatusActive.String() {
+		t.Fatalf("expected status to remain active on rollback, got %+v", subMid)
+	}
+	evMid, err := model.Query[models.BillingWebhookEvent]().WhereEq("event_type", "invoice.payment_failed").First(client.Context())
+	if err != nil || evMid.ProcessedAt != nil {
+		t.Fatalf("expected processed_at=nil on rollback, got ev=%+v err=%v", evMid, err)
+	}
+	noticeMid, err := db.Table("workspace_notifications").Where("team_id", "=", team.ID).Count(client.Context())
+	if err != nil || noticeMid != 0 {
+		t.Fatalf("expected 0 notifications on rollback, got count=%d err=%v", noticeMid, err)
+	}
+	auditMid, err := db.Table("audit_events").
+		Where("team_id", "=", team.ID).
+		Where("action", "=", "billing.payment_failed").
+		Count(client.Context())
+	if err != nil || auditMid != 0 {
+		t.Fatalf("expected 0 billing.payment_failed audit events on rollback, got count=%d err=%v", auditMid, err)
+	}
+
+	if _, err := db.Exec(client.Context(), `DROP TRIGGER fail_second_pf_notice`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	retrySig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+	retryRes := client.WithHeader("Paystack-Signature", retrySig).
+		PostBody("/webhooks/paystack", "application/json", body).
+		AssertOK()
+	if !strings.Contains(string(retryRes.Body), `"status":"ok"`) {
+		t.Fatalf("expected status=ok on retry, got %s", string(retryRes.Body))
+	}
+
+	subAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil || subAfter.Status != enums.SubscriptionStatusPastDue.String() {
+		t.Fatalf("expected status=past_due after retry, got %+v err=%v", subAfter, err)
+	}
+	evAfter, err := model.Query[models.BillingWebhookEvent]().WhereEq("id", evMid.ID).First(client.Context())
+	if err != nil || evAfter.ProcessedAt == nil {
+		t.Fatalf("expected processed_at set after retry, got ev=%+v err=%v", evAfter, err)
+	}
+	noticeAfter, err := db.Table("workspace_notifications").
+		Where("team_id", "=", team.ID).
+		Where("kind", "=", "billing.past_due").
+		Count(client.Context())
+	if err != nil || noticeAfter != 2 {
+		t.Fatalf("expected 2 billing.past_due notifications after retry, got count=%d err=%v", noticeAfter, err)
+	}
+	auditAfter, err := db.Table("audit_events").
+		Where("team_id", "=", team.ID).
+		Where("action", "=", "billing.payment_failed").
+		Count(client.Context())
+	if err != nil || auditAfter != 1 {
+		t.Fatalf("expected 1 billing.payment_failed audit event after retry, got count=%d err=%v", auditAfter, err)
+	}
+
+	dupSig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+	dupRes := client.WithHeader("Paystack-Signature", dupSig).
+		PostBody("/webhooks/paystack", "application/json", body).
+		AssertOK()
+	if !strings.Contains(string(dupRes.Body), `"status":"duplicate"`) {
+		t.Fatalf("expected status=duplicate on third delivery, got %s", string(dupRes.Body))
+	}
+	noticeDup, err := db.Table("workspace_notifications").
+		Where("team_id", "=", team.ID).
+		Where("kind", "=", "billing.past_due").
+		Count(client.Context())
+	if err != nil || noticeDup != 2 {
+		t.Fatalf("expected notifications to stay 2 after duplicate, got count=%d err=%v", noticeDup, err)
 	}
 }
 

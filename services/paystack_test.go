@@ -230,8 +230,34 @@ func TestPaystackClientEndpoints(t *testing.T) {
 					"subscription": map[string]any{
 						"subscription_code": "SUB_123",
 						"email_token":       "tok_123",
+						"next_payment_date": "2027-01-27T08:00:00.000Z",
 					},
 					"metadata": `{"team_id":42,"plan":"pro","billing_interval":"monthly"}`,
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/transaction/verify/fw-ref-fallback":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":  true,
+				"message": "Verification successful",
+				"data": map[string]any{
+					"id":                987655,
+					"status":            "success",
+					"reference":         "fw-ref-fallback",
+					"amount":            1500000,
+					"currency":          "NGN",
+					"paid_at":           "2027-01-31 10:00:00",
+					"next_payment_date": "2027-02-28 10:00:00",
+					"plan":              "PLN_pro_mo",
+					"customer": map[string]any{
+						"customer_code": "CUS_abc",
+						"email":         "owner@farmwell.test",
+					},
+					"subscription": map[string]any{
+						"subscription_code": "SUB_fallback",
+						"email_token":       "tok_fallback",
+						"next_payment_date": "",
+					},
 				},
 			})
 
@@ -304,8 +330,19 @@ func TestPaystackClientEndpoints(t *testing.T) {
 	if tx.PaidAt == nil || tx.PaidAt.Format(time.RFC3339) != "2026-12-27T08:00:00Z" {
 		t.Fatalf("unexpected PaidAt: %v", tx.PaidAt)
 	}
+	if tx.Subscription.NextPaymentDate == nil || tx.Subscription.NextPaymentDate.Format(time.RFC3339) != "2027-01-27T08:00:00Z" {
+		t.Fatalf("unexpected Subscription.NextPaymentDate: %v", tx.Subscription.NextPaymentDate)
+	}
 	if tx.Metadata["plan"] != "pro" {
 		t.Fatalf("unexpected Metadata: %+v", tx.Metadata)
+	}
+
+	fallbackTx, err := client.VerifyTransaction(ctx, "fw-ref-fallback")
+	if err != nil {
+		t.Fatalf("VerifyTransaction fallback error: %v", err)
+	}
+	if fallbackTx.Subscription.NextPaymentDate == nil || fallbackTx.Subscription.NextPaymentDate.Format(time.RFC3339) != "2027-02-28T10:00:00Z" {
+		t.Fatalf("unexpected fallback Subscription.NextPaymentDate: %v", fallbackTx.Subscription.NextPaymentDate)
 	}
 
 	if err := client.DisableSubscription(ctx, "SUB_old", "tok_old"); err != nil {

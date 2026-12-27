@@ -248,8 +248,9 @@ type PaystackAuthorization struct {
 
 // PaystackSubscriptionRef represents Paystack's subscription summary nested on transaction/event payloads.
 type PaystackSubscriptionRef struct {
-	SubscriptionCode string `json:"subscription_code"`
-	EmailToken       string `json:"email_token"`
+	SubscriptionCode string     `json:"subscription_code"`
+	EmailToken       string     `json:"email_token"`
+	NextPaymentDate  *time.Time `json:"-"`
 }
 
 // PaystackTransaction holds the normalized transaction fields from GET /transaction/verify/{reference}.
@@ -330,18 +331,23 @@ func (c *PaystackClient) VerifyTransaction(ctx context.Context, reference string
 		Status  bool   `json:"status"`
 		Message string `json:"message"`
 		Data    struct {
-			ID            json.RawMessage         `json:"id"`
-			Status        string                  `json:"status"`
-			Reference     string                  `json:"reference"`
-			Amount        int64                   `json:"amount"`
-			Currency      string                  `json:"currency"`
-			PaidAt        *string                 `json:"paid_at"`
-			Plan          json.RawMessage         `json:"plan"`
-			PlanObject    json.RawMessage         `json:"plan_object"`
-			Customer      PaystackCustomer        `json:"customer"`
-			Authorization PaystackAuthorization   `json:"authorization"`
-			Subscription  PaystackSubscriptionRef `json:"subscription"`
-			Metadata      json.RawMessage         `json:"metadata"`
+			ID              json.RawMessage       `json:"id"`
+			Status          string                `json:"status"`
+			Reference       string                `json:"reference"`
+			Amount          int64                 `json:"amount"`
+			Currency        string                `json:"currency"`
+			PaidAt          *string               `json:"paid_at"`
+			NextPaymentDate *string               `json:"next_payment_date"`
+			Plan            json.RawMessage       `json:"plan"`
+			PlanObject      json.RawMessage       `json:"plan_object"`
+			Customer        PaystackCustomer      `json:"customer"`
+			Authorization   PaystackAuthorization `json:"authorization"`
+			Subscription    struct {
+				SubscriptionCode string  `json:"subscription_code"`
+				EmailToken       string  `json:"email_token"`
+				NextPaymentDate  *string `json:"next_payment_date"`
+			} `json:"subscription"`
+			Metadata json.RawMessage `json:"metadata"`
 		} `json:"data"`
 	}
 	if err := c.doJSON(ctx, "GET", "/transaction/verify/"+url.PathEscape(ref), nil, &envelope); err != nil {
@@ -349,6 +355,11 @@ func (c *PaystackClient) VerifyTransaction(ctx context.Context, reference string
 	}
 	if !envelope.Status {
 		return PaystackTransaction{}, &PaystackAPIError{Status: 200, Message: envelope.Message}
+	}
+
+	nextPayment := parsePaystackTime(envelope.Data.Subscription.NextPaymentDate)
+	if nextPayment == nil {
+		nextPayment = parsePaystackTime(envelope.Data.NextPaymentDate)
 	}
 
 	tx := PaystackTransaction{
@@ -361,8 +372,12 @@ func (c *PaystackClient) VerifyTransaction(ctx context.Context, reference string
 		PlanCode:      firstNonEmpty(parsePaystackPlanCode(envelope.Data.PlanObject), parsePaystackPlanCode(envelope.Data.Plan)),
 		Customer:      envelope.Data.Customer,
 		Authorization: envelope.Data.Authorization,
-		Subscription:  envelope.Data.Subscription,
-		Metadata:      parsePaystackMetadata(envelope.Data.Metadata),
+		Subscription: PaystackSubscriptionRef{
+			SubscriptionCode: strings.TrimSpace(envelope.Data.Subscription.SubscriptionCode),
+			EmailToken:       strings.TrimSpace(envelope.Data.Subscription.EmailToken),
+			NextPaymentDate:  nextPayment,
+		},
+		Metadata: parsePaystackMetadata(envelope.Data.Metadata),
 	}
 	return tx, nil
 }
