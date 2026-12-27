@@ -1651,12 +1651,16 @@ func TestBillingStalePendingCheckoutDoesNotOverwriteNewerSubscription(t *testing
 	if sub.Status != enums.SubscriptionStatusActive.String() || sub.Plan != enums.WorkspacePlanInvestor.String() || sub.PaystackSubscriptionCode == nil || *sub.PaystackSubscriptionCode != "SUB_new" {
 		t.Fatalf("expected stale callback not to overwrite investor/SUB_new, got %+v", sub)
 	}
-	mu.Lock()
-	if len(disabledCalls) != 0 {
-		mu.Unlock()
-		t.Fatalf("expected DisableSubscription not called on stale callback, got %v", disabledCalls)
+	cleanupOld, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", "SUB_old").First(client.Context())
+	if err != nil || cleanupOld.CompletedAt == nil || cleanupOld.PaystackEmailToken != "tok_old" {
+		t.Fatalf("expected completed cleanup for SUB_old:tok_old, got %+v err=%v", cleanupOld, err)
 	}
+	mu.Lock()
+	gotCalls1 := append([]string(nil), disabledCalls...)
 	mu.Unlock()
+	if len(gotCalls1) != 1 || gotCalls1[0] != "SUB_old:tok_old" {
+		t.Fatalf("expected [SUB_old:tok_old] disabled on stale callback, got %v", gotCalls1)
+	}
 
 	// Delayed charge.success webhook for older pending reference marks tx succeeded without overwriting SUB_new.
 	body := []byte(fmt.Sprintf(`{
@@ -1687,12 +1691,49 @@ func TestBillingStalePendingCheckoutDoesNotOverwriteNewerSubscription(t *testing
 	if sub.Status != enums.SubscriptionStatusActive.String() || sub.Plan != enums.WorkspacePlanInvestor.String() || sub.PaystackSubscriptionCode == nil || *sub.PaystackSubscriptionCode != "SUB_new" {
 		t.Fatalf("expected stale webhook not to overwrite investor/SUB_new, got %+v", sub)
 	}
-	mu.Lock()
-	if len(disabledCalls) != 0 {
-		mu.Unlock()
-		t.Fatalf("expected DisableSubscription not called on stale webhook, got %v", disabledCalls)
+	cleanupOldWH, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", "SUB_old_wh").First(client.Context())
+	if err != nil || cleanupOldWH.CompletedAt == nil || cleanupOldWH.PaystackEmailToken != "tok_old_wh" {
+		t.Fatalf("expected completed cleanup for SUB_old_wh:tok_old_wh, got %+v err=%v", cleanupOldWH, err)
 	}
+	mu.Lock()
+	gotCalls2 := append([]string(nil), disabledCalls...)
 	mu.Unlock()
+	if len(gotCalls2) != 2 || gotCalls2[0] != "SUB_old:tok_old" || gotCalls2[1] != "SUB_old_wh:tok_old_wh" {
+		t.Fatalf("expected [SUB_old:tok_old, SUB_old_wh:tok_old_wh] disabled on stale webhook, got %v", gotCalls2)
+	}
+
+	// Delayed charge.success webhook carrying the currently linked SUB_new must not enqueue cleanup or disable SUB_new.
+	sameBody := []byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 66603,
+			"reference": "fw-stale-same-sub",
+			"amount": 4500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_investor_monthly",
+			"customer": {"customer_code": "CUS_stale", "email": "stale@farmwell.test"},
+			"subscription": {"subscription_code": "SUB_new", "email_token": "tok_new"},
+			"metadata": {"team_id": %d, "plan": "investor", "billing_interval": "monthly"}
+		}
+	}`, now.Add(-3*time.Hour).Format(time.RFC3339), team.ID))
+	sameSig := billingModernSignature(sameBody, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+	client.WithHeader("Paystack-Signature", sameSig).
+		PostBody("/webhooks/paystack", "application/json", sameBody).
+		AssertOK()
+
+	newCleanupCount, err := db.Table("billing_subscription_cleanups").
+		Where("paystack_subscription_code", "=", "SUB_new").
+		Count(client.Context())
+	if err != nil || newCleanupCount != 0 {
+		t.Fatalf("expected no cleanup row for currently linked SUB_new, got count=%d err=%v", newCleanupCount, err)
+	}
+	mu.Lock()
+	gotCalls3 := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls3) != 2 || gotCalls3[0] != "SUB_old:tok_old" || gotCalls3[1] != "SUB_old_wh:tok_old_wh" {
+		t.Fatalf("expected SUB_new not disabled on stale charge for same subscription, got %v", gotCalls3)
+	}
 }
 
 func TestBillingReconcileNonRenewingAndRecoveredSubscriptions(t *testing.T) {

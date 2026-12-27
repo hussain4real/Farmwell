@@ -318,6 +318,9 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			return err
 		}
 		if stale {
+			if err := enqueueStaleIncomingSubscriptionCleanupTx(txCtx, team.ID, currentSub, verified.Subscription.SubscriptionCode, verified.Subscription.EmailToken, now); err != nil {
+				return err
+			}
 			skipActivation = true
 			updatedSub = currentSub
 			return nil
@@ -1172,6 +1175,9 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		}
 	}
 	if stale {
+		if err := enqueueStaleIncomingSubscriptionCleanupTx(txCtx, team.ID, currentSub, verified.Subscription.SubscriptionCode, verified.Subscription.EmailToken, now); err != nil {
+			return webhookHandleResult{}, err
+		}
 		skipActivation = true
 		updatedSub = currentSub
 		return webhookHandleResult{markProcessed: true, postCommits: buildPostCommits()}, nil
@@ -1218,6 +1224,23 @@ func validatePaymentAmountAndCurrency(
 		return ErrPaymentNotCompleted
 	}
 	return nil
+}
+
+func enqueueStaleIncomingSubscriptionCleanupTx(
+	txCtx context.Context,
+	teamID int64,
+	currentSub models.WorkspaceSubscription,
+	incomingSubCode, incomingEmailToken string,
+	now time.Time,
+) error {
+	code := strings.TrimSpace(incomingSubCode)
+	if code == "" {
+		return nil
+	}
+	if currentSub.PaystackSubscriptionCode != nil && strings.TrimSpace(*currentSub.PaystackSubscriptionCode) == code {
+		return nil
+	}
+	return enqueueSupersededSubscriptionCleanupTx(txCtx, teamID, code, incomingEmailToken, now)
 }
 
 func enqueueSupersededSubscriptionCleanupTx(txCtx context.Context, teamID int64, priorSubCode, priorEmailToken string, now time.Time) error {
