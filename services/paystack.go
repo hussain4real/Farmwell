@@ -38,13 +38,13 @@ type BillingConfig struct {
 	TrialDays             int
 	StarterAIMonthlyLimit int
 
-	ProMonthlyNGNMinor      int64
-	ProAnnualNGNMinor       int64
-	ProUSDDisplay           int
-	ProAnnualUSDDisplay     int
-	InvestorMonthlyNGNMinor int64
-	InvestorAnnualNGNMinor  int64
-	InvestorUSDDisplay      int
+	ProMonthlyNGNMinor       int64
+	ProAnnualNGNMinor        int64
+	ProUSDDisplay            int
+	ProAnnualUSDDisplay      int
+	InvestorMonthlyNGNMinor  int64
+	InvestorAnnualNGNMinor   int64
+	InvestorUSDDisplay       int
 	InvestorAnnualUSDDisplay int
 
 	PaystackSecretKey           string

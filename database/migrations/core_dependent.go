@@ -180,4 +180,3 @@ func addIsSampleToFarmsTable(ctx context.Context) error {
 		table.Index("team_id", "is_sample")
 	})
 }
-

@@ -38,28 +38,28 @@ const (
 func billingNewClient(t *testing.T, extraEnv map[string]string) *laraveltest.Client {
 	t.Helper()
 	env := map[string]string{
-		"APP_ENV":                        "testing",
-		"APP_DEBUG":                      "true",
-		"BCRYPT_ROUNDS":                  "4",
-		"BROADCAST_CONNECTION":           "discard",
-		"CACHE_STORE":                    "memory",
-		"DATABASE_URL":                   "sqlite::memory:",
-		"FEATURE_STORE":                  "memory",
-		"INERTIA_SSR":                    "false",
-		"MAIL_MAILER":                    "log",
-		"OTEL_SDK_DISABLED":              "true",
-		"QUEUE_CONNECTION":               "sync",
-		"SEARCH_ENGINE":                  "database",
-		"SESSION_DRIVER":                 "memory",
-		"SMS_SENDER":                     "log",
-		"WORKFLOW_STORE":                 "memory",
-		"PAYSTACK_SECRET_KEY":            billingTestSecretKey,
-		"PAYSTACK_WEBHOOK_SECRET":        billingTestWebhookSecret,
-		"PAYSTACK_PLAN_PRO_MONTHLY":      "PLN_pro_monthly",
-		"PAYSTACK_PLAN_PRO_ANNUAL":       "PLN_pro_annual",
-		"PAYSTACK_PLAN_INVESTOR_MONTHLY": "PLN_investor_monthly",
-		"PAYSTACK_PLAN_INVESTOR_ANNUAL":  "PLN_investor_annual",
-		"BILLING_TRIAL_DAYS":             "60",
+		"APP_ENV":                          "testing",
+		"APP_DEBUG":                        "true",
+		"BCRYPT_ROUNDS":                    "4",
+		"BROADCAST_CONNECTION":             "discard",
+		"CACHE_STORE":                      "memory",
+		"DATABASE_URL":                     "sqlite::memory:",
+		"FEATURE_STORE":                    "memory",
+		"INERTIA_SSR":                      "false",
+		"MAIL_MAILER":                      "log",
+		"OTEL_SDK_DISABLED":                "true",
+		"QUEUE_CONNECTION":                 "sync",
+		"SEARCH_ENGINE":                    "database",
+		"SESSION_DRIVER":                   "memory",
+		"SMS_SENDER":                       "log",
+		"WORKFLOW_STORE":                   "memory",
+		"PAYSTACK_SECRET_KEY":              billingTestSecretKey,
+		"PAYSTACK_WEBHOOK_SECRET":          billingTestWebhookSecret,
+		"PAYSTACK_PLAN_PRO_MONTHLY":        "PLN_pro_monthly",
+		"PAYSTACK_PLAN_PRO_ANNUAL":         "PLN_pro_annual",
+		"PAYSTACK_PLAN_INVESTOR_MONTHLY":   "PLN_investor_monthly",
+		"PAYSTACK_PLAN_INVESTOR_ANNUAL":    "PLN_investor_annual",
+		"BILLING_TRIAL_DAYS":               "60",
 		"BILLING_STARTER_AI_MONTHLY_LIMIT": "5",
 	}
 	for k, v := range extraEnv {
@@ -278,10 +278,10 @@ func TestBillingStarterAssistantMonthlyQuotaAndReset(t *testing.T) {
 
 func TestBillingCheckoutCallbackManageLinkAndCancel(t *testing.T) {
 	var (
-		mu              sync.Mutex
-		disabledCalls   []string
-		lastInitTeamID  int64
-		lastInitRef     string
+		mu             sync.Mutex
+		disabledCalls  []string
+		lastInitTeamID int64
+		lastInitRef    string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

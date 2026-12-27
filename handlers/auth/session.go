@@ -98,21 +98,12 @@ func Login(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	throttleKey := "login:" + strings.ToLower(strings.TrimSpace(form.Email)) + "|" + r.IPNetwork()
-	if _, err := rate.Attempt(r, throttleKey, rate.PerMinute(5)); err != nil {
-		return web.Fail(err)
-	}
-
 	user, err := auth.Validate[models.User](r, form.Email, form.Password)
 	if err != nil {
 		return web.Fail(err)
 	}
 	if user == nil {
 		return web.Invalid("email", "These credentials do not match our records.")
-	}
-
-	if err := rate.Clear(r, throttleKey); err != nil {
-		return web.Fail(err)
 	}
 
 	if user.TwoFactorConfirmedAt != nil && user.TwoFactorSecret != nil && *user.TwoFactorSecret != "" {

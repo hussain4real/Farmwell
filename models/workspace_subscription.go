@@ -11,26 +11,26 @@ import (
 type WorkspaceSubscription struct {
 	model.Model
 
-	ID                         int64                       `json:"id"`
-	TeamID                     int64                       `json:"team_id"`
-	Plan                       string                      `json:"plan"`
-	BillingInterval            *string                     `json:"billing_interval"`
-	Status                     string                      `json:"status"`
-	TrialPlan                  *string                     `json:"trial_plan"`
-	TrialStartedAt             *time.Time                  `json:"trial_started_at"`
-	TrialEndsAt                *time.Time                  `json:"trial_ends_at"`
-	TrialRemindersSent         *db.JSON[map[string]string] `json:"trial_reminders_sent"`
-	PaystackCustomerCode       *string                     `json:"paystack_customer_code"`
-	PaystackSubscriptionCode   *string                     `json:"paystack_subscription_code"`
-	PaystackEmailToken         *string                     `json:"paystack_email_token"`
-	PaystackPlanCode           *string                     `json:"paystack_plan_code"`
-	PaystackAuthorizationCode  *string                     `json:"paystack_authorization_code"`
-	BillingEmail               *string                     `json:"billing_email"`
-	CurrentPeriodStart         *time.Time                  `json:"current_period_start"`
-	CurrentPeriodEnd           *time.Time                  `json:"current_period_end"`
-	CanceledAt                 *time.Time                  `json:"canceled_at"`
-	CreatedAt                  time.Time                   `json:"created_at"`
-	UpdatedAt                  time.Time                   `json:"updated_at"`
+	ID                        int64                       `json:"id"`
+	TeamID                    int64                       `json:"team_id"`
+	Plan                      string                      `json:"plan"`
+	BillingInterval           *string                     `json:"billing_interval"`
+	Status                    string                      `json:"status"`
+	TrialPlan                 *string                     `json:"trial_plan"`
+	TrialStartedAt            *time.Time                  `json:"trial_started_at"`
+	TrialEndsAt               *time.Time                  `json:"trial_ends_at"`
+	TrialRemindersSent        *db.JSON[map[string]string] `json:"trial_reminders_sent"`
+	PaystackCustomerCode      *string                     `json:"paystack_customer_code"`
+	PaystackSubscriptionCode  *string                     `json:"paystack_subscription_code"`
+	PaystackEmailToken        *string                     `json:"paystack_email_token"`
+	PaystackPlanCode          *string                     `json:"paystack_plan_code"`
+	PaystackAuthorizationCode *string                     `json:"paystack_authorization_code"`
+	BillingEmail              *string                     `json:"billing_email"`
+	CurrentPeriodStart        *time.Time                  `json:"current_period_start"`
+	CurrentPeriodEnd          *time.Time                  `json:"current_period_end"`
+	CanceledAt                *time.Time                  `json:"canceled_at"`
+	CreatedAt                 time.Time                   `json:"created_at"`
+	UpdatedAt                 time.Time                   `json:"updated_at"`
 
 	Team *Team `json:"team,omitzero" model:"belongs_to"`
 }

@@ -51,18 +51,18 @@ func (f *checkoutForm) Rules() validation.Rules {
 }
 
 type billingSubscriptionView struct {
-	ID                       int64      `json:"id"`
-	Plan                     string     `json:"plan"`
-	BillingInterval          *string    `json:"billingInterval"`
-	Status                   string     `json:"status"`
-	TrialPlan                *string    `json:"trialPlan"`
-	TrialStartedAt           *time.Time `json:"trialStartedAt"`
-	TrialEndsAt              *time.Time `json:"trialEndsAt"`
-	BillingEmail             *string    `json:"billingEmail"`
-	CurrentPeriodStart       *time.Time `json:"currentPeriodStart"`
-	CurrentPeriodEnd         *time.Time `json:"currentPeriodEnd"`
-	CanceledAt               *time.Time `json:"canceledAt"`
-	HasPaystackSubscription  bool       `json:"hasPaystackSubscription"`
+	ID                      int64      `json:"id"`
+	Plan                    string     `json:"plan"`
+	BillingInterval         *string    `json:"billingInterval"`
+	Status                  string     `json:"status"`
+	TrialPlan               *string    `json:"trialPlan"`
+	TrialStartedAt          *time.Time `json:"trialStartedAt"`
+	TrialEndsAt             *time.Time `json:"trialEndsAt"`
+	BillingEmail            *string    `json:"billingEmail"`
+	CurrentPeriodStart      *time.Time `json:"currentPeriodStart"`
+	CurrentPeriodEnd        *time.Time `json:"currentPeriodEnd"`
+	CanceledAt              *time.Time `json:"canceledAt"`
+	HasPaystackSubscription bool       `json:"hasPaystackSubscription"`
 }
 
 type billingTransactionView struct {
