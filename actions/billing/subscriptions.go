@@ -286,6 +286,27 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			return findErr
 		}
 
+		lockedTeam, teamErr := model.Query[models.Team]().
+			LockForUpdate().
+			WhereEq("id", team.ID).
+			First(txCtx)
+		if teamErr != nil {
+			if isNotFound(teamErr) {
+				skipActivation = true
+				return nil
+			}
+			return teamErr
+		}
+		if lockedTeam.DeletedAt != nil {
+			if verified.Subscription.SubscriptionCode != "" {
+				if err := enqueueSupersededSubscriptionCleanupTx(txCtx, team.ID, verified.Subscription.SubscriptionCode, verified.Subscription.EmailToken, now); err != nil {
+					return err
+				}
+			}
+			skipActivation = true
+			return nil
+		}
+
 		if verified.Subscription.SubscriptionCode != "" {
 			superseded, supErr := isSupersededSubscriptionCodeTx(txCtx, verified.Subscription.SubscriptionCode)
 			if supErr != nil {
@@ -957,15 +978,22 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		return webhookHandleResult{markProcessed: true}, nil
 	}
 
-	var team models.Team
-	var hasTeam bool
-	var identified bool
+	var (
+		team          models.Team
+		hasTeam       bool
+		identified    bool
+		deletedTeamID int64
+	)
 	if localTx != nil {
 		identified = true
-		found, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", localTx.TeamID).First(txCtx)
+		found, err := model.Query[models.Team]().LockForUpdate().WhereEq("id", localTx.TeamID).First(txCtx)
 		if err == nil {
-			team = found
-			hasTeam = true
+			if found.DeletedAt == nil {
+				team = found
+				hasTeam = true
+			} else {
+				deletedTeamID = found.ID
+			}
 		} else if !isNotFound(err) {
 			return webhookHandleResult{}, err
 		}
@@ -973,10 +1001,14 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 	if !hasTeam && !identified {
 		if teamID, ok := metadataInt64(meta, "team_id"); ok {
 			identified = true
-			found, err := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", teamID).First(txCtx)
+			found, err := model.Query[models.Team]().LockForUpdate().WhereEq("id", teamID).First(txCtx)
 			if err == nil {
-				team = found
-				hasTeam = true
+				if found.DeletedAt == nil {
+					team = found
+					hasTeam = true
+				} else {
+					deletedTeamID = found.ID
+				}
 			} else if !isNotFound(err) {
 				return webhookHandleResult{}, err
 			}
@@ -987,10 +1019,14 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		existing, err := model.Query[models.WorkspaceSubscription]().WhereEq("paystack_subscription_code", subCode).First(txCtx)
 		if err == nil {
 			identified = true
-			found, teamErr := model.Query[models.Team]().WhereNull("deleted_at").WhereEq("id", existing.TeamID).First(txCtx)
+			found, teamErr := model.Query[models.Team]().LockForUpdate().WhereEq("id", existing.TeamID).First(txCtx)
 			if teamErr == nil {
-				team = found
-				hasTeam = true
+				if found.DeletedAt == nil {
+					team = found
+					hasTeam = true
+				} else {
+					deletedTeamID = found.ID
+				}
 			} else if !isNotFound(teamErr) {
 				return webhookHandleResult{}, teamErr
 			}
@@ -1046,8 +1082,17 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 				}
 			}
 			if len(matched) == 1 {
-				team = matched[0].team
-				hasTeam = true
+				locked, lockErr := model.Query[models.Team]().LockForUpdate().WhereEq("id", matched[0].team.ID).First(txCtx)
+				if lockErr == nil {
+					if locked.DeletedAt == nil {
+						team = locked
+						hasTeam = true
+					} else {
+						deletedTeamID = locked.ID
+					}
+				} else if !isNotFound(lockErr) {
+					return webhookHandleResult{}, lockErr
+				}
 			} else if len(matched) > 1 {
 				slog.WarnContext(txCtx, "Skipping ambiguous Paystack charge.success webhook without unique team identifier.",
 					"reference", ref,
@@ -1060,6 +1105,25 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		}
 	}
 	if !hasTeam {
+		if deletedTeamID > 0 && subCode != "" {
+			if err := enqueueSupersededSubscriptionCleanupTx(txCtx, deletedTeamID, subCode, stringField(subObj, "email_token"), now); err != nil {
+				return webhookHandleResult{}, err
+			}
+			capturedTeamID := deletedTeamID
+			return webhookHandleResult{
+				markProcessed: true,
+				postCommits: []func(context.Context){
+					func(postCtx context.Context) {
+						if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, capturedTeamID); cleanupErr != nil {
+							slog.WarnContext(postCtx, "Failed to retry Paystack subscription cleanup for deleted workspace after charge.success.",
+								"team_id", capturedTeamID,
+								"error", cleanupErr,
+							)
+						}
+					},
+				},
+			}, nil
+		}
 		return webhookHandleResult{markProcessed: true}, nil
 	}
 
@@ -1483,6 +1547,13 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 			disableErr = svc.Paystack.DisableSubscription(ctx, row.PaystackSubscriptionCode, emailToken)
 		}
 
+		if disableErr != nil && tokenRecoveryErr == nil && !alreadyDisabledRemotely {
+			if details, fetchErr := svc.Paystack.FetchSubscription(ctx, row.PaystackSubscriptionCode); fetchErr == nil &&
+				isPaystackSubscriptionAlreadyDisabled(details.Status) {
+				disableErr = nil
+			}
+		}
+
 		now := date.Now(ctx).UTC()
 		var markedComplete bool
 		if err := db.Transaction(ctx, func(txCtx context.Context) error {
@@ -1560,6 +1631,16 @@ func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 		if !subscriptionNeedsPaystackCredentials(sub) {
 			continue
 		}
+		activeTeam, teamErr := model.Query[models.Team]().
+			WhereNull("deleted_at").
+			WhereEq("id", sub.TeamID).
+			Exists(ctx)
+		if teamErr != nil {
+			return linked, teamErr
+		}
+		if !activeTeam {
+			continue
+		}
 		_, updated, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, sub.TeamID, nil, "")
 		if recErr != nil {
 			return linked, recErr
@@ -1569,6 +1650,13 @@ func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 		}
 	}
 	return linked, nil
+}
+
+// ReconcilePendingSubscriptionCreateForTeam correlates any preserved subscription.create webhook
+// event waiting for the given workspace.
+func ReconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64) (bool, error) {
+	_, updated, err := reconcilePendingSubscriptionCreateForTeam(ctx, teamID, nil, "")
+	return updated, err
 }
 
 func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64, checkoutCreatedAt *time.Time, priorSubCode string) (*models.WorkspaceSubscription, bool, error) {
@@ -2376,13 +2464,23 @@ func findSubscriptionForLifecycleWebhook(ctx context.Context, subCode, custCode 
 		if err != nil {
 			return models.WorkspaceSubscription{}, false, err
 		}
-		if len(candidates) == 1 {
-			return candidates[0], true, nil
+		var active []models.WorkspaceSubscription
+		for _, candidate := range candidates {
+			ok, teamErr := isActiveTeamID(ctx, candidate.TeamID)
+			if teamErr != nil {
+				return models.WorkspaceSubscription{}, false, teamErr
+			}
+			if ok {
+				active = append(active, candidate)
+			}
 		}
-		if len(candidates) > 1 {
+		if len(active) == 1 {
+			return active[0], true, nil
+		}
+		if len(active) > 1 {
 			slog.WarnContext(ctx, "Skipping ambiguous Paystack lifecycle webhook without subscription_code.",
 				"customer_code", custCode,
-				"match_count", len(candidates),
+				"match_count", len(active),
 			)
 		}
 	}
@@ -2411,6 +2509,13 @@ func findSubscriptionForCreateWebhook(ctx context.Context, subCode, custCode, em
 		}
 		var matches []models.WorkspaceSubscription
 		for _, candidate := range candidates {
+			ok, teamErr := isActiveTeamID(ctx, candidate.TeamID)
+			if teamErr != nil {
+				return models.WorkspaceSubscription{}, false, teamErr
+			}
+			if !ok {
+				continue
+			}
 			if matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
 				matches = append(matches, candidate)
 			}
@@ -2437,6 +2542,13 @@ func findSubscriptionForCreateWebhook(ctx context.Context, subCode, custCode, em
 		}
 		var matches []models.WorkspaceSubscription
 		for _, candidate := range candidates {
+			ok, teamErr := isActiveTeamID(ctx, candidate.TeamID)
+			if teamErr != nil {
+				return models.WorkspaceSubscription{}, false, teamErr
+			}
+			if !ok {
+				continue
+			}
 			if matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
 				matches = append(matches, candidate)
 			}
@@ -2454,7 +2566,18 @@ func findSubscriptionForCreateWebhook(ctx context.Context, subCode, custCode, em
 	return models.WorkspaceSubscription{}, false, nil
 }
 
+func isActiveTeamID(ctx context.Context, teamID int64) (bool, error) {
+	return model.Query[models.Team]().
+		WhereNull("deleted_at").
+		WhereEq("id", teamID).
+		Exists(ctx)
+}
+
 func matchesUnlinkedSubscriptionAndPlan(sub models.WorkspaceSubscription, planCode string) bool {
+	switch enums.SubscriptionStatus(sub.Status) {
+	case enums.SubscriptionStatusCanceled, enums.SubscriptionStatusNonRenewing, enums.SubscriptionStatusExpired:
+		return false
+	}
 	if sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "" {
 		return false
 	}

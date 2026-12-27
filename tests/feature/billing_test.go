@@ -4170,6 +4170,363 @@ func TestBillingDelayedSubscriptionCreatePreservesPastDueStatus(t *testing.T) {
 	}
 }
 
+func TestBillingDeletingSubscribedWorkspaceQueuesAndDisablesRecurringSubscription(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		disabledCalls  []string
+		failDisableFor = map[string]bool{}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			key := body["code"] + ":" + body["token"]
+			mu.Lock()
+			shouldFail := failDisableFor[body["code"]]
+			if !shouldFail {
+				disabledCalls = append(disabledCalls, key)
+			}
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "temporary outage"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/subscription/"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "temporary outage"})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+	start := now.Add(-10 * 24 * time.Hour)
+	end := now.Add(20 * 24 * time.Hour)
+
+	hasDisableCall := func(target string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range disabledCalls {
+			if c == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Sub-case A: deleting a subscribed non-personal workspace queues and immediately disables SUB_del_1.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Delete Active Farm", "delete-active-farm", enums.WorkspacePlanPro, owner1)
+	fallback1 := models.Team{Name: "Fallback Farm 1", Slug: "fallback-farm-1", IsPersonal: true}
+	if err := model.Create(client.Context(), &fallback1); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Create(client.Context(), &models.Membership{TeamID: fallback1.ID, UserID: owner1.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+		t.Fatal(err)
+	}
+	cust1, code1, tok1, plan1, email1 := "CUS_del_1", "SUB_del_1", "tok_del_1", "PLN_pro_monthly", "del1@farmwell.test"
+	sub1 := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust1,
+		PaystackSubscriptionCode: &code1,
+		PaystackEmailToken:       &tok1,
+		PaystackPlanCode:         &plan1,
+		BillingEmail:             &email1,
+		CurrentPeriodStart:       &start,
+		CurrentPeriodEnd:         &end,
+	}
+	if err := model.Create(client.Context(), &sub1); err != nil {
+		t.Fatal(err)
+	}
+
+	client.ActingAs(&owner1).WithoutRedirects().
+		DeleteJSON("/settings/teams/"+team1.Slug, map[string]any{"name": team1.Name}).
+		AssertRedirect("/settings/teams")
+
+	client.Refresh(&team1)
+	if team1.DeletedAt == nil {
+		t.Fatalf("expected team1 soft-deleted")
+	}
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1After.Status != enums.SubscriptionStatusCanceled.String() || sub1After.CanceledAt == nil || sub1After.PaystackSubscriptionCode != nil {
+		t.Fatalf("expected team1 subscription canceled and cleared, got %+v", sub1After)
+	}
+	cleanup1, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", code1).First(client.Context())
+	if err != nil || cleanup1.CompletedAt == nil {
+		t.Fatalf("expected completed cleanup row for %s, got %+v err=%v", code1, cleanup1, err)
+	}
+	if !hasDisableCall("SUB_del_1:tok_del_1") {
+		t.Fatalf("expected Paystack disable call for SUB_del_1:tok_del_1, got %v", disabledCalls)
+	}
+
+	// Sub-case B: transient Paystack outage during deletion leaves cleanup pending and retries cleanly on deleted team.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Delete Outage Farm", "delete-outage-farm", enums.WorkspacePlanPro, owner2)
+	fallback2 := models.Team{Name: "Fallback Farm 2", Slug: "fallback-farm-2", IsPersonal: true}
+	if err := model.Create(client.Context(), &fallback2); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Create(client.Context(), &models.Membership{TeamID: fallback2.ID, UserID: owner2.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+		t.Fatal(err)
+	}
+	cust2, code2, tok2, plan2, email2 := "CUS_del_2", "SUB_del_2", "tok_del_2", "PLN_pro_monthly", "del2@farmwell.test"
+	sub2 := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust2,
+		PaystackSubscriptionCode: &code2,
+		PaystackEmailToken:       &tok2,
+		PaystackPlanCode:         &plan2,
+		BillingEmail:             &email2,
+		CurrentPeriodStart:       &start,
+		CurrentPeriodEnd:         &end,
+	}
+	if err := model.Create(client.Context(), &sub2); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	failDisableFor[code2] = true
+	mu.Unlock()
+
+	client.ActingAs(&owner2).WithoutRedirects().
+		DeleteJSON("/settings/teams/"+team2.Slug, map[string]any{"name": team2.Name}).
+		AssertRedirect("/settings/teams")
+
+	client.Refresh(&team2)
+	if team2.DeletedAt == nil {
+		t.Fatalf("expected team2 soft-deleted despite transient Paystack outage")
+	}
+	cleanup2Mid, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", code2).First(client.Context())
+	if err != nil || cleanup2Mid.CompletedAt != nil {
+		t.Fatalf("expected pending cleanup row for %s during outage, got %+v err=%v", code2, cleanup2Mid, err)
+	}
+
+	mu.Lock()
+	failDisableFor[code2] = false
+	mu.Unlock()
+
+	recRes, err := billingactions.ReconcileSubscriptions(client.Context())
+	if err != nil {
+		t.Fatalf("ReconcileSubscriptions: %v", err)
+	}
+	if recRes.CleanedUpSubscriptions != 1 {
+		t.Fatalf("expected 1 cleaned up subscription for soft-deleted team2, got %+v", recRes)
+	}
+	cleanup2After, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", code2).First(client.Context())
+	if err != nil || cleanup2After.CompletedAt == nil {
+		t.Fatalf("expected completed cleanup row for %s after retry, got %+v err=%v", code2, cleanup2After, err)
+	}
+	if !hasDisableCall("SUB_del_2:tok_del_2") {
+		t.Fatalf("expected Paystack disable call for SUB_del_2:tok_del_2, got %v", disabledCalls)
+	}
+
+	// Sub-case C: deletion is blocked when Paystack metadata exists without a subscription_code;
+	// succeeds after a preserved subscription.create webhook arrives and disables the synced subscription.
+	owner3 := client.Create(factories.User)
+	team3, _ := billingSeedWorkspace(t, client, "Delete Unsynced Farm", "delete-unsynced-farm", enums.WorkspacePlanPro, owner3)
+	fallback3 := models.Team{Name: "Fallback Farm 3", Slug: "fallback-farm-3", IsPersonal: true}
+	if err := model.Create(client.Context(), &fallback3); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Create(client.Context(), &models.Membership{TeamID: fallback3.ID, UserID: owner3.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+		t.Fatal(err)
+	}
+	cust3, plan3, email3 := "CUS_del_sync", "PLN_pro_monthly", "delsync@farmwell.test"
+	sub3 := models.WorkspaceSubscription{
+		TeamID:               team3.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode: &cust3,
+		PaystackPlanCode:     &plan3,
+		BillingEmail:         &email3,
+		CurrentPeriodStart:   &start,
+		CurrentPeriodEnd:     &end,
+	}
+	if err := model.Create(client.Context(), &sub3); err != nil {
+		t.Fatal(err)
+	}
+
+	client.ActingAs(&owner3).
+		DeleteJSON("/settings/teams/"+team3.Slug, map[string]any{"name": team3.Name}).
+		AssertInvalid("name")
+
+	client.Refresh(&team3)
+	if team3.DeletedAt != nil {
+		t.Fatalf("expected team3 deletion blocked while subscription_code missing")
+	}
+	memberCount, err := db.Table("team_members").Where("team_id", "=", team3.ID).Count(client.Context())
+	if err != nil || memberCount != 1 {
+		t.Fatalf("expected team3 membership intact, got count=%d err=%v", memberCount, err)
+	}
+
+	syncPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_del_sync",
+			"email_token": "tok_del_sync",
+			"customer": {"customer_code": "CUS_del_sync", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, email3)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "del-sync-create-ev",
+		"event_type": "subscription.create",
+		"payload":    syncPayload,
+		"created_at": now.Add(-5 * time.Minute),
+		"updated_at": now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("insert preserved subscription.create: %v", err)
+	}
+
+	client.ActingAs(&owner3).WithoutRedirects().
+		DeleteJSON("/settings/teams/"+team3.Slug, map[string]any{"name": team3.Name}).
+		AssertRedirect("/settings/teams")
+
+	client.Refresh(&team3)
+	if team3.DeletedAt == nil {
+		t.Fatalf("expected team3 soft-deleted after correlating subscription.create")
+	}
+	if !hasDisableCall("SUB_del_sync:tok_del_sync") {
+		t.Fatalf("expected Paystack disable call for SUB_del_sync:tok_del_sync, got %v", disabledCalls)
+	}
+
+	// Sub-case D: late charge.success webhook for a soft-deleted workspace does not reactivate it and disables the incoming subscription.
+	lateBody := []byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 991234,
+			"reference": "fw-late-del-ref",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"customer": {"customer_code": "CUS_del_1", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"},
+			"subscription": {"subscription_code": "SUB_late_del", "email_token": "tok_late_del"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, now.Format(time.RFC3339), email1, team1.ID))
+	lateSig := billingModernSignature(lateBody, billingTestWebhookSecret, now.Unix())
+	client.WithHeader("Paystack-Signature", lateSig).
+		PostBody("/webhooks/paystack", "application/json", lateBody).
+		AssertOK()
+
+	sub1Late, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1Late.Status != enums.SubscriptionStatusCanceled.String() {
+		t.Fatalf("expected deleted team1 subscription to remain canceled after late charge.success, got %+v", sub1Late)
+	}
+	if !hasDisableCall("SUB_late_del:tok_late_del") {
+		t.Fatalf("expected Paystack disable call for SUB_late_del:tok_late_del, got %v", disabledCalls)
+	}
+
+	// Sub-case E: deleting a user account cancels/disables their personal team's subscription
+	// while sparing a shared non-personal workspace that still has another admin.
+	owner5 := client.Create(factories.User)
+	otherAdmin := client.Create(factories.User)
+	personal5 := models.Team{Name: "Owner5 Personal", Slug: "owner5-personal", IsPersonal: true}
+	if owner5.CurrentTeamID != nil {
+		if existing, findErr := model.Find[models.Team](client.Context(), *owner5.CurrentTeamID); findErr == nil && existing.IsPersonal {
+			personal5 = existing
+		} else {
+			if err := model.Create(client.Context(), &personal5); err != nil {
+				t.Fatal(err)
+			}
+			if err := model.Create(client.Context(), &models.Membership{TeamID: personal5.ID, UserID: owner5.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		if err := model.Create(client.Context(), &personal5); err != nil {
+			t.Fatal(err)
+		}
+		if err := model.Create(client.Context(), &models.Membership{TeamID: personal5.ID, UserID: owner5.ID, Role: enums.TeamRoleOwner.String()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	custPers, codePers, tokPers, planPers, emailPers := "CUS_pers_del", "SUB_pers_del", "tok_pers_del", "PLN_pro_monthly", "persdel@farmwell.test"
+	subPers := models.WorkspaceSubscription{
+		TeamID:                   personal5.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &custPers,
+		PaystackSubscriptionCode: &codePers,
+		PaystackEmailToken:       &tokPers,
+		PaystackPlanCode:         &planPers,
+		BillingEmail:             &emailPers,
+		CurrentPeriodStart:       &start,
+		CurrentPeriodEnd:         &end,
+	}
+	if err := model.Create(client.Context(), &subPers); err != nil {
+		t.Fatal(err)
+	}
+
+	sharedTeam, _ := billingSeedWorkspace(t, client, "Shared Keep Farm", "shared-keep-farm", enums.WorkspacePlanPro, owner5)
+	if err := model.Create(client.Context(), &models.Membership{TeamID: sharedTeam.ID, UserID: otherAdmin.ID, Role: enums.TeamRoleAdmin.String()}); err != nil {
+		t.Fatal(err)
+	}
+	custShared, codeShared, tokShared, planShared, emailShared := "CUS_shared_keep", "SUB_shared_keep", "tok_shared_keep", "PLN_pro_monthly", "shared@farmwell.test"
+	subShared := models.WorkspaceSubscription{
+		TeamID:                   sharedTeam.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &custShared,
+		PaystackSubscriptionCode: &codeShared,
+		PaystackEmailToken:       &tokShared,
+		PaystackPlanCode:         &planShared,
+		BillingEmail:             &emailShared,
+		CurrentPeriodStart:       &start,
+		CurrentPeriodEnd:         &end,
+	}
+	if err := model.Create(client.Context(), &subShared); err != nil {
+		t.Fatal(err)
+	}
+
+	client.ActingAs(&owner5).WithoutRedirects().
+		DeleteJSON("/settings/profile", map[string]any{"password": "password"}).
+		AssertRedirect("/").
+		AssertGuest()
+	client.AssertModelMissing(&owner5)
+
+	client.Refresh(&personal5)
+	if personal5.DeletedAt == nil {
+		t.Fatalf("expected personal team soft-deleted on account deletion")
+	}
+	if !hasDisableCall("SUB_pers_del:tok_pers_del") {
+		t.Fatalf("expected Paystack disable call for SUB_pers_del:tok_pers_del, got %v", disabledCalls)
+	}
+	subSharedAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", sharedTeam.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subSharedAfter.Status != enums.SubscriptionStatusActive.String() || subSharedAfter.PaystackSubscriptionCode == nil || *subSharedAfter.PaystackSubscriptionCode != codeShared {
+		t.Fatalf("expected shared team subscription kept active, got %+v", subSharedAfter)
+	}
+	if hasDisableCall("SUB_shared_keep:tok_shared_keep") {
+		t.Fatalf("did not expect shared team subscription to be disabled, got %v", disabledCalls)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")
