@@ -115,6 +115,28 @@ func assistantWASeedWorkspace(t *testing.T, client *laraveltest.Client, name, sl
 	return team, membership
 }
 
+func assistantWASeedStarterQuotaExhausted(t *testing.T, client *laraveltest.Client, team models.Team, user models.User) {
+	t.Helper()
+	now := date.Now(client.Context()).UTC()
+	for i := range 5 {
+		evt := models.AiUsageEvent{
+			InvocationID:  fmt.Sprintf("starter-quota-%d-%d", team.ID, i+1),
+			TeamID:        &team.ID,
+			UserID:        &user.ID,
+			Feature:       enums.AiUsageFeatureAssistant.String(),
+			AgentClass:    "farmwell-assistant",
+			Provider:      "gemini",
+			ModelName:     "gemini-4-hydrogen",
+			Status:        "completed",
+			PricingStatus: "unpriced",
+			OccurredAt:    now,
+		}
+		if err := model.Create(client.Context(), &evt); err != nil {
+			t.Fatalf("seed starter quota usage event %d: %v", i+1, err)
+		}
+	}
+}
+
 func assistantWASignBody(body []byte, secret string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
@@ -193,8 +215,9 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 	}
 
 	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
+	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
 
-	// Starter plan is rejected with 403.
+	// Starter plan is rejected with 403 after monthly assistant quota is exhausted.
 	client.ActingAs(&owner).
 		GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant")).
 		AssertForbidden()
@@ -1142,8 +1165,9 @@ func TestAssistantConversationsPaginationSearchAndRename(t *testing.T) {
 	}
 
 	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
+	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
 
-	// Unauthenticated requests are rejected; starter plan is forbidden.
+	// Unauthenticated requests are rejected; starter plan is forbidden once quota is exhausted.
 	client.GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations")).AssertUnauthorized()
 	client.ActingAs(&owner).GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant/conversations")).AssertForbidden()
 

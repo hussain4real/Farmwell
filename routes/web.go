@@ -12,7 +12,10 @@ import (
 
 func Web(route *routing.Router, cfg *config.Config) {
 	route.Get("/", welcome.Show).Name("home")
+	route.Get("/pricing", welcome.Pricing).Name("pricing")
 	route.Get("/privacy", welcome.Privacy).Name("privacy")
+	route.Get("/terms", welcome.Terms).Name("terms")
+	route.Get("/sitemap.xml", welcome.Sitemap).Name("sitemap")
 
 	RegisterAuth(route, cfg)
 	RegisterSettings(route, cfg)
@@ -23,6 +26,7 @@ func Web(route *routing.Router, cfg *config.Config) {
 	RegisterFinance(route, cfg)
 	RegisterHarvestsInvestors(route, cfg)
 	RegisterAI(route, cfg)
+	RegisterBilling(route, cfg)
 
 	route.Fallback(func(*web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)

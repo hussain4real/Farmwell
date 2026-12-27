@@ -1,6 +1,5 @@
 import { Head, Link, setLayoutProps, useForm, usePage } from '@inertiajs/react';
 import {
-    AlertTriangle,
     ArrowLeft,
     ArrowRight,
     Bird,
@@ -13,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { FormEvent } from 'react';
 import { useEffect, useMemo, useState } from 'react';
+import { UpgradePromptCard } from '@/components/billing/UpgradePromptCard';
 import { InputError, PageHero } from '@/components/common';
 import {
     addDaysIso,
@@ -364,18 +364,12 @@ export default function OnboardingIndex({
             />
 
             {!canAddFarm && (
-                <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <AlertTriangle className="mt-0.5 size-5 shrink-0" />
-                    <div>
-                        <p className="font-semibold">
-                            Plan limit reached (1 farm included on Starter)
-                        </p>
-                        <p className="mt-0.5 text-xs opacity-90">
-                            Upgrade to Pro Farm or Investor / Pilot in workspace
-                            settings to onboard additional farms.
-                        </p>
-                    </div>
-                </div>
+                <UpgradePromptCard
+                    title="Plan limit reached (1 farm included on Starter)"
+                    description="Upgrade to Pro Farm or Investor / Pilot to onboard additional farms and unlock unlimited team collaboration."
+                    requiredPlan="pro"
+                    teamSlug={teamSlug}
+                />
             )}
 
             <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -651,9 +645,23 @@ export default function OnboardingIndex({
                                         Enable Investor Transparency Mode
                                     </strong>
                                     <span className="text-muted-foreground">
-                                        {allowsInvestorMode
-                                            ? 'Leave unchecked if this is a standalone self-funded farm. You can always enable it later in Team Settings.'
-                                            : 'Requires Investor / Pilot plan. Standalone farm mode is included in your current plan.'}
+                                        {allowsInvestorMode ? (
+                                            'Leave unchecked if this is a standalone self-funded farm. You can always enable it later in Team Settings.'
+                                        ) : (
+                                            <>
+                                                Requires Investor / Pilot plan.{' '}
+                                                {teamSlug && (
+                                                    <Link
+                                                        href={routes.billing.show(
+                                                            teamSlug,
+                                                        )}
+                                                        className="font-medium text-primary underline underline-offset-4"
+                                                    >
+                                                        View plans &amp; billing
+                                                    </Link>
+                                                )}
+                                            </>
+                                        )}
                                     </span>
                                 </span>
                             </label>

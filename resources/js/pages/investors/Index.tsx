@@ -20,11 +20,11 @@ import {
     Users,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { UpgradePromptCard } from '@/components/billing/UpgradePromptCard';
 import { CurrencyDisplay } from '@/components/common/CurrencyDisplay';
 import { DateDisplay } from '@/components/common/DateDisplay';
 import { EmptyState } from '@/components/common/EmptyState';
 import { FarmTypeBadge } from '@/components/common/FarmTypeBadge';
-import { Heading } from '@/components/common/Heading';
 import { InputError } from '@/components/common/InputError';
 import { MetricCard } from '@/components/common/MetricCard';
 import { PageHero } from '@/components/common/PageHero';
@@ -335,16 +335,13 @@ export default function InvestorsIndex({
             />
 
             {!allowsInvestorMode && (
-                <section
-                    data-test="investor-mode-upgrade-notice"
-                    className="rounded-xl border border-dashed border-amber-300/80 bg-amber-50/50 p-5 dark:border-amber-800/70 dark:bg-amber-950/20"
-                >
-                    <Heading
-                        variant="small"
-                        title="Investor Mode is available on the Investor / Pilot plan"
-                        description="Upgrade your workspace plan to create new investor agreements and invite investor members."
-                    />
-                </section>
+                <UpgradePromptCard
+                    dataTest="investor-mode-upgrade-notice"
+                    title="Investor Mode is available on the Investor / Pilot plan"
+                    description="Upgrade your workspace plan to create new investor agreements, manage approval workflows, and invite investor members."
+                    requiredPlan="investor"
+                    teamSlug={currentTeamSlug}
+                />
             )}
 
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

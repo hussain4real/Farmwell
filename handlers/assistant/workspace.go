@@ -266,11 +266,11 @@ func AssistantEnabledTeams(ctx context.Context, user *models.User) ([]models.Tea
 
 	out := make([]models.Team, 0, len(allTeams))
 	for _, t := range allTeams {
-		plan, err := teams.ResolveWorkspacePlan(ctx, &t)
+		ent, err := teams.ResolveWorkspaceEntitlement(ctx, &t)
 		if err != nil {
 			continue
 		}
-		if plan.AllowsAssistant() {
+		if ent.CanUseAssistant {
 			out = append(out, t)
 		}
 	}
@@ -742,8 +742,8 @@ func resolveWorkspace(ctx context.Context, user *models.User, currentTeam *model
 
 	var assistantTeams, restrictedTeams []models.Team
 	for _, cand := range allTeams {
-		plan, err := teams.ResolveWorkspacePlan(ctx, &cand)
-		if err != nil || !plan.AllowsAssistant() {
+		ent, err := teams.ResolveWorkspaceEntitlement(ctx, &cand)
+		if err != nil || !ent.CanUseAssistant {
 			restrictedTeams = append(restrictedTeams, cand)
 		} else {
 			assistantTeams = append(assistantTeams, cand)

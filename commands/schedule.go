@@ -22,6 +22,11 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 		EveryMinute().
 		WithoutOverlapping()
 
+	s.Command("farmwell:reconcile-subscriptions").
+		DailyAt("06:30").
+		When(dailyScheduleEnabled).
+		WithoutOverlapping()
+
 	s.Command("ai:sync-model-prices").
 		DailyAt("02:00").
 		When(dailyScheduleEnabled).

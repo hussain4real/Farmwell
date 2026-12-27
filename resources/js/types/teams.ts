@@ -68,9 +68,71 @@ export type WorkspacePlanSummary = {
     allowsAssistant: boolean;
 };
 
+export type WorkspaceBillingSummary = {
+    status:
+        | 'trialing'
+        | 'active'
+        | 'non_renewing'
+        | 'past_due'
+        | 'canceled'
+        | 'expired'
+        | 'free';
+    basePlan: 'starter' | 'pro' | 'investor';
+    effectivePlan: 'starter' | 'pro' | 'investor';
+    isTrialing: boolean;
+    trialDaysRemaining: number;
+    trialEndsAt: string | null;
+    hasUsedTrial: boolean;
+    billingInterval: 'monthly' | 'annual' | null;
+    currentPeriodEnd: string | null;
+    pastDue: boolean;
+    starterAiUsed: number;
+    starterAiLimit: number;
+    canUseAssistant: boolean;
+    paystackEnabled: boolean;
+};
+
+export type PublicPlanPrice = {
+    key: 'starter' | 'pro' | 'investor';
+    label: string;
+    tagline: string;
+    monthlyNgnMinor: number;
+    annualNgnMinor: number;
+    monthlyUsdDisplay: number;
+    annualUsdDisplay: number;
+    popular?: boolean;
+    checkoutAvailableMonthly?: boolean;
+    checkoutAvailableAnnual?: boolean;
+};
+
+export type PublicPricingCatalog = {
+    trialDays: number;
+    starterAiMonthlyLimit: number;
+    supportEmail: string;
+    whatsappSalesUrl: string | null;
+    paystackEnabled: boolean;
+    plans: PublicPlanPrice[];
+};
+
+export type BillingTransactionItem = {
+    id: number;
+    reference: string;
+    plan: string;
+    billingInterval: string;
+    amountMinor: number;
+    currency: string;
+    status: string;
+    paidAt: string | null;
+    createdAt: string;
+};
+
 export type TeamFeatures = {
     investorMode: boolean;
     needsOnboarding: boolean;
     plan?: WorkspacePlanSummary;
     canAddFarm?: boolean;
+    hasSampleFarm?: boolean;
+    farmCount?: number;
+    usedSeatCount?: number;
+    billing?: WorkspaceBillingSummary;
 };

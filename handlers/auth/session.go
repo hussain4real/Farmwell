@@ -40,9 +40,11 @@ func (f *LoginForm) Rules() validation.Rules {
 }
 
 type RegisterForm struct {
-	Name     string `json:"name"`
-	Email    string `json:"email" transform:"lowercase"`
-	Password string `json:"password"`
+	Name          string `json:"name"`
+	Email         string `json:"email" transform:"lowercase"`
+	Password      string `json:"password"`
+	WorkspaceName string `json:"workspace_name"`
+	Plan          string `json:"plan"`
 }
 
 func (f *RegisterForm) Rules() validation.Rules {
@@ -50,6 +52,8 @@ func (f *RegisterForm) Rules() validation.Rules {
 		rule.Field(&f.Name, rule.Required, rule.Max(255)),
 		rule.Field(&f.Email, rule.Required, rule.Email, rule.Max(255), model.Unique[models.User]()),
 		rule.Field(&f.Password, support.PasswordValidationRules()...),
+		rule.Field(&f.WorkspaceName, rule.Max(120)),
+		rule.Field(&f.Plan, rule.Max(32)),
 	)
 }
 
@@ -155,9 +159,36 @@ func Logout(r *web.Request) *web.Response {
 	return res
 }
 
+func normalizeSelectedPlan(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case enums.WorkspacePlanStarter.String():
+		return enums.WorkspacePlanStarter.String()
+	case enums.WorkspacePlanPro.String():
+		return enums.WorkspacePlanPro.String()
+	case enums.WorkspacePlanInvestor.String():
+		return enums.WorkspacePlanInvestor.String()
+	default:
+		return ""
+	}
+}
+
+func billingTrialDays(r *web.Request) int {
+	if svc := services.From(r); svc != nil && svc.Billing.TrialDays > 0 {
+		return svc.Billing.TrialDays
+	}
+	return services.DefaultBillingTrialDays
+}
+
 func ShowRegister(r *web.Request) *web.Response {
+	var selectedPlan any
+	if plan := normalizeSelectedPlan(r.URL.Query().Get("plan")); plan != "" {
+		selectedPlan = plan
+	}
+
 	return inertia.Render("auth/Register", inertia.Props{
 		"passwordRules": support.PasswordRulesAttribute(r),
+		"selectedPlan":  selectedPlan,
+		"trialDays":     billingTrialDays(r),
 	})
 }
 
@@ -172,6 +203,10 @@ func Register(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
+	workspaceName := strings.TrimSpace(form.WorkspaceName)
+	selectedPlan := normalizeSelectedPlan(form.Plan)
+	trialDays := billingTrialDays(r)
+
 	var user models.User
 	err = db.Transaction(r, func(tx context.Context) error {
 		email := form.Email
@@ -184,8 +219,31 @@ func Register(r *web.Request) *web.Response {
 			return err
 		}
 
-		if _, err := teamactions.CreateTeam(tx, &user, user.Name+"'s Team", true, enums.WorkspacePlanStarter); err != nil {
+		teamName := workspaceName
+		if teamName == "" {
+			teamName = user.Name + "'s Team"
+		}
+		team, err := teamactions.CreateTeam(tx, &user, teamName, true, enums.WorkspacePlanStarter)
+		if err != nil {
 			return err
+		}
+
+		if _, _, err := teamactions.StartWorkspaceTrial(tx, &team, &user, enums.WorkspacePlanInvestor, trialDays); err != nil {
+			return err
+		}
+
+		if selectedPlan == enums.WorkspacePlanInvestor.String() {
+			if _, err := teamactions.UpdateTeamSetting(
+				tx,
+				&team,
+				&user,
+				teamactions.InvestorModeSettingGroup,
+				teamactions.InvestorModeSettingKey,
+				map[string]any{"enabled": true},
+				nil,
+			); err != nil {
+				return err
+			}
 		}
 
 		return nil

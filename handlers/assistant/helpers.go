@@ -116,11 +116,11 @@ func membershipFor(r *web.Request, user *models.User, team *models.Team) (models
 		return models.Membership{}, web.Abort(http.StatusForbidden)
 	}
 
-	plan, err := teams.ResolveWorkspacePlan(r, team)
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
 	if err != nil {
 		return models.Membership{}, web.Fail(err)
 	}
-	if !plan.AllowsAssistant() {
+	if !ent.CanUseAssistant {
 		return models.Membership{}, web.Abort(http.StatusForbidden)
 	}
 
