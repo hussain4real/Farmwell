@@ -23,12 +23,13 @@ func (*ReconcileWorkspaceSubscriptions) Run(ctx context.Context, c *console.Cons
 	}
 
 	c.Successf(
-		"Reconciled %d trial(s): %d 14d reminder(s), %d 3d reminder(s), %d expired trial(s), %d expired subscription(s).",
+		"Reconciled %d trial(s): %d 14d reminder(s), %d 3d reminder(s), %d expired trial(s), %d expired subscription(s), %d superseded subscription(s) cleaned up.",
 		res.TrialsChecked,
 		res.Reminders14dSent,
 		res.Reminders3dSent,
 		res.ExpiredTrials,
 		res.ExpiredSubscriptions,
+		res.CleanedUpSubscriptions,
 	)
 	return nil
 }

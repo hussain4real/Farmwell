@@ -163,6 +163,22 @@ func createBillingTables(ctx context.Context) error {
 		return err
 	}
 
+	if err := schema.Create(ctx, "billing_subscription_cleanups", func(table *schema.Blueprint) {
+		table.ID()
+		table.ForeignID("team_id").Constrained().CascadeOnDelete()
+		table.String("paystack_subscription_code").Unique()
+		table.String("paystack_email_token")
+		table.Integer("attempts").Default(0)
+		table.Text("last_error").Nullable()
+		table.Timestamp("last_attempted_at").Nullable()
+		table.Timestamp("completed_at").Nullable().Index()
+		table.Timestamps()
+
+		table.Index("team_id", "completed_at")
+	}); err != nil {
+		return err
+	}
+
 	return schema.Create(ctx, "billing_webhook_events", func(table *schema.Blueprint) {
 		table.ID()
 		table.String("event_key").Unique()

@@ -87,3 +87,26 @@ type BillingWebhookEvent struct {
 func (BillingWebhookEvent) TableName() string {
 	return "billing_webhook_events"
 }
+
+// BillingSubscriptionCleanup tracks superseded Paystack subscriptions pending disablement retry.
+type BillingSubscriptionCleanup struct {
+	model.Model
+
+	ID                       int64      `json:"id"`
+	TeamID                   int64      `json:"team_id"`
+	PaystackSubscriptionCode string     `json:"paystack_subscription_code"`
+	PaystackEmailToken       string     `json:"paystack_email_token"`
+	Attempts                 int        `json:"attempts"`
+	LastError                *string    `json:"last_error"`
+	LastAttemptedAt          *time.Time `json:"last_attempted_at"`
+	CompletedAt              *time.Time `json:"completed_at"`
+	CreatedAt                time.Time  `json:"created_at"`
+	UpdatedAt                time.Time  `json:"updated_at"`
+
+	Team *Team `json:"team,omitzero" model:"belongs_to"`
+}
+
+// TableName returns the database table name for BillingSubscriptionCleanup.
+func (BillingSubscriptionCleanup) TableName() string {
+	return "billing_subscription_cleanups"
+}

@@ -27,6 +27,10 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 		When(dailyScheduleEnabled).
 		WithoutOverlapping()
 
+	s.Command("farmwell:retry-billing-cleanups").
+		EveryFifteenMinutes().
+		WithoutOverlapping()
+
 	s.Command("ai:sync-model-prices").
 		DailyAt("02:00").
 		When(dailyScheduleEnabled).

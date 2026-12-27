@@ -9,6 +9,7 @@ var All = []laravel.Command{
 	&SendDailyFarmReminders{},
 	&SendFarmTaskReminders{},
 	&ReconcileWorkspaceSubscriptions{},
+	&RetryBillingCleanups{},
 	&SyncAiModelPrices{},
 	&BackfillAiUsage{},
 	&OpsFailedJobWatermark{},
