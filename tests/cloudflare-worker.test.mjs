@@ -25,10 +25,35 @@ const FarmwellWeb = vm.runInNewContext(`${source}\nFarmwellWeb;`, {
 const homepageWorker = vm.runInNewContext(
     (await readFile(new URL('../cloudflare-homepage.js', import.meta.url), 'utf8'))
         .replace("import homepage from './.wrangler/homepage/index.html';", '')
+        .replace("import pricing from './.wrangler/homepage/pricing.html';", '')
+        .replace("import privacy from './.wrangler/homepage/privacy.html';", '')
+        .replace("import robots from './.wrangler/homepage/robots.txt';", '')
+        .replace("import sitemap from './.wrangler/homepage/sitemap.xml';", '')
+        .replace("import terms from './.wrangler/homepage/terms.html';", '')
         .replace('export default {', 'const worker = {') + '\nworker;',
     {
         homepage: await readFile(
             new URL('../.wrangler/homepage/index.html', import.meta.url),
+            'utf8',
+        ),
+        pricing: await readFile(
+            new URL('../.wrangler/homepage/pricing.html', import.meta.url),
+            'utf8',
+        ),
+        privacy: await readFile(
+            new URL('../.wrangler/homepage/privacy.html', import.meta.url),
+            'utf8',
+        ),
+        robots: await readFile(
+            new URL('../.wrangler/homepage/robots.txt', import.meta.url),
+            'utf8',
+        ),
+        sitemap: await readFile(
+            new URL('../.wrangler/homepage/sitemap.xml', import.meta.url),
+            'utf8',
+        ),
+        terms: await readFile(
+            new URL('../.wrangler/homepage/terms.html', import.meta.url),
             'utf8',
         ),
         Response,
@@ -36,17 +61,105 @@ const homepageWorker = vm.runInNewContext(
     },
 );
 
-test('the public homepage serves farm information and account links without redirecting', async () => {
+test('the public homepage serves farm information, JSON-LD, CSP, and account links without redirecting', async () => {
     const response = homepageWorker.fetch(
         new Request('https://farmwell.app/?utm_source=whatsapp'),
     );
 
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.match(
+        response.headers.get('content-security-policy') ?? '',
+        /script-src https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js/,
+    );
     const html = await response.text();
     assert.match(html, /Run your entire farm from stocking or planting/);
     assert.match(html, /href="https:\/\/app\.farmwell\.app\/login\/phone"/);
     assert.match(html, /href="https:\/\/app\.farmwell\.app\/register"/);
+    assert.match(html, /href="\/pricing"/);
+    assert.match(html, /href="\/privacy"/);
+    assert.match(html, /href="\/terms"/);
+    assert.match(html, /"@type":"SoftwareApplication"/);
+    assert.match(html, /"@type":"FAQPage"/);
+    assert.doesNotMatch(
+        html,
+        /<script(?![^>]*type="application\/(?:ld\+)?json")/i,
+    );
+});
+
+test('the public pricing page serves NGN/USD pricing, comparison table, JSON-LD, and strict CSP', async () => {
+    const response = homepageWorker.fetch(
+        new Request('https://farmwell.app/pricing'),
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.match(
+        response.headers.get('content-security-policy') ?? '',
+        /default-src 'none'/,
+    );
+    const html = await response.text();
+    assert.match(html, /7-week broiler batch free/);
+    assert.match(html, /₦15,000/);
+    assert.match(html, /₦150,000/);
+    assert.match(html, /₦45,000/);
+    assert.match(html, /₦450,000/);
+    assert.match(html, /href="https:\/\/app\.farmwell\.app\/register\?plan=pro"/);
+    assert.match(html, /href="https:\/\/app\.farmwell\.app\/register\?plan=investor"/);
+    assert.match(html, /role="region"/);
+    assert.match(html, /"@type":"OfferCatalog"/);
+    assert.doesNotMatch(
+        html,
+        /<script(?![^>]*type="application\/(?:ld\+)?json")/i,
+    );
+});
+
+test('legal pages serve rendered HTML with Paystack disclosures, non-custodial disclaimer, and no template tokens', async () => {
+    const privacyResponse = homepageWorker.fetch(
+        new Request('https://farmwell.app/privacy'),
+    );
+    const termsResponse = homepageWorker.fetch(
+        new Request('https://farmwell.app/terms'),
+    );
+
+    assert.equal(privacyResponse.status, 200);
+    assert.equal(privacyResponse.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.ok(privacyResponse.headers.get('content-security-policy'));
+    const privacyHtml = await privacyResponse.text();
+    assert.match(privacyHtml, /Paystack/);
+    assert.match(privacyHtml, /href="\/terms"/);
+    assert.doesNotMatch(privacyHtml, /\{\{\./);
+
+    assert.equal(termsResponse.status, 200);
+    assert.equal(termsResponse.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.ok(termsResponse.headers.get('content-security-policy'));
+    const termsHtml = await termsResponse.text();
+    assert.match(termsHtml, /60-day free trial/i);
+    assert.match(termsHtml, /Paystack/);
+    assert.match(termsHtml, /does\s+not\s+hold,\s+collect,\s+escrow/i);
+    assert.doesNotMatch(termsHtml, /\{\{\./);
+});
+
+test('sitemap.xml and robots.txt are served with proper content types', async () => {
+    const sitemapResponse = homepageWorker.fetch(
+        new Request('https://farmwell.app/sitemap.xml'),
+    );
+    const robotsResponse = homepageWorker.fetch(
+        new Request('https://farmwell.app/robots.txt'),
+    );
+
+    assert.equal(sitemapResponse.status, 200);
+    assert.equal(sitemapResponse.headers.get('content-type'), 'application/xml; charset=utf-8');
+    const sitemap = await sitemapResponse.text();
+    assert.match(sitemap, /https:\/\/farmwell\.app\//);
+    assert.match(sitemap, /https:\/\/farmwell\.app\/pricing/);
+    assert.match(sitemap, /https:\/\/farmwell\.app\/privacy/);
+    assert.match(sitemap, /https:\/\/farmwell\.app\/terms/);
+
+    assert.equal(robotsResponse.status, 200);
+    assert.equal(robotsResponse.headers.get('content-type'), 'text/plain; charset=utf-8');
+    const robots = await robotsResponse.text();
+    assert.match(robots, /Sitemap: https:\/\/farmwell\.app\/sitemap\.xml/);
 });
 
 test('the public homepage accepts HEAD and rejects writes', () => {
@@ -76,12 +189,19 @@ test('the recovery link serves the homepage and clears only its browser cache', 
     assert.equal(regular.headers.has('clear-site-data'), false);
 });
 
-test('www and HTTP homepage visits redirect to the HTTPS apex with their query', () => {
-    for (const address of ['https://www.farmwell.app', 'http://farmwell.app']) {
-        const response = homepageWorker.fetch(new Request(`${address}/?utm_source=share`));
+test('www and HTTP public marketing visits redirect to the HTTPS apex with their path and query', () => {
+    for (const path of ['/', '/pricing', '/privacy', '/terms', '/sitemap.xml', '/robots.txt']) {
+        for (const address of ['https://www.farmwell.app', 'http://farmwell.app']) {
+            const response = homepageWorker.fetch(
+                new Request(`${address}${path}?utm_source=share`),
+            );
 
-        assert.equal(response.status, 302);
-        assert.equal(response.headers.get('location'), 'https://farmwell.app/?utm_source=share');
+            assert.equal(response.status, 302);
+            assert.equal(
+                response.headers.get('location'),
+                `https://farmwell.app${path}?utm_source=share`,
+            );
+        }
     }
 });
 

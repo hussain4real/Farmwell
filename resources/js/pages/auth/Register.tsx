@@ -1,4 +1,5 @@
 import { Form, Head, setLayoutProps } from '@inertiajs/react';
+import { CheckCircle2 } from 'lucide-react';
 import { useEffect } from 'react';
 import { InputError } from '@/components/common/InputError';
 import { PasswordInput } from '@/components/common/PasswordInput';
@@ -11,9 +12,26 @@ import { routes } from '@/routes';
 
 type RegisterProps = {
     passwordRules?: string;
+    selectedPlan?: string | null;
+    trialDays?: number;
 };
 
-export default function Register({ passwordRules }: RegisterProps) {
+const planDisplayNames: Record<string, string> = {
+    starter: 'Starter (Free)',
+    pro: 'Pro Farm',
+    investor: 'Investor / Pilot',
+};
+
+export default function Register({
+    passwordRules,
+    selectedPlan = null,
+    trialDays = 60,
+}: RegisterProps) {
+    const resolvedTrialDays = trialDays > 0 ? trialDays : 60;
+    const planLabel = selectedPlan
+        ? (planDisplayNames[selectedPlan] ?? selectedPlan)
+        : null;
+
     useEffect(() => {
         setLayoutProps({
             title: 'Create an account',
@@ -22,8 +40,24 @@ export default function Register({ passwordRules }: RegisterProps) {
     }, []);
 
     return (
-        <div>
+        <div className="space-y-5">
             <Head title="Register" />
+
+            <div
+                role="status"
+                data-test="register-trial-banner"
+                className="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3.5 py-3 text-sm text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950/35 dark:text-emerald-100"
+            >
+                <CheckCircle2
+                    className="mt-0.5 size-4 shrink-0 text-emerald-700 dark:text-emerald-300"
+                    aria-hidden="true"
+                />
+                <p>
+                    Includes {resolvedTrialDays}-day free full-platform trial —
+                    no card required
+                    {planLabel ? ` (selected: ${planLabel})` : ''}.
+                </p>
+            </div>
 
             <Form
                 action={routes.registerStore()}
@@ -33,6 +67,14 @@ export default function Register({ passwordRules }: RegisterProps) {
             >
                 {({ errors, processing }) => (
                     <>
+                        {selectedPlan && (
+                            <input
+                                type="hidden"
+                                name="plan"
+                                value={selectedPlan}
+                            />
+                        )}
+
                         <div className="grid gap-6">
                             <div className="grid gap-2">
                                 <Label htmlFor="name">Name</Label>
@@ -57,6 +99,7 @@ export default function Register({ passwordRules }: RegisterProps) {
                                     required
                                     tabIndex={2}
                                     autoComplete="email"
+                                    spellCheck={false}
                                     name="email"
                                     placeholder="email@example.com"
                                 />
@@ -64,11 +107,26 @@ export default function Register({ passwordRules }: RegisterProps) {
                             </div>
 
                             <div className="grid gap-2">
+                                <Label htmlFor="workspace_name">
+                                    Farm / Workspace name (optional)
+                                </Label>
+                                <Input
+                                    id="workspace_name"
+                                    type="text"
+                                    tabIndex={3}
+                                    autoComplete="organization"
+                                    name="workspace_name"
+                                    placeholder="e.g. Greenvale Poultry Farm"
+                                />
+                                <InputError message={errors.workspace_name} />
+                            </div>
+
+                            <div className="grid gap-2">
                                 <Label htmlFor="password">Password</Label>
                                 <PasswordInput
                                     id="password"
                                     required
-                                    tabIndex={3}
+                                    tabIndex={4}
                                     autoComplete="new-password"
                                     name="password"
                                     placeholder="Password"
@@ -84,7 +142,7 @@ export default function Register({ passwordRules }: RegisterProps) {
                                 <PasswordInput
                                     id="password_confirmation"
                                     required
-                                    tabIndex={4}
+                                    tabIndex={5}
                                     autoComplete="new-password"
                                     name="password_confirmation"
                                     placeholder="Confirm password"
@@ -98,13 +156,31 @@ export default function Register({ passwordRules }: RegisterProps) {
                             <Button
                                 type="submit"
                                 className="mt-2 w-full"
-                                tabIndex={5}
+                                tabIndex={6}
                                 disabled={processing}
                                 data-test="register-user-button"
                             >
                                 {processing && <Spinner />}
                                 Create account
                             </Button>
+
+                            <p className="text-center text-xs leading-relaxed text-muted-foreground">
+                                By creating an account, you agree to the{' '}
+                                <a
+                                    href={routes.terms()}
+                                    className="underline underline-offset-4 hover:text-foreground"
+                                >
+                                    Terms of Service
+                                </a>{' '}
+                                and{' '}
+                                <a
+                                    href={routes.privacy()}
+                                    className="underline underline-offset-4 hover:text-foreground"
+                                >
+                                    Privacy Policy
+                                </a>
+                                .
+                            </p>
                         </div>
 
                         <div className="text-center text-sm text-muted-foreground">
@@ -112,7 +188,7 @@ export default function Register({ passwordRules }: RegisterProps) {
                             <TextLink
                                 href={routes.login()}
                                 className="underline underline-offset-4"
-                                tabIndex={6}
+                                tabIndex={7}
                             >
                                 Log in
                             </TextLink>

@@ -88,7 +88,7 @@ func Present(ctx context.Context, team models.Team, notices []models.WorkspaceNo
 
 		statusLabel, statusTone := notificationStatusBadge(approval, task)
 		title := Title(notice.Kind)
-		if notice.Kind != "operations.digest" {
+		if notice.Kind != "operations.digest" && !strings.HasPrefix(notice.Kind, "billing.") {
 			title = fmt.Sprintf("%s (#%d)", title, notice.SubjectID)
 		}
 
@@ -149,6 +149,13 @@ func notificationSummary(notice models.WorkspaceNotification, approval *models.A
 	if notice.Kind == "operations.digest" {
 		if digestDate, ok := notice.Context.V["date"].(string); ok && digestDate != "" {
 			s := "Summary for " + digestDate
+			return &s
+		}
+	}
+
+	if strings.HasPrefix(notice.Kind, "billing.") {
+		if msg, ok := notice.Context.V["message"].(string); ok && strings.TrimSpace(msg) != "" {
+			s := strings.TrimSpace(msg)
 			return &s
 		}
 	}

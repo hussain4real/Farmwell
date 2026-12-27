@@ -111,16 +111,8 @@ func resolveTeamContext(r *web.Request) (*models.User, *models.Team, *web.Respon
 	return user, team, nil
 }
 
-func membershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
+func teamMembershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
 	if middleware.PlatformAccessTeam(r) != nil {
-		return models.Membership{}, web.Abort(http.StatusForbidden)
-	}
-
-	plan, err := teams.ResolveWorkspacePlan(r, team)
-	if err != nil {
-		return models.Membership{}, web.Fail(err)
-	}
-	if !plan.AllowsAssistant() {
 		return models.Membership{}, web.Abort(http.StatusForbidden)
 	}
 
@@ -136,6 +128,29 @@ func membershipFor(r *web.Request, user *models.User, team *models.Team) (models
 	}
 
 	return membership, nil
+}
+
+func membershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
+	if middleware.PlatformAccessTeam(r) != nil {
+		return models.Membership{}, web.Abort(http.StatusForbidden)
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return models.Membership{}, web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		if r.ExpectsJSON() {
+			res := web.JSON(map[string]any{
+				"message": "You have reached your monthly Starter AI prompt limit. Upgrade in Billing for unlimited AI assistance.",
+			})
+			res.Status = http.StatusForbidden
+			return models.Membership{}, res
+		}
+		return models.Membership{}, web.Abort(http.StatusForbidden)
+	}
+
+	return teamMembershipFor(r, user, team)
 }
 
 func verifyConversationOwnership(ctx context.Context, conversationID string, owner ai.Owner) (ai.Conversation, error) {

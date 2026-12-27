@@ -8,6 +8,8 @@ var All = []laravel.Command{
 	&GrantPlatformAdmin{},
 	&SendDailyFarmReminders{},
 	&SendFarmTaskReminders{},
+	&ReconcileWorkspaceSubscriptions{},
+	&RetryBillingCleanups{},
 	&SyncAiModelPrices{},
 	&BackfillAiUsage{},
 	&OpsFailedJobWatermark{},

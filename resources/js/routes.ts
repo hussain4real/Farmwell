@@ -47,7 +47,10 @@ function teamBase(team: RouteParam): string {
 export const routes = {
     up: () => '/up',
     home: (query?: QueryParams) => withQuery('/', query),
+    pricing: () => '/pricing',
     privacy: () => '/privacy',
+    terms: () => '/terms',
+    sitemap: () => '/sitemap.xml',
     appVersion: () => '/app-version',
     apiVersion: () => '/api/version',
 
@@ -247,6 +250,22 @@ export const routes = {
     onboarding: {
         index: (team: RouteParam) => `${teamBase(team)}/onboarding`,
         store: (team: RouteParam) => `${teamBase(team)}/onboarding`,
+    },
+
+    sampleFarm: {
+        store: (team: RouteParam) => `${teamBase(team)}/sample-farm`,
+        destroy: (team: RouteParam) => `${teamBase(team)}/sample-farm`,
+    },
+
+    billing: {
+        show: (team: RouteParam) => `${teamBase(team)}/billing`,
+        trial: (team: RouteParam) => `${teamBase(team)}/billing/trial`,
+        checkout: (team: RouteParam) => `${teamBase(team)}/billing/checkout`,
+        callback: (team: RouteParam, query?: QueryParams) =>
+            withQuery(`${teamBase(team)}/billing/callback`, query),
+        manageLink: (team: RouteParam) =>
+            `${teamBase(team)}/billing/manage-link`,
+        cancel: (team: RouteParam) => `${teamBase(team)}/billing/cancel`,
     },
 
     farms: {

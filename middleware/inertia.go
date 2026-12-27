@@ -2,15 +2,14 @@ package middleware
 
 import (
 	"context"
-	"errors"
 
 	"go.laravel.com/config"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/inertia"
-	"go.laravel.com/model"
 	"go.laravel.com/web"
 
+	teamactions "app/actions/teams"
 	"app/enums"
 	"app/models"
 	"app/policies"
@@ -139,15 +138,36 @@ func ShareInertia(r *web.Request) (inertia.Props, error) {
 }
 
 func resolveTeamFeatures(ctx context.Context, team *models.Team) (map[string]any, error) {
-	plan := resolveWorkspacePlan(ctx, team.ID)
-	farmCount, err := db.Table("farms").Where("team_id", "=", team.ID).Count(ctx)
+	ent, err := teamactions.ResolveWorkspaceEntitlement(ctx, team)
 	if err != nil {
 		return nil, err
 	}
-	farmLimit := plan.MaxFarms()
+
+	farmCount, err := db.Table("farms").
+		Where("team_id", "=", team.ID).
+		Where("is_sample", "=", false).
+		Count(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	hasSampleFarm, err := db.Table("farms").
+		Where("team_id", "=", team.ID).
+		Where("is_sample", "=", true).
+		Exists(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	usedSeatCount, err := teamactions.UsedSeatCount(ctx, team)
+	if err != nil {
+		return nil, err
+	}
+
+	farmLimit := ent.EffectivePlan.MaxFarms()
 	canAddFarm := farmLimit == nil || farmCount < *farmLimit
 
-	investorMode, err := resolveInvestorMode(ctx, team.ID, plan)
+	investorMode, err := teamactions.ResolveInvestorMode(ctx, team)
 	if err != nil {
 		return nil, err
 	}
@@ -155,70 +175,11 @@ func resolveTeamFeatures(ctx context.Context, team *models.Team) (map[string]any
 	return map[string]any{
 		"investorMode":    investorMode,
 		"needsOnboarding": farmCount == 0,
-		"plan":            plan.Summary(),
+		"plan":            ent.PlanSummary,
 		"canAddFarm":      canAddFarm,
+		"hasSampleFarm":   hasSampleFarm,
+		"farmCount":       farmCount,
+		"usedSeatCount":   usedSeatCount,
+		"billing":         ent.BillingSummary(),
 	}, nil
-}
-
-func resolveWorkspacePlan(ctx context.Context, teamID int64) enums.WorkspacePlan {
-	setting, err := model.Query[models.TeamSetting]().
-		WhereEq("team_id", teamID).
-		WhereEq("setting_group", "workspace").
-		WhereEq("setting_key", "plan").
-		First(ctx)
-	if err != nil {
-		return enums.WorkspacePlanInvestor
-	}
-	if raw, ok := setting.Value.V["plan"].(string); ok {
-		plan := enums.WorkspacePlan(raw)
-		if plan.Valid() {
-			return plan
-		}
-	}
-
-	return enums.WorkspacePlanInvestor
-}
-
-func resolveInvestorMode(ctx context.Context, teamID int64, plan enums.WorkspacePlan) (bool, error) {
-	if !plan.AllowsInvestorMode() {
-		return false, nil
-	}
-
-	setting, err := model.Query[models.TeamSetting]().
-		WhereEq("team_id", teamID).
-		WhereEq("setting_group", "workspace").
-		WhereEq("setting_key", "investor_mode").
-		First(ctx)
-	if err == nil {
-		if raw, exists := setting.Value.V["enabled"]; exists {
-			enabled, _ := raw.(bool)
-			return enabled, nil
-		}
-	} else if _, missing := errors.AsType[*db.NotFoundError](err); !missing {
-		return false, err
-	}
-
-	for _, table := range []string{"investor_agreements", "approval_requests"} {
-		exists, err := db.Table(table).Where("team_id", "=", teamID).Exists(ctx)
-		if err != nil {
-			return false, err
-		}
-		if exists {
-			return true, nil
-		}
-	}
-
-	hasInvestorMember, err := db.Table("team_members").
-		Where("team_id", "=", teamID).
-		Where("role", "=", enums.TeamRoleInvestor.String()).
-		Exists(ctx)
-	if err != nil || hasInvestorMember {
-		return hasInvestorMember, err
-	}
-
-	return db.Table("team_invitations").
-		Where("team_id", "=", teamID).
-		WhereNull("accepted_at").
-		Where("role", "=", enums.TeamRoleInvestor.String()).
-		Exists(ctx)
 }

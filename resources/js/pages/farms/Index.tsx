@@ -1,6 +1,5 @@
 import { Head, Link, setLayoutProps, useForm, usePage } from '@inertiajs/react';
 import {
-    AlertTriangle,
     ArrowRight,
     CalendarDays,
     ClipboardList,
@@ -13,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { FormEvent } from 'react';
 import { useEffect, useMemo, useState } from 'react';
+import { UpgradePromptCard } from '@/components/billing/UpgradePromptCard';
 import {
     DateDisplay,
     EmptyState,
@@ -401,18 +401,12 @@ export default function FarmsIndex({
             />
 
             {!canAddFarm && permissions.canManageFarmOperations && (
-                <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <AlertTriangle className="mt-0.5 size-5 shrink-0" />
-                    <div>
-                        <p className="font-semibold">
-                            Starter plan farm limit reached
-                        </p>
-                        <p className="mt-0.5 text-xs opacity-90">
-                            Your Starter plan includes 1 farm. Upgrade to Pro
-                            Farm to create additional farms.
-                        </p>
-                    </div>
-                </div>
+                <UpgradePromptCard
+                    title="Starter plan farm limit reached"
+                    description="Your Starter plan includes 1 active farm (sample farms excluded). Upgrade to Pro Farm or Investor / Pilot for unlimited farms."
+                    requiredPlan="pro"
+                    teamSlug={teamSlug}
+                />
             )}
 
             <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
