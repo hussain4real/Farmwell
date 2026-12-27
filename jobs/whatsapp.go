@@ -150,6 +150,19 @@ func (j ProcessWhatsappAssistantMessage) process(
 	if err != nil {
 		return err
 	}
+	if team == nil && strings.HasPrefix(interactiveID, "wa_appr:") && preferred != nil &&
+		session.ConversationID != nil && strings.TrimSpace(*session.ConversationID) != "" {
+		if belongs, bErr := teams.BelongsToTeam(ctx, &user, preferred); bErr == nil && belongs {
+			if m, mErr := model.Query[models.Membership]().
+				WhereEq("team_id", preferred.ID).
+				WhereEq("user_id", user.ID).
+				First(ctx); mErr == nil {
+				if pending, pErr := assistant.PendingApprovalsFor(ctx, *session.ConversationID, assistant.OwnerForMembership(m)); pErr == nil && len(pending) > 0 {
+					team = preferred
+				}
+			}
+		}
+	}
 	if team == nil {
 		_ = client.SendText(ctx, waID, "None of your active Farmwell workspaces currently include Farmwell Assistant access.")
 		return j.markEvent(ctx, event, "ignored", "")

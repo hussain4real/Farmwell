@@ -29,6 +29,7 @@ import (
 	"app/bootstrap"
 	"app/database/factories"
 	"app/enums"
+	"app/handlers/assistant"
 	"app/middleware"
 	"app/models"
 	"app/services"
@@ -2744,6 +2745,303 @@ func TestBillingStaleInvoicePaymentFailedIgnoredAfterRenewal(t *testing.T) {
 		"user_id": owner.ID,
 		"kind":    "billing.past_due",
 	})
+}
+
+func TestBillingSupersededSubscriptionChargeIgnoredAndRetried(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disableCalls  []string
+		disableStatus = http.StatusServiceUnavailable
+		teamID        int64
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disableCalls = append(disableCalls, body["code"]+":"+body["token"])
+			status := disableStatus
+			disableStatus = http.StatusOK
+			mu.Unlock()
+			w.WriteHeader(status)
+			if status == http.StatusOK {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "temporary outage"})
+			}
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":        94001,
+					"status":    "success",
+					"reference": ref,
+					"amount":    4500000,
+					"currency":  "NGN",
+					"paid_at":   "2026-12-27T11:00:00Z",
+					"plan":      "PLN_investor_monthly",
+					"customer":  map[string]any{"customer_code": "CUS_sup", "email": "sup@farmwell.test"},
+					"subscription": map[string]any{
+						"subscription_code": "SUB_new_sup",
+						"email_token":       "tok_new_sup",
+					},
+					"metadata": map[string]any{
+						"team_id":          teamID,
+						"plan":             "investor",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Superseded Charge Farm", "superseded-charge-farm", enums.WorkspacePlanPro, owner)
+	teamID = team.ID
+
+	now := date.Now(client.Context()).UTC()
+	monthly := enums.BillingIntervalMonthly.String()
+	oldCust, oldCode, oldTok, oldPlan := "CUS_sup", "SUB_old_sup", "tok_old_sup", "PLN_pro_monthly"
+	oldStart := now.Add(-15 * 24 * time.Hour)
+	oldEnd := now.Add(15 * 24 * time.Hour)
+	oldSub := models.WorkspaceSubscription{
+		TeamID:                   team.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &oldCust,
+		PaystackSubscriptionCode: &oldCode,
+		PaystackEmailToken:       &oldTok,
+		PaystackPlanCode:         &oldPlan,
+		CurrentPeriodStart:       &oldStart,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &oldSub); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade to Investor monthly; first DisableSubscription returns 503.
+	client.ActingAs(&owner).
+		Get(middleware.TeamPath(team.Slug, "billing/callback") + "?reference=fw-sup-upgrade-1").
+		AssertRedirect(middleware.TeamPath(team.Slug, "billing"))
+
+	cleanup, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", "SUB_old_sup").First(client.Context())
+	if err != nil || cleanup.CompletedAt != nil || cleanup.Attempts != 1 {
+		t.Fatalf("expected pending cleanup for SUB_old_sup with attempts=1, got %+v err=%v", cleanup, err)
+	}
+
+	// Newer charge.success from superseded SUB_old_sup must not overwrite SUB_new_sup; it triggers retry cleanup.
+	body := []byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 94002,
+			"reference": "fw-sup-old-charge",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_sup", "email": "sup@farmwell.test"},
+			"subscription": {"subscription_code": "SUB_old_sup", "email_token": "tok_old_sup"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, now.Add(time.Hour).Format(time.RFC3339), team.ID))
+	sig := billingModernSignature(body, billingTestWebhookSecret, now.Unix())
+	client.WithHeader("Paystack-Signature", sig).
+		PostBody("/webhooks/paystack", "application/json", body).
+		AssertOK()
+
+	sub, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Status != enums.SubscriptionStatusActive.String() ||
+		sub.Plan != enums.WorkspacePlanInvestor.String() ||
+		sub.PaystackSubscriptionCode == nil || *sub.PaystackSubscriptionCode != "SUB_new_sup" ||
+		sub.PaystackEmailToken == nil || *sub.PaystackEmailToken != "tok_new_sup" {
+		t.Fatalf("expected investor/SUB_new_sup untouched after superseded charge, got %+v", sub)
+	}
+	if n, err := db.Table("billing_subscription_cleanups").Where("paystack_subscription_code", "=", "SUB_new_sup").Count(client.Context()); err != nil || n != 0 {
+		t.Fatalf("expected no cleanup row for active SUB_new_sup, got count=%d err=%v", n, err)
+	}
+	cleanup, err = model.Query[models.BillingSubscriptionCleanup]().WhereEq("id", cleanup.ID).First(client.Context())
+	if err != nil || cleanup.CompletedAt == nil || cleanup.Attempts != 2 {
+		t.Fatalf("expected SUB_old_sup cleanup retried and completed (attempts=2), got %+v err=%v", cleanup, err)
+	}
+	mu.Lock()
+	gotCalls := append([]string(nil), disableCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 2 || gotCalls[0] != "SUB_old_sup:tok_old_sup" || gotCalls[1] != "SUB_old_sup:tok_old_sup" {
+		t.Fatalf("expected 2 disable calls for SUB_old_sup:tok_old_sup, got %v", gotCalls)
+	}
+}
+
+func TestBillingWebhookValidatesAmountAndCurrencyBeforeActivation(t *testing.T) {
+	client := billingNewClient(t, nil)
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Amount Check Farm", "amount-check-farm", enums.WorkspacePlanStarter, owner)
+
+	pendingTx := models.BillingTransaction{
+		TeamID:          team.ID,
+		UserID:          &owner.ID,
+		Reference:       "fw-underpay-1",
+		Plan:            enums.WorkspacePlanPro.String(),
+		BillingInterval: enums.BillingIntervalMonthly.String(),
+		AmountMinor:     1500000,
+		Currency:        "NGN",
+		Status:          enums.BillingTransactionStatusPending.String(),
+	}
+	if err := model.Create(client.Context(), &pendingTx); err != nil {
+		t.Fatal(err)
+	}
+
+	now := date.Now(client.Context()).UTC()
+	sendCharge := func(id int, amount int64, currency string) {
+		t.Helper()
+		body := []byte(fmt.Sprintf(`{
+			"event": "charge.success",
+			"data": {
+				"id": %d,
+				"reference": "fw-underpay-1",
+				"amount": %d,
+				"currency": "%s",
+				"paid_at": "%s",
+				"plan": "PLN_pro_monthly",
+				"customer": {"customer_code": "CUS_amt", "email": "amt@farmwell.test"},
+				"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+			}
+		}`, id, amount, currency, now.Format(time.RFC3339), team.ID))
+		sig := billingModernSignature(body, billingTestWebhookSecret, now.Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Underpayment is rejected without marking tx succeeded or activating Pro.
+	sendCharge(95001, 500000, "NGN")
+	ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil || ent.EffectivePlan != enums.WorkspacePlanStarter {
+		t.Fatalf("expected starter after underpayment webhook, got %+v err=%v", ent, err)
+	}
+	client.AssertDatabaseHas("billing_transactions", db.Values{
+		"reference": "fw-underpay-1",
+		"status":    enums.BillingTransactionStatusPending.String(),
+	})
+
+	// Wrong currency is rejected without marking tx succeeded or activating Pro.
+	sendCharge(95002, 1500000, "USD")
+	ent, err = teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil || ent.EffectivePlan != enums.WorkspacePlanStarter {
+		t.Fatalf("expected starter after wrong-currency webhook, got %+v err=%v", ent, err)
+	}
+	client.AssertDatabaseHas("billing_transactions", db.Values{
+		"reference": "fw-underpay-1",
+		"status":    enums.BillingTransactionStatusPending.String(),
+	})
+
+	// Valid amount and currency succeeds and activates Pro monthly.
+	sendCharge(95003, 1500000, "NGN")
+	ent, err = teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil || ent.Status != "active" || ent.EffectivePlan != enums.WorkspacePlanPro {
+		t.Fatalf("expected active pro after valid payment webhook, got %+v err=%v", ent, err)
+	}
+	client.AssertDatabaseHas("billing_transactions", db.Values{
+		"reference": "fw-underpay-1",
+		"status":    enums.BillingTransactionStatusSucceeded.String(),
+	})
+}
+
+func TestBillingStarterPendingApprovalCompletesAtQuotaLimit(t *testing.T) {
+	client := billingNewClient(t, nil)
+	owner := client.Create(factories.User)
+	team, membership := billingSeedWorkspace(t, client, "Pending Approval Farm", "pending-approval-farm", enums.WorkspacePlanStarter, owner)
+
+	now := date.Now(client.Context()).UTC()
+	convID := "11111111-2222-3333-4444-555555555555"
+	ownerUserID := assistant.OwnerForMembership(membership).UserID
+	pendingState := `{"agent":"farmwell-assistant","conversation_id":"` + convID + `","messages":[],"pending":[{"call_id":"call_5th","tool_name":"RecordExpenseTool","arguments":{"amount":"100.00"},"message":"Record expense?"}],"step_number":1}`
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":            convID,
+		"user_id":       ownerUserID,
+		"agent":         agents.FarmwellAssistantName,
+		"title":         "Fifth prompt",
+		"pending_state": pendingState,
+		"created_at":    now,
+		"updated_at":    now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	// Seed 4 completed + 1 paused assistant prompt so Starter quota is exhausted (5/5).
+	for i := 1; i <= 5; i++ {
+		status := "completed"
+		if i == 5 {
+			status = "paused"
+		}
+		evt := models.AiUsageEvent{
+			InvocationID:  fmt.Sprintf("starter-appr-quota-%d", i),
+			TeamID:        &team.ID,
+			UserID:        &owner.ID,
+			Feature:       enums.AiUsageFeatureAssistant.String(),
+			AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
+			Provider:      "gemini",
+			ModelName:     "gemini-4-hydrogen",
+			Status:        status,
+			PricingStatus: "unpriced",
+			OccurredAt:    now,
+		}
+		if err := model.Create(client.Context(), &evt); err != nil {
+			t.Fatalf("seed usage event %d: %v", i, err)
+		}
+	}
+
+	ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil || ent.StarterAIPromptsUsed != 5 || ent.CanUseAssistant {
+		t.Fatalf("expected exhausted Starter quota (5/5), got %+v err=%v", ent, err)
+	}
+
+	// Starting a new prompt is blocked with 403.
+	client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "One more prompt",
+		}).
+		AssertForbidden()
+
+	// Resolving the already-pending approval on the 5th prompt succeeds cleanly.
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Understood, I cancelled that action."),
+	)
+	resolveRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/approvals", convID)), map[string]any{
+			"decisions": map[string]any{
+				"call_5th": map[string]any{"action": "reject", "reason": "Cancelled in test"},
+			},
+		}).
+		AssertOK()
+	if !strings.Contains(resolveRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] from ResolveApprovals, got: %s", resolveRes.Body)
+	}
+
+	// Once pending_state is cleared, calling approvals again at quota limit returns 403.
+	if _, err := db.Table("agent_conversations").WhereEq("id", convID).Update(client.Context(), db.Values{
+		"pending_state": nil,
+	}); err != nil {
+		t.Fatalf("clear pending_state: %v", err)
+	}
+	client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/approvals", convID)), map[string]any{
+			"decisions": map[string]any{
+				"call_5th": map[string]any{"action": "reject", "reason": "Retry"},
+			},
+		}).
+		AssertForbidden()
 }
 
 func teamIDFromRef(t *testing.T, ref string) int64 {

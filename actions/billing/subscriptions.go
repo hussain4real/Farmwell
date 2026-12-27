@@ -238,15 +238,8 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 		return nil, ErrInvalidPlanSelection
 	}
 
-	expectedAmount, err := svc.Billing.PlanAmountMinor(plan, interval)
-	if err != nil {
-		return nil, ErrInvalidPlanSelection
-	}
-	if localTx != nil && localTx.AmountMinor > 0 {
-		expectedAmount = localTx.AmountMinor
-	}
-	if verified.Amount < expectedAmount || (verified.Currency != "" && !strings.EqualFold(verified.Currency, "NGN")) {
-		return nil, ErrPaymentNotCompleted
+	if err := validatePaymentAmountAndCurrency(svc.Billing, localTx, plan, interval, verified.Amount, verified.Currency); err != nil {
+		return nil, err
 	}
 
 	now := date.Now(ctx).UTC()
@@ -291,6 +284,30 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			}
 		} else if !isNotFound(findErr) {
 			return findErr
+		}
+
+		if verified.Subscription.SubscriptionCode != "" {
+			superseded, supErr := isSupersededSubscriptionCodeTx(txCtx, verified.Subscription.SubscriptionCode)
+			if supErr != nil {
+				return supErr
+			}
+			if superseded {
+				slog.WarnContext(txCtx, "Ignoring Paystack checkout completion for superseded subscription.",
+					"team_id", team.ID,
+					"reference", ref,
+					"subscription_code", verified.Subscription.SubscriptionCode,
+				)
+				currentSub, subErr := model.Query[models.WorkspaceSubscription]().
+					WhereEq("team_id", team.ID).
+					First(txCtx)
+				if subErr == nil {
+					updatedSub = currentSub
+				} else if !isNotFound(subErr) {
+					return subErr
+				}
+				skipActivation = true
+				return nil
+			}
 		}
 
 		currentSub, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt)
@@ -1097,6 +1114,33 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		return webhookHandleResult{markProcessed: true, postCommits: buildPostCommits()}, nil
 	}
 
+	if verified.Subscription.SubscriptionCode != "" {
+		superseded, supErr := isSupersededSubscriptionCodeTx(txCtx, verified.Subscription.SubscriptionCode)
+		if supErr != nil {
+			return webhookHandleResult{}, supErr
+		}
+		if superseded {
+			slog.WarnContext(txCtx, "Ignoring Paystack charge.success webhook for superseded subscription.",
+				"team_id", team.ID,
+				"reference", ref,
+				"subscription_code", verified.Subscription.SubscriptionCode,
+			)
+			skipActivation = true
+			return webhookHandleResult{markProcessed: true, postCommits: buildPostCommits()}, nil
+		}
+	}
+
+	if err := validatePaymentAmountAndCurrency(billingCfg, localTx, plan, interval, verified.Amount, stringField(data, "currency")); err != nil {
+		slog.WarnContext(txCtx, "Ignoring Paystack charge.success webhook with invalid payment amount or currency.",
+			"team_id", team.ID,
+			"reference", ref,
+			"amount", verified.Amount,
+			"currency", stringField(data, "currency"),
+			"error", err,
+		)
+		return webhookHandleResult{markProcessed: true}, nil
+	}
+
 	currentSub, stale, subErr := findStaleSubscription(txCtx, team.ID, paidAt)
 	if subErr != nil {
 		return webhookHandleResult{}, subErr
@@ -1127,6 +1171,32 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 	}
 
 	return webhookHandleResult{markProcessed: true, postCommits: buildPostCommits()}, nil
+}
+
+func validatePaymentAmountAndCurrency(
+	cfg services.BillingConfig,
+	localTx *models.BillingTransaction,
+	plan enums.WorkspacePlan,
+	interval enums.BillingInterval,
+	amount int64,
+	currency string,
+) error {
+	expectedAmount, err := cfg.PlanAmountMinor(plan, interval)
+	if err != nil {
+		return ErrInvalidPlanSelection
+	}
+	if localTx != nil && localTx.AmountMinor > 0 {
+		expectedAmount = localTx.AmountMinor
+	}
+	expectedCurrency := "NGN"
+	if localTx != nil && strings.TrimSpace(localTx.Currency) != "" {
+		expectedCurrency = strings.TrimSpace(localTx.Currency)
+	}
+	trimmedCurrency := strings.TrimSpace(currency)
+	if amount < expectedAmount || (trimmedCurrency != "" && !strings.EqualFold(trimmedCurrency, expectedCurrency)) {
+		return ErrPaymentNotCompleted
+	}
+	return nil
 }
 
 func enqueueSupersededSubscriptionCleanupTx(txCtx context.Context, teamID int64, priorSubCode, priorEmailToken string, now time.Time) error {

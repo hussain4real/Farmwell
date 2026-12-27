@@ -25,6 +25,7 @@ import (
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
+	"app/actions/teams"
 	"app/agents"
 	"app/classifiers"
 	"app/middleware"
@@ -802,7 +803,7 @@ func ResolveApprovals(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -814,6 +815,20 @@ func ResolveApprovals(r *web.Request) *web.Response {
 			return web.Abort(http.StatusNotFound)
 		}
 		return web.Fail(err)
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		pending, err := PendingApprovalsFor(r, conversationID, owner)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if len(pending) == 0 {
+			return web.Abort(http.StatusForbidden)
+		}
 	}
 
 	var body struct {

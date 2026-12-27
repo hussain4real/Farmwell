@@ -111,16 +111,8 @@ func resolveTeamContext(r *web.Request) (*models.User, *models.Team, *web.Respon
 	return user, team, nil
 }
 
-func membershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
+func teamMembershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
 	if middleware.PlatformAccessTeam(r) != nil {
-		return models.Membership{}, web.Abort(http.StatusForbidden)
-	}
-
-	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
-	if err != nil {
-		return models.Membership{}, web.Fail(err)
-	}
-	if !ent.CanUseAssistant {
 		return models.Membership{}, web.Abort(http.StatusForbidden)
 	}
 
@@ -136,6 +128,22 @@ func membershipFor(r *web.Request, user *models.User, team *models.Team) (models
 	}
 
 	return membership, nil
+}
+
+func membershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
+	if middleware.PlatformAccessTeam(r) != nil {
+		return models.Membership{}, web.Abort(http.StatusForbidden)
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return models.Membership{}, web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		return models.Membership{}, web.Abort(http.StatusForbidden)
+	}
+
+	return teamMembershipFor(r, user, team)
 }
 
 func verifyConversationOwnership(ctx context.Context, conversationID string, owner ai.Owner) (ai.Conversation, error) {
