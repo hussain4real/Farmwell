@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1454,5 +1456,175 @@ func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
 		if notice.Type != "workspace_notice" || notice.Status != "unmatched" || notice.Reference != tc.reference {
 			t.Fatalf("unexpected unmatched notice for %q: %+v (body=%s)", tc.message, notice, unmatchedRes.Body)
 		}
+	}
+}
+
+func TestWhatsappPendingApprovalResolvesAtStarterQuotaWithOtherEnabledWorkspace(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	starterTeam, starterMembership := assistantWASeedWorkspace(t, client, "Starter Approval Farm", "starter-approval-farm", enums.WorkspacePlanStarter, owner)
+	proTeam, _ := assistantWASeedWorkspace(t, client, "Pro Fallback Farm", "pro-fallback-farm", enums.WorkspacePlanPro, owner)
+	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
+
+	var (
+		mu           sync.Mutex
+		sentPayloads []map[string]any
+	)
+	httpclienttest.New(client).Respond(
+		"https://graph.facebook.com/*",
+		httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+			if strings.HasSuffix(req.URL, "/messages") {
+				var body map[string]any
+				if json.Unmarshal(req.Body, &body) == nil {
+					mu.Lock()
+					sentPayloads = append(sentPayloads, body)
+					mu.Unlock()
+				}
+			}
+			return httpclienttest.JSON(map[string]any{"messages": []map[string]string{{"id": "wamid.out"}}})
+		}),
+	)
+
+	now := date.Now(client.Context()).UTC()
+	ownerUserID := assistant.OwnerForMembership(starterMembership).UserID
+
+	seedPendingConv := func(convID, callID string) {
+		t.Helper()
+		pendingState := fmt.Sprintf(`{"agent":"farmwell-assistant","conversation_id":"%s","messages":[],"pending":[{"call_id":"%s","tool_name":"RecordExpenseTool","arguments":{"amount":"100.00"},"message":"Record expense?"}],"step_number":1}`, convID, callID)
+		if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+			"id":            convID,
+			"user_id":       ownerUserID,
+			"agent":         agents.FarmwellAssistantName,
+			"title":         "Pending WhatsApp Approval",
+			"pending_state": pendingState,
+			"created_at":    now,
+			"updated_at":    now,
+		}); err != nil {
+			t.Fatalf("insert pending conversation %s: %v", convID, err)
+		}
+	}
+
+	// Expect ONLY FarmwellAssistantName resumes — zero follow-up suggestion LLM calls at exhausted Starter quota.
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+
+	// Sub-case A: session is currently on starterTeam with exhausted quota while proTeam is also enabled.
+	convA := "aaaaaaaa-1111-2222-3333-444444444401"
+	seedPendingConv(convA, "call_wa_5th")
+	isActive := true
+	session := models.WhatsappAssistantSession{
+		WaID:           "2348099990001",
+		UserID:         owner.ID,
+		TeamID:         &starterTeam.ID,
+		ConversationID: &convA,
+		IsActive:       &isActive,
+		LastInboundAt:  &now,
+	}
+	if err := model.Create(client.Context(), &session); err != nil {
+		t.Fatalf("create whatsapp session: %v", err)
+	}
+
+	eventA := models.WhatsappInboundEvent{
+		Wamid:       "wamid.appr.a",
+		WaID:        session.WaID,
+		MessageType: "interactive",
+		Status:      "queued",
+	}
+	if err := model.Create(client.Context(), &eventA); err != nil {
+		t.Fatalf("create event A: %v", err)
+	}
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Cancelled Starter approval A."),
+	)
+
+	client.Attempt(jobs.ProcessWhatsappAssistantMessage{
+		EventID: eventA.ID,
+		Payload: map[string]any{
+			"id":   eventA.Wamid,
+			"from": session.WaID,
+			"type": "interactive",
+			"interactive": map[string]any{
+				"button_reply": map[string]any{"id": "wa_appr:reject:call_wa_5th", "title": "Decline"},
+			},
+		},
+	}).AssertSucceeded()
+
+	client.Refresh(&session)
+	if session.TeamID == nil || *session.TeamID != starterTeam.ID || session.ConversationID == nil || *session.ConversationID != convA {
+		t.Fatalf("expected session to stay on starterTeam (%d) conv %s, got team=%v conv=%v", starterTeam.ID, convA, session.TeamID, session.ConversationID)
+	}
+	mu.Lock()
+	var sawReplyA bool
+	for _, p := range sentPayloads {
+		textObj, _ := p["text"].(map[string]any)
+		body, _ := textObj["body"].(string)
+		if strings.Contains(body, "Cancelled Starter approval A.") {
+			sawReplyA = true
+		}
+		if strings.Contains(body, "no longer awaiting approval") {
+			mu.Unlock()
+			t.Fatalf("unexpected expired approval notice in sub-case A: %+v", sentPayloads)
+		}
+	}
+	sentPayloads = nil
+	mu.Unlock()
+	if !sawReplyA {
+		t.Fatalf("expected resumed reply for sub-case A")
+	}
+
+	// Sub-case B: session switched to proTeam, while starterTeam's pending approval is stored in workspace_conversations.
+	convB := "bbbbbbbb-1111-2222-3333-444444444402"
+	seedPendingConv(convB, "call_wa_saved")
+	savedMap := db.NewJSON(map[string]string{
+		strconv.FormatInt(starterTeam.ID, 10): convB,
+	})
+	if err := model.Update(client.Context(), &session, db.Values{
+		"team_id":                 proTeam.ID,
+		"conversation_id":         nil,
+		"workspace_conversations": &savedMap,
+	}); err != nil {
+		t.Fatalf("update session for sub-case B: %v", err)
+	}
+
+	eventB := models.WhatsappInboundEvent{
+		Wamid:       "wamid.appr.b",
+		WaID:        session.WaID,
+		MessageType: "interactive",
+		Status:      "queued",
+	}
+	if err := model.Create(client.Context(), &eventB); err != nil {
+		t.Fatalf("create event B: %v", err)
+	}
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Cancelled Starter approval B."),
+	)
+
+	client.Attempt(jobs.ProcessWhatsappAssistantMessage{
+		EventID: eventB.ID,
+		Payload: map[string]any{
+			"id":   eventB.Wamid,
+			"from": session.WaID,
+			"type": "interactive",
+			"interactive": map[string]any{
+				"button_reply": map[string]any{"id": "wa_appr:reject:call_wa_saved", "title": "Decline"},
+			},
+		},
+	}).AssertSucceeded()
+
+	mu.Lock()
+	var sawReplyB bool
+	for _, p := range sentPayloads {
+		textObj, _ := p["text"].(map[string]any)
+		body, _ := textObj["body"].(string)
+		if strings.Contains(body, "Cancelled Starter approval B.") {
+			sawReplyB = true
+		}
+		if strings.Contains(body, "no longer awaiting approval") {
+			mu.Unlock()
+			t.Fatalf("unexpected expired approval notice in sub-case B: %+v", sentPayloads)
+		}
+	}
+	mu.Unlock()
+	if !sawReplyB {
+		t.Fatalf("expected resumed reply for sub-case B")
 	}
 }

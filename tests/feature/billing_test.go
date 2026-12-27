@@ -3565,6 +3565,247 @@ func TestBillingReplacementCodeWithoutEmailTokenRecoversFromPreservedCreate(t *t
 	}
 }
 
+func TestBillingTokenlessSupersededCleanupRecoveredByWebhookAndFetch(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		disabledCalls  []string
+		lastInitRef    string
+		initTeamByRef  = map[string]int64{}
+		verifySubByRef = map[string]map[string]any{}
+		fetchHandlers  = map[string]func(w http.ResponseWriter){}
+		verifyPaidAt   time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var tid int64
+			if v, ok := req.Metadata["team_id"].(float64); ok {
+				tid = int64(v)
+			}
+			mu.Lock()
+			lastInitRef = req.Reference
+			initTeamByRef[req.Reference] = tid
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/" + req.Reference,
+					"access_code":       "acc_" + req.Reference,
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			mu.Lock()
+			tid := initTeamByRef[ref]
+			paidAt := verifyPaidAt
+			subPayload := verifySubByRef[ref]
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":           84001,
+					"status":       "success",
+					"reference":    ref,
+					"amount":       4500000,
+					"currency":     "NGN",
+					"paid_at":      paidAt.Format(time.RFC3339),
+					"plan":         "PLN_investor_monthly",
+					"customer":     map[string]any{"customer_code": "CUS_tokless", "email": "tokless@farmwell.test"},
+					"subscription": subPayload,
+					"metadata": map[string]any{
+						"team_id":          tid,
+						"plan":             "investor",
+						"billing_interval": "monthly",
+					},
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/subscription/"):
+			code := strings.TrimPrefix(r.URL.Path, "/subscription/")
+			mu.Lock()
+			fn := fetchHandlers[code]
+			mu.Unlock()
+			if fn == nil {
+				http.Error(w, "missing fetch handler for "+code, http.StatusNotFound)
+				return
+			}
+			fn(w)
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+	oldStart := now.Add(-10 * 24 * time.Hour)
+	oldEnd := now.Add(20 * 24 * time.Hour)
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Sub-case A: late subscription.create webhook hydrates a tokenless pending cleanup row and completes disable.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Tokenless WH Cleanup", "tokenless-wh-cleanup", enums.WorkspacePlanPro, owner1)
+	oldCust1, oldCode1, oldPlan1, email1 := "CUS_tl_1", "SUB_no_tok_1", "PLN_pro_monthly", "tl1@farmwell.test"
+	sub1Seed := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &oldCust1,
+		PaystackSubscriptionCode: &oldCode1,
+		PaystackEmailToken:       nil,
+		PaystackPlanCode:         &oldPlan1,
+		BillingEmail:             &email1,
+		CurrentPeriodStart:       &oldStart,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub1Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	fetchHandlers[oldCode1] = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "temporary outage"})
+	}
+	mu.Unlock()
+
+	billingInertiaClient(client.ActingAs(&owner1)).
+		Post(middleware.TeamPath(team1.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {email1},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref1 := lastInitRef
+	verifyPaidAt = now
+	verifySubByRef[ref1] = map[string]any{
+		"subscription_code": "SUB_inv_2",
+		"email_token":       "tok_inv_2",
+	}
+	mu.Unlock()
+
+	client.ActingAs(&owner1).
+		Get(middleware.TeamPath(team1.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref1)).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	cleanup1Pending, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", oldCode1).First(client.Context())
+	if err != nil || cleanup1Pending.PaystackEmailToken != "" || cleanup1Pending.CompletedAt != nil {
+		t.Fatalf("expected pending tokenless cleanup row for %s, got %+v err=%v", oldCode1, cleanup1Pending, err)
+	}
+	mu.Lock()
+	callsBeforeWH := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(callsBeforeWH) != 0 {
+		t.Fatalf("expected no /subscription/disable call with empty token, got %v", callsBeforeWH)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_no_tok_1",
+			"email_token": "tok_late_1",
+			"customer": {"customer_code": "CUS_tl_1", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, email1)))
+
+	cleanup1Done, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", oldCode1).First(client.Context())
+	if err != nil || cleanup1Done.PaystackEmailToken != "tok_late_1" || cleanup1Done.CompletedAt == nil {
+		t.Fatalf("expected cleanup row hydrated with tok_late_1 and completed, got %+v err=%v", cleanup1Done, err)
+	}
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil || sub1After.PaystackSubscriptionCode == nil || *sub1After.PaystackSubscriptionCode != "SUB_inv_2" ||
+		sub1After.PaystackEmailToken == nil || *sub1After.PaystackEmailToken != "tok_inv_2" {
+		t.Fatalf("expected workspace subscription to keep SUB_inv_2:tok_inv_2, got %+v err=%v", sub1After, err)
+	}
+
+	// Sub-case B: cleanup retry recovers missing email_token via GET /subscription/{code}.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Tokenless Fetch Cleanup", "tokenless-fetch-cleanup", enums.WorkspacePlanPro, owner2)
+	oldCust2, oldCode2, oldPlan2, email2 := "CUS_tl_2", "SUB_no_tok_2", "PLN_pro_monthly", "tl2@farmwell.test"
+	sub2Seed := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &oldCust2,
+		PaystackSubscriptionCode: &oldCode2,
+		PaystackEmailToken:       nil,
+		PaystackPlanCode:         &oldPlan2,
+		BillingEmail:             &email2,
+		CurrentPeriodStart:       &oldStart,
+		CurrentPeriodEnd:         &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub2Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	fetchHandlers[oldCode2] = func(w http.ResponseWriter) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": true,
+			"data": map[string]any{
+				"subscription_code": oldCode2,
+				"email_token":       "tok_fetched_2",
+				"status":            "active",
+			},
+		})
+	}
+	mu.Unlock()
+
+	billingInertiaClient(client.ActingAs(&owner2)).
+		Post(middleware.TeamPath(team2.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {email2},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	ref2 := lastInitRef
+	verifySubByRef[ref2] = map[string]any{
+		"subscription_code": "SUB_inv_3",
+		"email_token":       "tok_inv_3",
+	}
+	mu.Unlock()
+
+	client.ActingAs(&owner2).
+		Get(middleware.TeamPath(team2.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref2)).
+		AssertRedirect(middleware.TeamPath(team2.Slug, "billing"))
+
+	cleanup2Done, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", oldCode2).First(client.Context())
+	if err != nil || cleanup2Done.PaystackEmailToken != "tok_fetched_2" || cleanup2Done.CompletedAt == nil {
+		t.Fatalf("expected cleanup row hydrated via fetch with tok_fetched_2 and completed, got %+v err=%v", cleanup2Done, err)
+	}
+
+	mu.Lock()
+	gotCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 2 || gotCalls[0] != "SUB_no_tok_1:tok_late_1" || gotCalls[1] != "SUB_no_tok_2:tok_fetched_2" {
+		t.Fatalf("expected [SUB_no_tok_1:tok_late_1, SUB_no_tok_2:tok_fetched_2] disabled, got %v", gotCalls)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

@@ -1202,18 +1202,151 @@ func validatePaymentAmountAndCurrency(
 func enqueueSupersededSubscriptionCleanupTx(txCtx context.Context, teamID int64, priorSubCode, priorEmailToken string, now time.Time) error {
 	priorCode := strings.TrimSpace(priorSubCode)
 	priorToken := strings.TrimSpace(priorEmailToken)
-	if priorCode == "" || priorToken == "" {
+	if priorCode == "" {
 		return nil
 	}
-	_, err := db.Table("billing_subscription_cleanups").InsertOrIgnore(txCtx, db.Values{
+	if _, err := db.Table("billing_subscription_cleanups").InsertOrIgnore(txCtx, db.Values{
 		"team_id":                    teamID,
 		"paystack_subscription_code": priorCode,
 		"paystack_email_token":       priorToken,
 		"attempts":                   0,
 		"created_at":                 now,
 		"updated_at":                 now,
+	}); err != nil {
+		return err
+	}
+	if priorToken != "" {
+		if _, err := db.Table("billing_subscription_cleanups").
+			Where("paystack_subscription_code", "=", priorCode).
+			Where("paystack_email_token", "=", "").
+			WhereNull("completed_at").
+			Update(txCtx, db.Values{
+				"paystack_email_token": priorToken,
+				"updated_at":           now,
+			}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hydrateSupersededCleanupTokenTx(txCtx context.Context, subCode, emailToken string, now time.Time) (bool, int64, error) {
+	code := strings.TrimSpace(subCode)
+	if code == "" {
+		return false, 0, nil
+	}
+	cleanup, err := model.Query[models.BillingSubscriptionCleanup]().
+		LockForUpdate().
+		WhereEq("paystack_subscription_code", code).
+		First(txCtx)
+	if err != nil {
+		if isNotFound(err) {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	if cleanup.CompletedAt != nil {
+		return true, 0, nil
+	}
+	trimmedToken := strings.TrimSpace(emailToken)
+	if strings.TrimSpace(cleanup.PaystackEmailToken) == "" && trimmedToken != "" {
+		if err := model.Update(txCtx, &cleanup, db.Values{
+			"paystack_email_token": trimmedToken,
+			"updated_at":           now,
+		}); err != nil {
+			return false, 0, err
+		}
+	}
+	return true, cleanup.TeamID, nil
+}
+
+func recoverCleanupEmailTokenFromWebhooks(ctx context.Context, cleanupID int64, subCode string) (string, bool, error) {
+	code := strings.TrimSpace(subCode)
+	if code == "" {
+		return "", false, nil
+	}
+	now := date.Now(ctx).UTC()
+	var (
+		resolvedToken    string
+		alreadyCompleted bool
+	)
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		// Strict lock order: billing_webhook_events before billing_subscription_cleanups.
+		events, err := model.Query[models.BillingWebhookEvent]().
+			LockForUpdate().
+			WhereEq("event_type", "subscription.create").
+			OrderByDesc("id").
+			Get(txCtx)
+		if err != nil {
+			return err
+		}
+
+		var (
+			foundToken   string
+			matchedEvent *models.BillingWebhookEvent
+		)
+		for i := range events {
+			data := mapField(events[i].Payload.V, "data")
+			if stringField(data, "subscription_code") != code {
+				continue
+			}
+			if tok := stringField(data, "email_token"); tok != "" {
+				foundToken = tok
+				matchedEvent = &events[i]
+				break
+			}
+		}
+
+		locked, lockErr := model.Query[models.BillingSubscriptionCleanup]().
+			LockForUpdate().
+			WhereEq("id", cleanupID).
+			First(txCtx)
+		if lockErr != nil {
+			if isNotFound(lockErr) {
+				alreadyCompleted = true
+				return nil
+			}
+			return lockErr
+		}
+		if locked.CompletedAt != nil {
+			alreadyCompleted = true
+			return nil
+		}
+		if existingTok := strings.TrimSpace(locked.PaystackEmailToken); existingTok != "" {
+			resolvedToken = existingTok
+			return nil
+		}
+		if foundToken == "" {
+			return nil
+		}
+
+		if err := model.Update(txCtx, &locked, db.Values{
+			"paystack_email_token": foundToken,
+			"updated_at":           now,
+		}); err != nil {
+			return err
+		}
+		if matchedEvent != nil && matchedEvent.ProcessedAt == nil {
+			if err := model.Update(txCtx, matchedEvent, db.Values{
+				"processed_at": now,
+				"updated_at":   now,
+			}); err != nil {
+				return err
+			}
+		}
+		resolvedToken = foundToken
+		return nil
 	})
-	return err
+	return resolvedToken, alreadyCompleted, err
+}
+
+func isPaystackSubscriptionAlreadyDisabled(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "cancelled", "canceled", "non-renewing", "completed":
+		return true
+	default:
+		return false
+	}
 }
 
 func isSupersededSubscriptionCodeTx(ctx context.Context, subCode string) (bool, error) {
@@ -1268,7 +1401,44 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 			return completedCount, subErr
 		}
 
-		disableErr := svc.Paystack.DisableSubscription(ctx, row.PaystackSubscriptionCode, row.PaystackEmailToken)
+		emailToken := strings.TrimSpace(row.PaystackEmailToken)
+		alreadyDisabledRemotely := false
+		var tokenRecoveryErr error
+		if emailToken == "" {
+			recovered, alreadyCompleted, recErr := recoverCleanupEmailTokenFromWebhooks(ctx, row.ID, row.PaystackSubscriptionCode)
+			if recErr != nil {
+				return completedCount, recErr
+			}
+			if alreadyCompleted {
+				continue
+			}
+			emailToken = recovered
+			if emailToken == "" {
+				details, fetchErr := svc.Paystack.FetchSubscription(ctx, row.PaystackSubscriptionCode)
+				if fetchErr != nil {
+					tokenRecoveryErr = fetchErr
+				} else if isPaystackSubscriptionAlreadyDisabled(details.Status) {
+					alreadyDisabledRemotely = true
+				} else if tok := strings.TrimSpace(details.EmailToken); tok != "" {
+					emailToken = tok
+				} else {
+					tokenRecoveryErr = errors.New("paystack: subscription missing email_token for disable")
+				}
+			}
+		}
+
+		var disableErr error
+		switch {
+		case alreadyDisabledRemotely:
+			disableErr = nil
+		case tokenRecoveryErr != nil:
+			disableErr = tokenRecoveryErr
+		case emailToken == "":
+			disableErr = errors.New("paystack: subscription missing email_token for disable")
+		default:
+			disableErr = svc.Paystack.DisableSubscription(ctx, row.PaystackSubscriptionCode, emailToken)
+		}
+
 		now := date.Now(ctx).UTC()
 		var markedComplete bool
 		if err := db.Transaction(ctx, func(txCtx context.Context) error {
@@ -1289,6 +1459,9 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 				"attempts":          locked.Attempts + 1,
 				"last_attempted_at": now,
 				"updated_at":        now,
+			}
+			if emailToken != "" && strings.TrimSpace(locked.PaystackEmailToken) == "" {
+				updates["paystack_email_token"] = emailToken
 			}
 			if disableErr == nil {
 				updates["completed_at"] = now
@@ -1419,6 +1592,22 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 			if subCode == "" {
 				continue
 			}
+			emailToken := stringField(data, "email_token")
+			superseded, _, supErr := hydrateSupersededCleanupTokenTx(txCtx, subCode, emailToken, now)
+			if supErr != nil {
+				return supErr
+			}
+			if superseded {
+				evCopy := ev
+				if err := model.Update(txCtx, &evCopy, db.Values{
+					"processed_at": now,
+					"updated_at":   now,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+
 			exactCodeMatch := existingSubCode != "" && subCode == existingSubCode
 			if existingSubCode != "" && !exactCodeMatch {
 				continue
@@ -1434,22 +1623,7 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 					continue
 				}
 			}
-			superseded, supErr := isSupersededSubscriptionCodeTx(txCtx, subCode)
-			if supErr != nil {
-				return supErr
-			}
-			if superseded {
-				evCopy := ev
-				if err := model.Update(txCtx, &evCopy, db.Values{
-					"processed_at": now,
-					"updated_at":   now,
-				}); err != nil {
-					return err
-				}
-				continue
-			}
 
-			emailToken := stringField(data, "email_token")
 			customer := mapField(data, "customer")
 			custCode := stringField(customer, "customer_code")
 			custEmail := stringField(customer, "email")
@@ -1567,12 +1741,25 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 	nextPayment := parseWebhookTime(stringField(data, "next_payment_date"))
 
 	if subCode != "" {
-		superseded, err := isSupersededSubscriptionCodeTx(txCtx, subCode)
+		superseded, cleanupTeamID, err := hydrateSupersededCleanupTokenTx(txCtx, subCode, emailToken, now)
 		if err != nil {
 			return webhookHandleResult{}, err
 		}
 		if superseded {
-			return webhookHandleResult{markProcessed: true}, nil
+			var postCommits []func(context.Context)
+			if cleanupTeamID > 0 {
+				capturedTeamID := cleanupTeamID
+				postCommits = append(postCommits, func(postCtx context.Context) {
+					if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, capturedTeamID); cleanupErr != nil {
+						slog.WarnContext(postCtx, "Failed to retry pending superseded Paystack subscription cleanup after subscription.create.",
+							"team_id", capturedTeamID,
+							"subscription_code", subCode,
+							"error", cleanupErr,
+						)
+					}
+				})
+			}
+			return webhookHandleResult{markProcessed: true, postCommits: postCommits}, nil
 		}
 	}
 

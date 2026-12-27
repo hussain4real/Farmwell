@@ -395,6 +395,36 @@ func (c *PaystackClient) DisableSubscription(ctx context.Context, code, emailTok
 	return nil
 }
 
+// PaystackSubscriptionDetails holds subscription status and email_token from GET /subscription/{code}.
+type PaystackSubscriptionDetails struct {
+	SubscriptionCode string `json:"subscription_code"`
+	EmailToken       string `json:"email_token"`
+	Status           string `json:"status"`
+}
+
+// FetchSubscription retrieves subscription metadata (including email_token and status) from Paystack.
+func (c *PaystackClient) FetchSubscription(ctx context.Context, code string) (PaystackSubscriptionDetails, error) {
+	if !c.Enabled() {
+		return PaystackSubscriptionDetails{}, errors.New("paystack: billing is not configured")
+	}
+	trimmedCode := strings.TrimSpace(code)
+	if trimmedCode == "" {
+		return PaystackSubscriptionDetails{}, errors.New("paystack: subscription code is required")
+	}
+	var envelope struct {
+		Status  bool                        `json:"status"`
+		Message string                      `json:"message"`
+		Data    PaystackSubscriptionDetails `json:"data"`
+	}
+	if err := c.doJSON(ctx, "GET", "/subscription/"+url.PathEscape(trimmedCode), nil, &envelope); err != nil {
+		return PaystackSubscriptionDetails{}, err
+	}
+	if !envelope.Status {
+		return PaystackSubscriptionDetails{}, &PaystackAPIError{Status: 200, Message: envelope.Message}
+	}
+	return envelope.Data, nil
+}
+
 // GenerateManageLink requests a self-service Paystack subscription management link.
 func (c *PaystackClient) GenerateManageLink(ctx context.Context, code string) (string, error) {
 	if !c.Enabled() {
