@@ -468,6 +468,31 @@ func ProcessPaystackWebhook(ctx context.Context, rawBody []byte) (bool, error) {
 	return false, nil
 }
 
+func hasPaystackBillingMetadata(sub models.WorkspaceSubscription) bool {
+	return (sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "") ||
+		(sub.PaystackCustomerCode != nil && strings.TrimSpace(*sub.PaystackCustomerCode) != "") ||
+		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "")
+}
+
+func isLocallyExpiredRemoteSubscription(sub models.WorkspaceSubscription) bool {
+	return enums.SubscriptionStatus(sub.Status) == enums.SubscriptionStatusExpired &&
+		sub.CanceledAt == nil &&
+		hasPaystackBillingMetadata(sub)
+}
+
+func isCancelableSubscription(sub models.WorkspaceSubscription) bool {
+	switch enums.SubscriptionStatus(sub.Status) {
+	case enums.SubscriptionStatusActive,
+		enums.SubscriptionStatusPastDue,
+		enums.SubscriptionStatusTrialing:
+		return true
+	case enums.SubscriptionStatusExpired:
+		return isLocallyExpiredRemoteSubscription(sub)
+	default:
+		return false
+	}
+}
+
 // CancelSubscription disables recurring Paystack billing (when linked) and marks the subscription
 // non_renewing (preserving paid time) or canceled immediately when no paid period remains.
 func CancelSubscription(ctx context.Context, team *models.Team, actor *models.User) (*models.WorkspaceSubscription, error) {
@@ -486,9 +511,7 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 	}
 
 	status := enums.SubscriptionStatus(sub.Status)
-	if status != enums.SubscriptionStatusActive &&
-		status != enums.SubscriptionStatusPastDue &&
-		status != enums.SubscriptionStatusTrialing {
+	if !isCancelableSubscription(sub) {
 		return nil, ErrNoActiveSubscription
 	}
 
@@ -499,11 +522,11 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 	if sub.PaystackEmailToken != nil {
 		priorEmailToken = strings.TrimSpace(*sub.PaystackEmailToken)
 	}
-	hasPaystackBilling := priorSubCode != "" ||
-		(sub.PaystackCustomerCode != nil && strings.TrimSpace(*sub.PaystackCustomerCode) != "") ||
-		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "")
+	hasPaystackBilling := hasPaystackBillingMetadata(sub)
 	requiresRemoteDisable := priorSubCode != "" ||
-		((status == enums.SubscriptionStatusActive || status == enums.SubscriptionStatusPastDue) && hasPaystackBilling)
+		((status == enums.SubscriptionStatusActive ||
+			status == enums.SubscriptionStatusPastDue ||
+			status == enums.SubscriptionStatusExpired) && hasPaystackBilling)
 
 	svc := services.From(ctx)
 	if requiresRemoteDisable {
@@ -534,9 +557,7 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 		}
 
 		lockedStatus := enums.SubscriptionStatus(locked.Status)
-		if lockedStatus != enums.SubscriptionStatusActive &&
-			lockedStatus != enums.SubscriptionStatusPastDue &&
-			lockedStatus != enums.SubscriptionStatusTrialing {
+		if !isCancelableSubscription(locked) {
 			return ErrNoActiveSubscription
 		}
 		if !requiresRemoteDisable && locked.PaystackSubscriptionCode != nil && strings.TrimSpace(*locked.PaystackSubscriptionCode) != "" {

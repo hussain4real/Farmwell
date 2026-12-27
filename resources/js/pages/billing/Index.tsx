@@ -580,7 +580,8 @@ export default function BillingIndex({
                                     </Button>
                                 )}
                                 {entitlement.status !== 'non_renewing' &&
-                                    entitlement.status !== 'canceled' && (
+                                    entitlement.status !== 'canceled' &&
+                                    !subscription.canceledAt && (
                                         <Button
                                             type="button"
                                             variant="ghost"

@@ -3806,6 +3806,199 @@ func TestBillingTokenlessSupersededCleanupRecoveredByWebhookAndFetch(t *testing.
 	}
 }
 
+func TestBillingElapsedNonRenewingAndPastDueResolveToStarterImmediately(t *testing.T) {
+	client := billingNewClient(t, nil)
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	seedElapsedTeam := func(name, slug, status string, periodEnd time.Time, canceledAt *time.Time) (models.Team, models.User) {
+		t.Helper()
+		owner := client.Create(factories.User)
+		// Persist basePlan=pro just as successful checkout does.
+		team, _ := billingSeedWorkspace(t, client, name, slug, enums.WorkspacePlanPro, owner)
+		billingSeedFarm(t, client, team, name+" Main", false)
+
+		for range 2 {
+			member := client.Create(factories.User)
+			m := models.Membership{
+				TeamID: team.ID,
+				UserID: member.ID,
+				Role:   enums.TeamRoleMember.String(),
+			}
+			if err := model.Create(client.Context(), &m); err != nil {
+				t.Fatalf("create member for %s: %v", slug, err)
+			}
+		}
+
+		sub := models.WorkspaceSubscription{
+			TeamID:           team.ID,
+			Plan:             enums.WorkspacePlanPro.String(),
+			BillingInterval:  &monthly,
+			Status:           status,
+			CurrentPeriodEnd: &periodEnd,
+			CanceledAt:       canceledAt,
+		}
+		if err := model.Create(client.Context(), &sub); err != nil {
+			t.Fatalf("create subscription for %s: %v", slug, err)
+		}
+
+		for i := 1; i <= 5; i++ {
+			evt := models.AiUsageEvent{
+				InvocationID:  fmt.Sprintf("elapsed-quota-%s-%d", slug, i),
+				TeamID:        &team.ID,
+				UserID:        &owner.ID,
+				Feature:       enums.AiUsageFeatureAssistant.String(),
+				AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
+				Provider:      "gemini",
+				ModelName:     "gemini-4-hydrogen",
+				Status:        "completed",
+				PricingStatus: "unpriced",
+				OccurredAt:    now,
+			}
+			if err := model.Create(client.Context(), &evt); err != nil {
+				t.Fatalf("seed usage event %d for %s: %v", i, slug, err)
+			}
+		}
+		return team, owner
+	}
+
+	nrCanceled := now.Add(-5 * 24 * time.Hour)
+	teamNR, ownerNR := seedElapsedTeam("Elapsed NR", "elapsed-nr", enums.SubscriptionStatusNonRenewing.String(), now.Add(-time.Hour), &nrCanceled)
+	teamPD, ownerPD := seedElapsedTeam("Elapsed PD", "elapsed-pd", enums.SubscriptionStatusPastDue.String(), now.Add(-8*24*time.Hour), nil)
+
+	// Without running ReconcileSubscriptions, both elapsed subscriptions must enforce Starter immediately.
+	for _, tc := range []struct {
+		name        string
+		team        models.Team
+		owner       models.User
+		wantPastDue bool
+	}{
+		{"elapsed non_renewing", teamNR, ownerNR, false},
+		{"elapsed past_due", teamPD, ownerPD, true},
+	} {
+		ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &tc.team)
+		if err != nil {
+			t.Fatalf("%s ResolveWorkspaceEntitlement: %v", tc.name, err)
+		}
+		if ent.EffectivePlan != enums.WorkspacePlanStarter || ent.Status != enums.SubscriptionStatusExpired.String() ||
+			ent.PastDue != tc.wantPastDue || ent.CanUseAssistant || ent.StarterAIPromptsUsed != 5 {
+			t.Fatalf("%s: expected expired Starter (pastDue=%v, used=5, canUse=false), got %+v", tc.name, tc.wantPastDue, ent)
+		}
+
+		canAddFarm, err := teamactions.CanAddFarm(client.Context(), &tc.team)
+		if err != nil || canAddFarm {
+			t.Fatalf("%s: expected CanAddFarm=false under Starter cap, got %v err=%v", tc.name, canAddFarm, err)
+		}
+		canAddMember, err := teamactions.CanAddMember(client.Context(), &tc.team)
+		if err != nil || canAddMember {
+			t.Fatalf("%s: expected CanAddMember=false under Starter cap, got %v err=%v", tc.name, canAddMember, err)
+		}
+		client.ActingAs(&tc.owner).
+			PostJSON(middleware.TeamPath(tc.team.Slug, "assistant/messages"), map[string]any{
+				"message": "Blocked immediately after expiry",
+			}).
+			AssertForbidden()
+	}
+}
+
+func TestBillingCancelLocallyExpiredPastDueSubscriptionDisablesRemotely(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/subscription/disable" {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+			return
+		}
+		http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	// Team 1: past_due expired locally (canceled_at = nil) must still allow remote cancellation.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Expired Cancel Farm", "expired-cancel-farm", enums.WorkspacePlanPro, owner1)
+	code1, tok1, cust1, plan1 := "SUB_exp_cancel", "tok_exp_cancel", "CUS_exp_cancel", "PLN_pro_monthly"
+	pdEnd := now.Add(-8 * 24 * time.Hour)
+	sub1Seed := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusPastDue.String(),
+		PaystackCustomerCode:     &cust1,
+		PaystackSubscriptionCode: &code1,
+		PaystackEmailToken:       &tok1,
+		PaystackPlanCode:         &plan1,
+		CurrentPeriodEnd:         &pdEnd,
+	}
+	if err := model.Create(client.Context(), &sub1Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Team 2: non_renewing already remotely canceled before expiring must reject further cancellation.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Expired NR Cancel Farm", "expired-nr-cancel-farm", enums.WorkspacePlanPro, owner2)
+	code2, tok2, cust2, plan2 := "SUB_exp_nr", "tok_exp_nr", "CUS_exp_nr", "PLN_pro_monthly"
+	nrEnd := now.Add(-24 * time.Hour)
+	nrCanceled := now.Add(-5 * 24 * time.Hour)
+	sub2Seed := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusNonRenewing.String(),
+		PaystackCustomerCode:     &cust2,
+		PaystackSubscriptionCode: &code2,
+		PaystackEmailToken:       &tok2,
+		PaystackPlanCode:         &plan2,
+		CurrentPeriodEnd:         &nrEnd,
+		CanceledAt:               &nrCanceled,
+	}
+	if err := model.Create(client.Context(), &sub2Seed); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := billingactions.ReconcileSubscriptions(client.Context()); err != nil {
+		t.Fatalf("ReconcileSubscriptions: %v", err)
+	}
+
+	// Team 1 cancels via HTTP endpoint, disabling Paystack remotely and marking status=canceled.
+	client.ActingAs(&owner1).
+		Post(middleware.TeamPath(team1.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil || sub1After.Status != enums.SubscriptionStatusCanceled.String() || sub1After.CanceledAt == nil {
+		t.Fatalf("expected team1 status=canceled with canceled_at set, got %+v err=%v", sub1After, err)
+	}
+
+	// Second cancellation attempt on Team 1 is rejected.
+	if _, err := billingactions.CancelSubscription(client.Context(), &team1, &owner1); !errors.Is(err, billingactions.ErrNoActiveSubscription) {
+		t.Fatalf("expected ErrNoActiveSubscription on second cancel for team1, got %v", err)
+	}
+
+	// Team 2 (expired after remote cancellation) is rejected without calling Paystack.
+	if _, err := billingactions.CancelSubscription(client.Context(), &team2, &owner2); !errors.Is(err, billingactions.ErrNoActiveSubscription) {
+		t.Fatalf("expected ErrNoActiveSubscription for already canceled team2, got %v", err)
+	}
+
+	mu.Lock()
+	gotCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 1 || gotCalls[0] != "SUB_exp_cancel:tok_exp_cancel" {
+		t.Fatalf("expected only [SUB_exp_cancel:tok_exp_cancel] disabled, got %v", gotCalls)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

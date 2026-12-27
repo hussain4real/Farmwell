@@ -188,10 +188,13 @@ func ResolveWorkspaceEntitlement(ctx context.Context, team *models.Team) (Worksp
 		case sub.Status == enums.SubscriptionStatusCanceled.String():
 			ent.Status = enums.SubscriptionStatusCanceled.String()
 		case sub.Status == enums.SubscriptionStatusExpired.String(),
-			sub.Status == enums.SubscriptionStatusTrialing.String(),
-			sub.Status == enums.SubscriptionStatusNonRenewing.String():
+			sub.Status == enums.SubscriptionStatusTrialing.String():
+			ent.Status = enums.SubscriptionStatusExpired.String()
+		case sub.Status == enums.SubscriptionStatusNonRenewing.String():
+			ent.EffectivePlan = enums.WorkspacePlanStarter
 			ent.Status = enums.SubscriptionStatusExpired.String()
 		case sub.Status == enums.SubscriptionStatusPastDue.String():
+			ent.EffectivePlan = enums.WorkspacePlanStarter
 			ent.Status = enums.SubscriptionStatusExpired.String()
 			ent.PastDue = true
 		default:
