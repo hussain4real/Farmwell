@@ -40,6 +40,8 @@ var (
 	ErrNoActiveSubscription = errors.New("there is no active subscription to cancel")
 	// ErrNoManageLink indicates no Paystack subscription code is stored for manage-link generation.
 	ErrNoManageLink = errors.New("no Paystack-managed subscription is linked to this workspace")
+	// ErrCancellationCredentialsMissing indicates a Paystack-managed subscription lacks remote disable credentials.
+	ErrCancellationCredentialsMissing = errors.New("cannot disable Paystack auto-renewal because subscription cancellation credentials are not synced yet; use Manage payment method or try again shortly")
 )
 
 // CheckoutResult returns the Paystack hosted checkout redirect details.
@@ -473,16 +475,28 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 		return nil, ErrNoActiveSubscription
 	}
 
-	var priorSubCode string
+	var priorSubCode, priorEmailToken string
 	if sub.PaystackSubscriptionCode != nil {
 		priorSubCode = strings.TrimSpace(*sub.PaystackSubscriptionCode)
 	}
+	if sub.PaystackEmailToken != nil {
+		priorEmailToken = strings.TrimSpace(*sub.PaystackEmailToken)
+	}
+	hasPaystackBilling := priorSubCode != "" ||
+		(sub.PaystackCustomerCode != nil && strings.TrimSpace(*sub.PaystackCustomerCode) != "") ||
+		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "")
+	requiresRemoteDisable := priorSubCode != "" ||
+		((status == enums.SubscriptionStatusActive || status == enums.SubscriptionStatusPastDue) && hasPaystackBilling)
 
 	svc := services.From(ctx)
-	if priorSubCode != "" &&
-		sub.PaystackEmailToken != nil && strings.TrimSpace(*sub.PaystackEmailToken) != "" &&
-		svc != nil && svc.Paystack != nil && svc.Paystack.Enabled() {
-		if err := svc.Paystack.DisableSubscription(ctx, *sub.PaystackSubscriptionCode, *sub.PaystackEmailToken); err != nil {
+	if requiresRemoteDisable {
+		if svc == nil || svc.Paystack == nil || !svc.Paystack.Enabled() {
+			return nil, ErrBillingUnavailable
+		}
+		if priorSubCode == "" || priorEmailToken == "" {
+			return nil, ErrCancellationCredentialsMissing
+		}
+		if err := svc.Paystack.DisableSubscription(ctx, priorSubCode, priorEmailToken); err != nil {
 			return nil, err
 		}
 	}
@@ -507,6 +521,9 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 			lockedStatus != enums.SubscriptionStatusPastDue &&
 			lockedStatus != enums.SubscriptionStatusTrialing {
 			return ErrNoActiveSubscription
+		}
+		if !requiresRemoteDisable && locked.PaystackSubscriptionCode != nil && strings.TrimSpace(*locked.PaystackSubscriptionCode) != "" {
+			return ErrCancellationCredentialsMissing
 		}
 		if priorSubCode != "" && (locked.PaystackSubscriptionCode == nil || strings.TrimSpace(*locked.PaystackSubscriptionCode) != priorSubCode) {
 			sub = locked
@@ -1652,6 +1669,13 @@ func handleInvoicePaymentFailedWebhookTx(txCtx context.Context, data map[string]
 	if lockedStatus == enums.SubscriptionStatusCanceled || lockedStatus == enums.SubscriptionStatusExpired {
 		return webhookHandleResult{markProcessed: true}, nil
 	}
+	superseded, err := isSupersededInvoiceFailureTx(txCtx, locked, data)
+	if err != nil {
+		return webhookHandleResult{}, err
+	}
+	if superseded {
+		return webhookHandleResult{markProcessed: true}, nil
+	}
 	if err := model.Update(txCtx, &locked, db.Values{
 		"status": enums.SubscriptionStatusPastDue.String(),
 	}); err != nil {
@@ -1690,6 +1714,61 @@ func handleInvoicePaymentFailedWebhookTx(txCtx context.Context, data map[string]
 			},
 		},
 	}, nil
+}
+
+func isSupersededInvoiceFailureTx(txCtx context.Context, sub models.WorkspaceSubscription, data map[string]any) (bool, error) {
+	if paid, _ := data["paid"].(bool); paid {
+		return true, nil
+	}
+	if stringField(data, "paid_at") != "" || strings.EqualFold(stringField(data, "status"), "success") {
+		return true, nil
+	}
+
+	txObj := mapField(data, "transaction")
+	txRef := firstNonEmpty(stringField(txObj, "reference"), stringField(data, "reference"))
+	if txRef != "" {
+		count, err := db.Table("billing_transactions").
+			Where("team_id", "=", sub.TeamID).
+			Where("reference", "=", txRef).
+			Where("status", "=", enums.BillingTransactionStatusSucceeded.String()).
+			Count(txCtx)
+		if err != nil {
+			return false, err
+		}
+		if count > 0 {
+			return true, nil
+		}
+	}
+
+	invoiceTime := firstWebhookTime(data, "created_at", "period_start", "updated_at")
+	if invoiceTime == nil {
+		invoiceTime = parseWebhookTime(stringField(txObj, "created_at"))
+	}
+	if invoiceTime != nil && sub.CurrentPeriodStart != nil && invoiceTime.Before(sub.CurrentPeriodStart.UTC()) {
+		return true, nil
+	}
+
+	invoicePeriodEnd := parseWebhookTime(stringField(data, "period_end"))
+	if invoicePeriodEnd != nil && sub.CurrentPeriodEnd != nil && !invoicePeriodEnd.After(sub.CurrentPeriodEnd.UTC()) {
+		return true, nil
+	}
+
+	subNextPayment := parseWebhookTime(stringField(mapField(data, "subscription"), "next_payment_date"))
+	if subNextPayment != nil && sub.CurrentPeriodStart != nil && sub.CurrentPeriodEnd != nil &&
+		!subNextPayment.After(sub.CurrentPeriodStart.UTC()) && subNextPayment.Before(sub.CurrentPeriodEnd.UTC()) {
+		return true, nil
+	}
+
+	return false, nil
+}
+
+func firstWebhookTime(data map[string]any, keys ...string) *time.Time {
+	for _, key := range keys {
+		if parsed := parseWebhookTime(stringField(data, key)); parsed != nil {
+			return parsed
+		}
+	}
+	return nil
 }
 
 func upsertSucceededTransaction(

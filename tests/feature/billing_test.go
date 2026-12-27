@@ -2511,6 +2511,241 @@ func TestBillingUnfinishedWebhookEventRetriedInsteadOfSkippedAsDuplicate(t *test
 		AssertJSONPath("status", "duplicate")
 }
 
+func TestBillingCancelRequiresRemoteDisableForPaystackSubscriptions(t *testing.T) {
+	// Case 1: missing email token fails closed without altering local subscription state.
+	client := billingNewClient(t, nil)
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "No Token Farm", "no-token-farm", enums.WorkspacePlanPro, owner1)
+	monthly := enums.BillingIntervalMonthly.String()
+	now := date.Now(client.Context()).UTC()
+	periodEnd := now.Add(20 * 24 * time.Hour)
+	subCode1, cust1, plan1 := "SUB_no_tok", "CUS_no_tok", "PLN_pro_monthly"
+	sub1 := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust1,
+		PaystackSubscriptionCode: &subCode1,
+		PaystackPlanCode:         &plan1,
+		CurrentPeriodEnd:         &periodEnd,
+	}
+	if err := model.Create(client.Context(), &sub1); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := billingactions.CancelSubscription(client.Context(), &team1, &owner1); !errors.Is(err, billingactions.ErrCancellationCredentialsMissing) {
+		t.Fatalf("expected ErrCancellationCredentialsMissing, got %v", err)
+	}
+	got1, err := model.Query[models.WorkspaceSubscription]().WhereEq("id", sub1.ID).First(client.Context())
+	if err != nil || got1.Status != enums.SubscriptionStatusActive.String() || got1.CanceledAt != nil {
+		t.Fatalf("expected sub1 unchanged after missing token error, got %+v err=%v", got1, err)
+	}
+
+	client.ActingAs(&owner1).
+		Post(middleware.TeamPath(team1.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+	got1, err = model.Query[models.WorkspaceSubscription]().WhereEq("id", sub1.ID).First(client.Context())
+	if err != nil || got1.Status != enums.SubscriptionStatusActive.String() || got1.CanceledAt != nil {
+		t.Fatalf("expected POST billing/cancel to keep sub1 active when token missing, got %+v err=%v", got1, err)
+	}
+
+	// Case 2: local trial without Paystack billing cancels locally cleanly.
+	owner3 := client.Create(factories.User)
+	team3, _ := billingSeedWorkspace(t, client, "Local Trial Farm", "local-trial-farm", enums.WorkspacePlanStarter, owner3)
+	trialPlan := enums.WorkspacePlanInvestor.String()
+	trialStart := now.Add(-2 * 24 * time.Hour)
+	trialEnd := now.Add(58 * 24 * time.Hour)
+	sub3 := models.WorkspaceSubscription{
+		TeamID:         team3.ID,
+		Plan:           trialPlan,
+		Status:         enums.SubscriptionStatusTrialing.String(),
+		TrialPlan:      &trialPlan,
+		TrialStartedAt: &trialStart,
+		TrialEndsAt:    &trialEnd,
+	}
+	if err := model.Create(client.Context(), &sub3); err != nil {
+		t.Fatal(err)
+	}
+	client.ActingAs(&owner3).
+		Post(middleware.TeamPath(team3.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team3.Slug, "billing"))
+	got3, err := model.Query[models.WorkspaceSubscription]().WhereEq("id", sub3.ID).First(client.Context())
+	if err != nil || got3.Status != enums.SubscriptionStatusCanceled.String() || got3.CanceledAt == nil {
+		t.Fatalf("expected local trial canceled cleanly, got %+v err=%v", got3, err)
+	}
+	ent3, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team3)
+	if err != nil || ent3.EffectivePlan != enums.WorkspacePlanStarter {
+		t.Fatalf("expected starter fallback after canceling trial, got %+v err=%v", ent3, err)
+	}
+
+	// Case 3: Paystack disabled returns ErrBillingUnavailable without mutating local subscription.
+	disabledClient := billingNewClient(t, map[string]string{
+		"PAYSTACK_SECRET_KEY": "",
+	})
+	owner2 := disabledClient.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, disabledClient, "Disabled Paystack Farm", "disabled-paystack-farm", enums.WorkspacePlanPro, owner2)
+	subCode2, tok2, cust2, plan2 := "SUB_tok", "tok_valid", "CUS_tok", "PLN_pro_monthly"
+	now2 := date.Now(disabledClient.Context()).UTC()
+	periodEnd2 := now2.Add(20 * 24 * time.Hour)
+	sub2 := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust2,
+		PaystackSubscriptionCode: &subCode2,
+		PaystackEmailToken:       &tok2,
+		PaystackPlanCode:         &plan2,
+		CurrentPeriodEnd:         &periodEnd2,
+	}
+	if err := model.Create(disabledClient.Context(), &sub2); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := billingactions.CancelSubscription(disabledClient.Context(), &team2, &owner2); !errors.Is(err, billingactions.ErrBillingUnavailable) {
+		t.Fatalf("expected ErrBillingUnavailable when Paystack disabled, got %v", err)
+	}
+	got2, err := model.Query[models.WorkspaceSubscription]().WhereEq("id", sub2.ID).First(disabledClient.Context())
+	if err != nil || got2.Status != enums.SubscriptionStatusActive.String() || got2.CanceledAt != nil {
+		t.Fatalf("expected sub2 unchanged when Paystack disabled, got %+v err=%v", got2, err)
+	}
+}
+
+func TestBillingStaleInvoicePaymentFailedIgnoredAfterRenewal(t *testing.T) {
+	client := billingNewClient(t, nil)
+	owner := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Recovered Invoice Farm", "recovered-invoice-farm", enums.WorkspacePlanPro, owner)
+
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+	cust, subCode, planCode := "CUS_rec_inv", "SUB_rec_inv", "PLN_pro_monthly"
+	periodEnd := now.AddDate(0, 1, 0)
+	sub := models.WorkspaceSubscription{
+		TeamID:                   team.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust,
+		PaystackSubscriptionCode: &subCode,
+		PaystackPlanCode:         &planCode,
+		CurrentPeriodStart:       &now,
+		CurrentPeriodEnd:         &periodEnd,
+	}
+	if err := model.Create(client.Context(), &sub); err != nil {
+		t.Fatal(err)
+	}
+	renewTx := models.BillingTransaction{
+		TeamID:          team.ID,
+		UserID:          &owner.ID,
+		Reference:       "fw-renew-ok",
+		Plan:            enums.WorkspacePlanPro.String(),
+		BillingInterval: monthly,
+		AmountMinor:     1500000,
+		Currency:        "NGN",
+		Status:          enums.BillingTransactionStatusSucceeded.String(),
+		PaidAt:          &now,
+	}
+	if err := model.Create(client.Context(), &renewTx); err != nil {
+		t.Fatal(err)
+	}
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	stalePayloads := [][]byte{
+		[]byte(fmt.Sprintf(`{
+			"event": "invoice.payment_failed",
+			"data": {
+				"invoice_code": "INV_stale_time",
+				"created_at": "%s",
+				"period_start": "%s",
+				"subscription": {"subscription_code": "SUB_rec_inv"},
+				"customer": {"customer_code": "CUS_rec_inv"}
+			}
+		}`, now.Add(-time.Hour).Format(time.RFC3339), now.Add(-2*time.Hour).Format(time.RFC3339))),
+		[]byte(fmt.Sprintf(`{
+			"event": "invoice.payment_failed",
+			"data": {
+				"invoice_code": "INV_stale_period",
+				"period_end": "%s",
+				"subscription": {"subscription_code": "SUB_rec_inv"},
+				"customer": {"customer_code": "CUS_rec_inv"}
+			}
+		}`, now.Add(20*24*time.Hour).Format(time.RFC3339))),
+		[]byte(fmt.Sprintf(`{
+			"event": "invoice.payment_failed",
+			"data": {
+				"invoice_code": "INV_stale_next",
+				"subscription": {"subscription_code": "SUB_rec_inv", "next_payment_date": "%s"},
+				"customer": {"customer_code": "CUS_rec_inv"}
+			}
+		}`, now.Add(-time.Minute).Format(time.RFC3339))),
+		[]byte(`{
+			"event": "invoice.payment_failed",
+			"data": {
+				"invoice_code": "INV_stale_ref",
+				"transaction": {"reference": "fw-renew-ok"},
+				"subscription": {"subscription_code": "SUB_rec_inv"},
+				"customer": {"customer_code": "CUS_rec_inv"}
+			}
+		}`),
+		[]byte(`{
+			"event": "invoice.payment_failed",
+			"data": {
+				"invoice_code": "INV_stale_paid",
+				"paid": true,
+				"subscription": {"subscription_code": "SUB_rec_inv"},
+				"customer": {"customer_code": "CUS_rec_inv"}
+			}
+		}`),
+	}
+
+	for _, payload := range stalePayloads {
+		sendModern(payload)
+	}
+
+	reloaded, err := model.Query[models.WorkspaceSubscription]().WhereEq("id", sub.ID).First(client.Context())
+	if err != nil || reloaded.Status != enums.SubscriptionStatusActive.String() {
+		t.Fatalf("expected active subscription after stale invoice failures, got %+v err=%v", reloaded, err)
+	}
+	if n, err := db.Table("workspace_notifications").Where("team_id", "=", team.ID).Where("kind", "=", "billing.past_due").Count(client.Context()); err != nil || n != 0 {
+		t.Fatalf("expected 0 billing.past_due notifications, got count=%d err=%v", n, err)
+	}
+	if n, err := db.Table("audit_events").Where("team_id", "=", team.ID).Where("action", "=", "billing.payment_failed").Count(client.Context()); err != nil || n != 0 {
+		t.Fatalf("expected 0 billing.payment_failed audit events, got count=%d err=%v", n, err)
+	}
+
+	// Genuine next-cycle invoice.payment_failed transitions to past_due and notifies admins.
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "invoice.payment_failed",
+		"data": {
+			"invoice_code": "INV_genuine_next",
+			"created_at": "%s",
+			"period_start": "%s",
+			"period_end": "%s",
+			"paid": false,
+			"subscription": {"subscription_code": "SUB_rec_inv"},
+			"customer": {"customer_code": "CUS_rec_inv"}
+		}
+	}`, periodEnd.Format(time.RFC3339), periodEnd.Format(time.RFC3339), periodEnd.AddDate(0, 1, 0).Format(time.RFC3339))))
+
+	reloaded, err = model.Query[models.WorkspaceSubscription]().WhereEq("id", sub.ID).First(client.Context())
+	if err != nil || reloaded.Status != enums.SubscriptionStatusPastDue.String() {
+		t.Fatalf("expected past_due after genuine next-cycle failure, got %+v err=%v", reloaded, err)
+	}
+	client.AssertDatabaseHas("workspace_notifications", db.Values{
+		"team_id": team.ID,
+		"user_id": owner.ID,
+		"kind":    "billing.past_due",
+	})
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

@@ -337,7 +337,9 @@ func Cancel(r *web.Request) *web.Response {
 
 	sub, err := billingactions.CancelSubscription(r, team, user)
 	if err != nil {
-		if errors.Is(err, billingactions.ErrNoActiveSubscription) {
+		if errors.Is(err, billingactions.ErrNoActiveSubscription) ||
+			errors.Is(err, billingactions.ErrBillingUnavailable) ||
+			errors.Is(err, billingactions.ErrCancellationCredentialsMissing) {
 			support.ErrorToast(err.Error()).Flash(r)
 			return web.Redirect(middleware.TeamPath(team.Slug, "billing"))
 		}
