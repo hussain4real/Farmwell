@@ -247,6 +247,11 @@ export function useFarmwellAssistant(
         !page.props.platformAccess &&
         (billing?.canUseAssistant ?? allowsAssistantPlan),
     );
+    const isStarterBilling = billing?.effectivePlan === 'starter';
+    const isStarterBillingRef = useRef(isStarterBilling);
+    useEffect(() => {
+        isStarterBillingRef.current = isStarterBilling;
+    }, [isStarterBilling]);
     const draftAuthScope = assistantDraftAuthScope({
         userId: page.props.auth?.user?.id,
         impersonationId: page.props.platformImpersonation?.id,
@@ -1471,6 +1476,10 @@ export function useFarmwellAssistant(
                     prev.filter((msg) => msg.id !== draftId || msg.content),
                 );
 
+                if (response.status === 403 && isStarterBillingRef.current) {
+                    router.reload({ only: ['currentTeamFeatures'] });
+                }
+
                 return { hadError: true };
             }
 
@@ -1841,6 +1850,8 @@ export function useFarmwellAssistant(
 
             if (mutatingToolSucceeded) {
                 router.reload();
+            } else if (isStarterBillingRef.current) {
+                router.reload({ only: ['currentTeamFeatures'] });
             }
 
             return { hadError: retryableError };

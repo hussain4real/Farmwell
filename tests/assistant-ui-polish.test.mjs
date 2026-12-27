@@ -4831,3 +4831,157 @@ test('expanding quick drawer preserves new-conversation state and disables expan
         runner.flushEffects();
     }
 });
+
+test('useFarmwellAssistant reloads currentTeamFeatures after completed Starter read-only turns and 403 responses', async () => {
+    const { useFarmwellAssistant } = await server.ssrLoadModule(
+        '/resources/js/hooks/useFarmwellAssistant.ts',
+    );
+    const { router } = await server.ssrLoadModule('@inertiajs/react');
+    const origReload = router.reload;
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origRaf = globalThis.requestAnimationFrame;
+
+    const reloadCalls = [];
+    let messageMode = 'stream';
+
+    globalThis.requestAnimationFrame = (cb) => {
+        cb(0);
+
+        return 0;
+    };
+    globalThis.document = { cookie: '' };
+    globalThis.window = {
+        sessionStorage: null,
+        location: {
+            href: 'http://localhost/starter-farm/assistant',
+            pathname: '/starter-farm/assistant',
+            search: '',
+            hash: '',
+        },
+        history: {
+            state: null,
+            replaceState() {},
+        },
+    };
+    router.reload = (opts) => {
+        reloadCalls.push(opts ?? null);
+    };
+    globalThis.fetch = async (input) => {
+        const url = String(input);
+
+        if (url.includes('/assistant/messages')) {
+            if (messageMode === 'forbidden') {
+                return new Response(
+                    JSON.stringify({ message: 'Monthly prompt limit reached.' }),
+                    {
+                        status: 403,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+
+            const encoder = new TextEncoder();
+            const stream = new globalThis.ReadableStream({
+                start(controller) {
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"conversation","conversation_id":"conv-starter"}\n\n',
+                        ),
+                    );
+                    controller.enqueue(
+                        encoder.encode(
+                            'data: {"type":"text_delta","text":"All good."}\n\n',
+                        ),
+                    );
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                },
+            });
+
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }
+
+        return new Response(
+            JSON.stringify({
+                conversations: [],
+                hasMoreConversations: false,
+                activeConversationId: null,
+                messages: [],
+                pendingApprovals: [],
+                followUpSuggestions: [],
+                starterPrompts: [],
+                availableWorkspaces: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+    };
+
+    const pageValue = {
+        props: {
+            auth: { user: { id: 1, name: 'Starter Owner' } },
+            platformAccess: null,
+            platformImpersonation: null,
+            currentTeam: {
+                id: 1,
+                name: 'Starter Farm',
+                slug: 'starter-farm',
+            },
+            currentTeamFeatures: {
+                plan: { allowsAssistant: false },
+                billing: {
+                    effectivePlan: 'starter',
+                    canUseAssistant: true,
+                    starterAiUsed: 4,
+                    starterAiLimit: 5,
+                },
+            },
+        },
+    };
+
+    const flushAsync = async () => {
+        for (let i = 0; i < 6; i += 1) {
+            await Promise.resolve();
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 15));
+    };
+
+    try {
+        const runner = createHookRunner(() => useFarmwellAssistant(), {
+            pageValue,
+            trackEffectDeps: true,
+        });
+        let hook = runner.render();
+        runner.flushEffects();
+        await flushAsync();
+        hook = runner.render();
+
+        await hook.sendPrompt('How many flocks are active?');
+        await flushAsync();
+        hook = runner.render();
+
+        assert.deepEqual(reloadCalls, [{ only: ['currentTeamFeatures'] }]);
+
+        messageMode = 'forbidden';
+        await hook.sendPrompt('One more prompt after exhaustion');
+        await flushAsync();
+
+        assert.deepEqual(reloadCalls, [
+            { only: ['currentTeamFeatures'] },
+            { only: ['currentTeamFeatures'] },
+        ]);
+
+        runner.unmount();
+    } finally {
+        router.reload = origReload;
+        globalThis.fetch = origFetch;
+        globalThis.window = origWindow;
+        globalThis.document = origDocument;
+        globalThis.requestAnimationFrame = origRaf;
+    }
+});

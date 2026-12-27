@@ -4977,6 +4977,141 @@ func TestBillingOpsNextQueueWakeSchedulesPendingCleanups(t *testing.T) {
 	client.Command("ops:next-queue-wake").AssertSuccessful().AssertOutputContains("0")
 }
 
+func TestBillingTrialReminderMarkerRollsBackWhenNotificationQueueingFails(t *testing.T) {
+	client := billingNewClient(t, nil)
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	trialPlan := enums.WorkspacePlanPro.String()
+
+	owner := client.Create(factories.User)
+	admin := client.Create(factories.User)
+	team, _ := billingSeedWorkspace(t, client, "Atomic Reminder Farm", "atomic-reminder-farm", enums.WorkspacePlanStarter, owner)
+	if err := model.Create(client.Context(), &models.Membership{
+		TeamID: team.ID,
+		UserID: admin.ID,
+		Role:   enums.TeamRoleAdmin.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	started := now.Add(-47 * 24 * time.Hour)
+	ends14d := now.Add(13 * 24 * time.Hour)
+	sub := models.WorkspaceSubscription{
+		TeamID:         team.ID,
+		Plan:           enums.WorkspacePlanStarter.String(),
+		Status:         enums.SubscriptionStatusTrialing.String(),
+		TrialPlan:      &trialPlan,
+		TrialStartedAt: &started,
+		TrialEndsAt:    &ends14d,
+	}
+	if err := model.Create(client.Context(), &sub); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a failure when inserting the second billing admin's notification row.
+	if _, err := db.Exec(client.Context(), `
+		CREATE TRIGGER fail_second_billing_notice
+		BEFORE INSERT ON workspace_notifications
+		WHEN (SELECT COUNT(*) FROM workspace_notifications WHERE event_key = NEW.event_key) >= 1
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated notification failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, err := billingactions.ReconcileSubscriptions(client.Context()); err == nil {
+		t.Fatalf("expected ReconcileSubscriptions to fail when 2nd admin notification aborts")
+	}
+
+	subMid, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subMid.TrialRemindersSent != nil {
+		if _, sent := subMid.TrialRemindersSent.V["14d"]; sent {
+			t.Fatalf("expected 14d marker rolled back on failure, got %+v", subMid.TrialRemindersSent.V)
+		}
+	}
+	noticeCountMid, err := db.Table("workspace_notifications").Where("team_id", "=", team.ID).Count(client.Context())
+	if err != nil || noticeCountMid != 0 {
+		t.Fatalf("expected 0 partial notifications after rollback, got count=%d err=%v", noticeCountMid, err)
+	}
+
+	if _, err := db.Exec(client.Context(), `DROP TRIGGER fail_second_billing_notice`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	res, err := billingactions.ReconcileSubscriptions(client.Context())
+	if err != nil || res.Reminders14dSent != 1 {
+		t.Fatalf("expected retry to send 14d reminder cleanly, got res=%+v err=%v", res, err)
+	}
+	subAfter14d, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil || subAfter14d.TrialRemindersSent == nil || subAfter14d.TrialRemindersSent.V["14d"] == "" {
+		t.Fatalf("expected 14d marker persisted after retry, got %+v err=%v", subAfter14d, err)
+	}
+	noticeCount14d, err := db.Table("workspace_notifications").
+		Where("team_id", "=", team.ID).
+		Where("kind", "=", "billing.trial_reminder").
+		Count(client.Context())
+	if err != nil || noticeCount14d != 2 {
+		t.Fatalf("expected both billing admins notified for 14d reminder, got count=%d err=%v", noticeCount14d, err)
+	}
+
+	// Verify 0d trial expiry also rolls back status, marker, and partial notifications on failure.
+	endsExpired := now.Add(-1 * time.Hour)
+	if err := model.Update(client.Context(), &subAfter14d, db.Values{"trial_ends_at": endsExpired}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(client.Context(), `
+		CREATE TRIGGER fail_second_billing_notice
+		BEFORE INSERT ON workspace_notifications
+		WHEN (SELECT COUNT(*) FROM workspace_notifications WHERE event_key = NEW.event_key) >= 1
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated expiry notification failure');
+		END;
+	`); err != nil {
+		t.Fatalf("recreate trigger: %v", err)
+	}
+
+	if _, err := billingactions.ReconcileSubscriptions(client.Context()); err == nil {
+		t.Fatalf("expected ReconcileSubscriptions to fail when 2nd expiry notification aborts")
+	}
+	subExpMid, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subExpMid.Status != enums.SubscriptionStatusTrialing.String() {
+		t.Fatalf("expected trialing status preserved after expiry notification rollback, got %+v", subExpMid)
+	}
+	expNoticeMid, err := db.Table("workspace_notifications").
+		Where("team_id", "=", team.ID).
+		Where("kind", "=", "billing.trial_expired").
+		Count(client.Context())
+	if err != nil || expNoticeMid != 0 {
+		t.Fatalf("expected 0 expiry notifications after rollback, got count=%d err=%v", expNoticeMid, err)
+	}
+
+	if _, err := db.Exec(client.Context(), `DROP TRIGGER fail_second_billing_notice`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	resExp, err := billingactions.ReconcileSubscriptions(client.Context())
+	if err != nil || resExp.ExpiredTrials != 1 {
+		t.Fatalf("expected retry to expire trial cleanly, got res=%+v err=%v", resExp, err)
+	}
+	subExpAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team.ID).First(client.Context())
+	if err != nil || subExpAfter.Status != enums.SubscriptionStatusExpired.String() || subExpAfter.TrialRemindersSent.V["0d"] == "" {
+		t.Fatalf("expected expired status and 0d marker after retry, got %+v err=%v", subExpAfter, err)
+	}
+	expNoticeAfter, err := db.Table("workspace_notifications").
+		Where("team_id", "=", team.ID).
+		Where("kind", "=", "billing.trial_expired").
+		Count(client.Context())
+	if err != nil || expNoticeAfter != 2 {
+		t.Fatalf("expected both billing admins notified on trial expiry, got count=%d err=%v", expNoticeAfter, err)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

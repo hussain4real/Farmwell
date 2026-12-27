@@ -785,6 +785,14 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 			if err != nil {
 				return err
 			}
+			if notifyExpire {
+				eventKey := fmt.Sprintf("billing.trial_expired:%d:%d", team.ID, expiredEnds.Unix())
+				if err := notifyBillingAdmins(txCtx, *team, "billing.trial_expired", eventKey, map[string]any{
+					"message": "Your free trial has ended. Your workspace is now on Starter (Free) with all farm records preserved.",
+				}); err != nil {
+					return err
+				}
+			}
 			didExpire = true
 			return nil
 		}); err != nil {
@@ -792,14 +800,6 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 		}
 		if didExpire {
 			result.ExpiredTrials++
-			if notifyExpire {
-				eventKey := fmt.Sprintf("billing.trial_expired:%d:%d", team.ID, expiredEnds.Unix())
-				if err := notifyBillingAdmins(ctx, *team, "billing.trial_expired", eventKey, map[string]any{
-					"message": "Your free trial has ended. Your workspace is now on Starter (Free) with all farm records preserved.",
-				}); err != nil {
-					return err
-				}
-			}
 		}
 		return nil
 	}
@@ -854,6 +854,13 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 			return err
 		}
 		endsAt = locked.TrialEndsAt.UTC()
+		eventKey := fmt.Sprintf("billing.trial_reminder:%d:%s:%d", team.ID, milestone, endsAt.Unix())
+		if err := notifyBillingAdmins(txCtx, *team, "billing.trial_reminder", eventKey, map[string]any{
+			"milestone": milestone,
+			"message":   message,
+		}); err != nil {
+			return err
+		}
 		shouldNotify = true
 		return nil
 	}); err != nil {
@@ -861,14 +868,6 @@ func reconcileTrial(ctx context.Context, team *models.Team, sub *models.Workspac
 	}
 	if !shouldNotify {
 		return nil
-	}
-
-	eventKey := fmt.Sprintf("billing.trial_reminder:%d:%s:%d", team.ID, milestone, endsAt.Unix())
-	if err := notifyBillingAdmins(ctx, *team, "billing.trial_reminder", eventKey, map[string]any{
-		"milestone": milestone,
-		"message":   message,
-	}); err != nil {
-		return err
 	}
 
 	if milestone == "14d" {
