@@ -4527,6 +4527,263 @@ func TestBillingDeletingSubscribedWorkspaceQueuesAndDisablesRecurringSubscriptio
 	}
 }
 
+func TestBillingRenewalDeliveredAfterCancelPreservesPaidPeriod(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Sub-case A: non_renewing subscription receives delayed renewal charge.success for SUB_ren_1 collected before cancel.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Renewal Cancel NR", "renewal-cancel-nr", enums.WorkspacePlanPro, owner1)
+	start1 := now.Add(-30 * 24 * time.Hour)
+	end1 := now.Add(2 * time.Hour)
+	cust1, code1, tok1, plan1, email1 := "CUS_ren_1", "SUB_ren_1", "tok_ren_1", "PLN_pro_monthly", "ren1@farmwell.test"
+	sub1 := models.WorkspaceSubscription{
+		TeamID:                   team1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode:     &cust1,
+		PaystackSubscriptionCode: &code1,
+		PaystackEmailToken:       &tok1,
+		PaystackPlanCode:         &plan1,
+		BillingEmail:             &email1,
+		CurrentPeriodStart:       &start1,
+		CurrentPeriodEnd:         &end1,
+	}
+	if err := model.Create(client.Context(), &sub1); err != nil {
+		t.Fatal(err)
+	}
+
+	client.ActingAs(&owner1).WithoutRedirects().
+		Post(middleware.TeamPath(team1.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	sub1Canceled, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1Canceled.Status != enums.SubscriptionStatusNonRenewing.String() || sub1Canceled.CanceledAt == nil {
+		t.Fatalf("expected non_renewing with canceled_at set, got %+v", sub1Canceled)
+	}
+	canceledAt1 := sub1Canceled.CanceledAt.UTC()
+	paidAt1 := canceledAt1.Add(-5 * time.Minute).Truncate(time.Second)
+	expectedEnd1 := paidAt1.AddDate(0, 1, 0)
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 771001,
+			"reference": "fw-ren-1-late",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_ren_1", "email": "%s"},
+			"subscription": {"subscription_code": "SUB_ren_1", "email_token": "tok_ren_1"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, paidAt1.Format(time.RFC3339), email1, team1.ID)))
+
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1After.Status != enums.SubscriptionStatusNonRenewing.String() {
+		t.Fatalf("expected status to remain non_renewing, got %+v", sub1After)
+	}
+	if sub1After.CanceledAt == nil || !sub1After.CanceledAt.UTC().Equal(canceledAt1) {
+		t.Fatalf("expected canceled_at preserved (%s), got %v", canceledAt1, sub1After.CanceledAt)
+	}
+	if sub1After.CurrentPeriodStart == nil || !sub1After.CurrentPeriodStart.UTC().Equal(paidAt1) {
+		t.Fatalf("expected current_period_start=%s, got %v", paidAt1, sub1After.CurrentPeriodStart)
+	}
+	if sub1After.CurrentPeriodEnd == nil || !sub1After.CurrentPeriodEnd.UTC().Equal(expectedEnd1) {
+		t.Fatalf("expected current_period_end=%s, got %v", expectedEnd1, sub1After.CurrentPeriodEnd)
+	}
+	ent1, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team1)
+	if err != nil || ent1.EffectivePlan != enums.WorkspacePlanPro || ent1.Status != enums.SubscriptionStatusNonRenewing.String() {
+		t.Fatalf("expected non_renewing Pro entitlement, got %+v err=%v", ent1, err)
+	}
+	cleanupCount1, err := db.Table("billing_subscription_cleanups").Where("paystack_subscription_code", "=", code1).Count(client.Context())
+	if err != nil || cleanupCount1 != 0 {
+		t.Fatalf("expected no cleanup row for SUB_ren_1, got count=%d err=%v", cleanupCount1, err)
+	}
+	mu.Lock()
+	callsAfterA := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(callsAfterA) != 1 || callsAfterA[0] != "SUB_ren_1:tok_ren_1" {
+		t.Fatalf("expected only initial cancel disable for SUB_ren_1, got %v", callsAfterA)
+	}
+
+	// Sub-case D: same-period payment collected before cancel is a no-op.
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 771002,
+			"reference": "fw-ren-1-same-period",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_ren_1", "email": "%s"},
+			"subscription": {"subscription_code": "SUB_ren_1", "email_token": "tok_ren_1"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, start1.Format(time.RFC3339), email1, team1.ID)))
+
+	sub1Same, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1Same.CurrentPeriodStart == nil || !sub1Same.CurrentPeriodStart.UTC().Equal(paidAt1) ||
+		sub1Same.CurrentPeriodEnd == nil || !sub1Same.CurrentPeriodEnd.UTC().Equal(expectedEnd1) ||
+		sub1Same.Status != enums.SubscriptionStatusNonRenewing.String() ||
+		sub1Same.CanceledAt == nil || !sub1Same.CanceledAt.UTC().Equal(canceledAt1) {
+		t.Fatalf("expected same-period payment to be a no-op, got %+v", sub1Same)
+	}
+
+	// Sub-case C: stale payment for a different subscription collected before cancel is rejected and disabled.
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 771003,
+			"reference": "fw-ren-1-other-sub",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_ren_1", "email": "%s"},
+			"subscription": {"subscription_code": "SUB_other_stale", "email_token": "tok_other_stale"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, canceledAt1.Add(-10*time.Minute).Format(time.RFC3339), email1, team1.ID)))
+
+	sub1Other, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1Other.PaystackSubscriptionCode == nil || *sub1Other.PaystackSubscriptionCode != code1 ||
+		sub1Other.CurrentPeriodEnd == nil || !sub1Other.CurrentPeriodEnd.UTC().Equal(expectedEnd1) {
+		t.Fatalf("expected different stale subscription not to alter SUB_ren_1, got %+v", sub1Other)
+	}
+	otherCleanup, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", "SUB_other_stale").First(client.Context())
+	if err != nil || otherCleanup.CompletedAt == nil {
+		t.Fatalf("expected completed cleanup for SUB_other_stale, got %+v err=%v", otherCleanup, err)
+	}
+	mu.Lock()
+	callsAfterC := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(callsAfterC) != 2 || callsAfterC[1] != "SUB_other_stale:tok_other_stale" {
+		t.Fatalf("expected SUB_other_stale:tok_other_stale disabled, got %v", callsAfterC)
+	}
+
+	// Sub-case B: canceled subscription after period lapse receives renewal webhook omitting subscription_code.
+	owner2 := client.Create(factories.User)
+	team2, _ := billingSeedWorkspace(t, client, "Renewal Cancel Lapsed", "renewal-cancel-lapsed", enums.WorkspacePlanPro, owner2)
+	start2 := now.Add(-30*24*time.Hour - time.Hour)
+	end2 := now.Add(-1 * time.Hour)
+	cust2, code2, tok2, plan2, email2 := "CUS_ren_2", "SUB_ren_2", "tok_ren_2", "PLN_pro_monthly", "ren2@farmwell.test"
+	sub2 := models.WorkspaceSubscription{
+		TeamID:                   team2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusPastDue.String(),
+		PaystackCustomerCode:     &cust2,
+		PaystackSubscriptionCode: &code2,
+		PaystackEmailToken:       &tok2,
+		PaystackPlanCode:         &plan2,
+		BillingEmail:             &email2,
+		CurrentPeriodStart:       &start2,
+		CurrentPeriodEnd:         &end2,
+	}
+	if err := model.Create(client.Context(), &sub2); err != nil {
+		t.Fatal(err)
+	}
+
+	client.ActingAs(&owner2).WithoutRedirects().
+		Post(middleware.TeamPath(team2.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(team2.Slug, "billing"))
+
+	sub2Canceled, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub2Canceled.Status != enums.SubscriptionStatusCanceled.String() || sub2Canceled.CanceledAt == nil {
+		t.Fatalf("expected canceled status after lapsed cancel, got %+v", sub2Canceled)
+	}
+	canceledAt2 := sub2Canceled.CanceledAt.UTC()
+	paidAt2 := canceledAt2.Add(-30 * time.Minute).Truncate(time.Second)
+	expectedEnd2 := paidAt2.AddDate(0, 1, 0)
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 771004,
+			"reference": "fw-ren-2-no-subcode",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_ren_2", "email": "%s"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, paidAt2.Format(time.RFC3339), email2, team2.ID)))
+
+	sub2After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub2After.Status != enums.SubscriptionStatusNonRenewing.String() {
+		t.Fatalf("expected canceled subscription extended to non_renewing, got %+v", sub2After)
+	}
+	if sub2After.CanceledAt == nil || !sub2After.CanceledAt.UTC().Equal(canceledAt2) {
+		t.Fatalf("expected canceled_at preserved (%s), got %v", canceledAt2, sub2After.CanceledAt)
+	}
+	if sub2After.CurrentPeriodEnd == nil || !sub2After.CurrentPeriodEnd.UTC().Equal(expectedEnd2) {
+		t.Fatalf("expected current_period_end=%s, got %v", expectedEnd2, sub2After.CurrentPeriodEnd)
+	}
+	ent2, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team2)
+	if err != nil || ent2.EffectivePlan != enums.WorkspacePlanPro || ent2.Status != enums.SubscriptionStatusNonRenewing.String() {
+		t.Fatalf("expected Pro non_renewing entitlement after renewal, got %+v err=%v", ent2, err)
+	}
+
+	// Traveling past the renewed period end immediately reverts entitlement to Starter.
+	client.Travel(32 * 24 * time.Hour)
+	ent2Elapsed, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team2)
+	if err != nil || ent2Elapsed.EffectivePlan != enums.WorkspacePlanStarter || ent2Elapsed.Status != enums.SubscriptionStatusExpired.String() {
+		t.Fatalf("expected Starter expired entitlement after renewed period elapses, got %+v err=%v", ent2Elapsed, err)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

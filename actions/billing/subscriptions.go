@@ -339,6 +339,15 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			return err
 		}
 		if stale {
+			if isUnappliedRenewalOfCanceledSubscription(currentSub, txPtr, plan, interval, verified, paidAt) {
+				extended, extErr := applyCanceledRenewalTx(txCtx, team, currentSub, plan, interval, verified, paidAt, now)
+				if extErr != nil {
+					return extErr
+				}
+				skipActivation = true
+				updatedSub = extended
+				return nil
+			}
 			if err := enqueueStaleIncomingSubscriptionCleanupTx(txCtx, team.ID, currentSub, verified.Subscription.SubscriptionCode, verified.Subscription.EmailToken, now); err != nil {
 				return err
 			}
@@ -1239,6 +1248,15 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		}
 	}
 	if stale {
+		if isUnappliedRenewalOfCanceledSubscription(currentSub, localTx, plan, interval, verified, paidAt) {
+			extended, extErr := applyCanceledRenewalTx(txCtx, &team, currentSub, plan, interval, verified, paidAt, now)
+			if extErr != nil {
+				return webhookHandleResult{}, extErr
+			}
+			skipActivation = true
+			updatedSub = extended
+			return webhookHandleResult{markProcessed: true, postCommits: buildPostCommits()}, nil
+		}
 		if err := enqueueStaleIncomingSubscriptionCleanupTx(txCtx, team.ID, currentSub, verified.Subscription.SubscriptionCode, verified.Subscription.EmailToken, now); err != nil {
 			return webhookHandleResult{}, err
 		}
@@ -2606,6 +2624,172 @@ func findStaleSubscription(ctx context.Context, teamID int64, paidAt time.Time) 
 		return existing, true, nil
 	}
 	return existing, false, nil
+}
+
+func isUnappliedRenewalOfCanceledSubscription(
+	existing models.WorkspaceSubscription,
+	localTx *models.BillingTransaction,
+	plan enums.WorkspacePlan,
+	interval enums.BillingInterval,
+	verified services.PaystackTransaction,
+	paidAt time.Time,
+) bool {
+	paidUTC := paidAt.UTC()
+	if existing.ID == 0 || existing.CanceledAt == nil || !paidUTC.Before(existing.CanceledAt.UTC()) {
+		return false
+	}
+	if existing.CurrentPeriodStart != nil && paidUTC.Before(existing.CurrentPeriodStart.UTC()) {
+		return false
+	}
+	switch enums.SubscriptionStatus(existing.Status) {
+	case enums.SubscriptionStatusNonRenewing, enums.SubscriptionStatusCanceled, enums.SubscriptionStatusExpired:
+	default:
+		return false
+	}
+	newPeriodEnd := addBillingInterval(paidUTC, interval)
+	if existing.CurrentPeriodEnd != nil && !newPeriodEnd.After(existing.CurrentPeriodEnd.UTC()) {
+		return false
+	}
+	if existing.Plan != "" && existing.Plan != plan.String() {
+		return false
+	}
+	if existing.BillingInterval != nil && strings.TrimSpace(*existing.BillingInterval) != "" &&
+		strings.TrimSpace(*existing.BillingInterval) != interval.String() {
+		return false
+	}
+
+	var existingCode string
+	if existing.PaystackSubscriptionCode != nil {
+		existingCode = strings.TrimSpace(*existing.PaystackSubscriptionCode)
+	}
+	incomingCode := strings.TrimSpace(verified.Subscription.SubscriptionCode)
+	if incomingCode != "" {
+		return existingCode != "" && incomingCode == existingCode
+	}
+	if localTx != nil {
+		return false
+	}
+	var existingPlanCode string
+	if existing.PaystackPlanCode != nil {
+		existingPlanCode = strings.TrimSpace(*existing.PaystackPlanCode)
+	}
+	incomingPlanCode := strings.TrimSpace(verified.PlanCode)
+	if existingPlanCode != "" && incomingPlanCode != "" && existingPlanCode != incomingPlanCode {
+		return false
+	}
+	var existingCust string
+	if existing.PaystackCustomerCode != nil {
+		existingCust = strings.TrimSpace(*existing.PaystackCustomerCode)
+	}
+	incomingCust := strings.TrimSpace(verified.Customer.CustomerCode)
+	if existingCust != "" && incomingCust != "" && existingCust != incomingCust {
+		return false
+	}
+	return existingCode != "" || (existingCust != "" && existingCust == incomingCust)
+}
+
+func applyCanceledRenewalTx(
+	txCtx context.Context,
+	team *models.Team,
+	existing models.WorkspaceSubscription,
+	plan enums.WorkspacePlan,
+	interval enums.BillingInterval,
+	verified services.PaystackTransaction,
+	paidAt, now time.Time,
+) (models.WorkspaceSubscription, error) {
+	paidUTC := paidAt.UTC()
+	nowUTC := now.UTC()
+	newPeriodEnd := addBillingInterval(paidUTC, interval)
+	if existing.CurrentPeriodEnd != nil && existing.CurrentPeriodEnd.UTC().After(newPeriodEnd) {
+		newPeriodEnd = existing.CurrentPeriodEnd.UTC()
+	}
+
+	var nextStatus enums.SubscriptionStatus
+	if newPeriodEnd.After(nowUTC) {
+		nextStatus = enums.SubscriptionStatusNonRenewing
+	} else {
+		cur := enums.SubscriptionStatus(existing.Status)
+		if cur == enums.SubscriptionStatusCanceled || cur == enums.SubscriptionStatusExpired {
+			nextStatus = cur
+		} else {
+			nextStatus = enums.SubscriptionStatusExpired
+		}
+	}
+
+	custCode := nullString(verified.Customer.CustomerCode)
+	planCode := nullString(verified.PlanCode)
+	authCode := nullString(verified.Authorization.AuthorizationCode)
+	billingEmail := nullString(verified.Customer.Email)
+	emailToken := nullString(verified.Subscription.EmailToken)
+
+	updates := db.Values{
+		"status":               nextStatus.String(),
+		"current_period_start": paidUTC,
+		"current_period_end":   newPeriodEnd,
+	}
+	if custCode != nil {
+		updates["paystack_customer_code"] = *custCode
+	}
+	if planCode != nil {
+		updates["paystack_plan_code"] = *planCode
+	}
+	if authCode != nil {
+		updates["paystack_authorization_code"] = *authCode
+	}
+	if billingEmail != nil {
+		updates["billing_email"] = *billingEmail
+	}
+	updateEmailToken := emailToken != nil && (existing.PaystackEmailToken == nil || strings.TrimSpace(*existing.PaystackEmailToken) == "")
+	if updateEmailToken {
+		updates["paystack_email_token"] = *emailToken
+	}
+
+	if err := model.Update(txCtx, &existing, updates); err != nil {
+		return models.WorkspaceSubscription{}, err
+	}
+	existing.Status = nextStatus.String()
+	existing.CurrentPeriodStart = &paidUTC
+	existing.CurrentPeriodEnd = &newPeriodEnd
+	if custCode != nil {
+		existing.PaystackCustomerCode = custCode
+	}
+	if planCode != nil {
+		existing.PaystackPlanCode = planCode
+	}
+	if authCode != nil {
+		existing.PaystackAuthorizationCode = authCode
+	}
+	if billingEmail != nil {
+		existing.BillingEmail = billingEmail
+	}
+	if updateEmailToken {
+		existing.PaystackEmailToken = emailToken
+	}
+
+	if newPeriodEnd.After(nowUTC) {
+		if err := teams.SetWorkspacePlan(txCtx, team, plan, nil); err != nil {
+			return models.WorkspaceSubscription{}, err
+		}
+	}
+
+	teamID := team.ID
+	subjectType, subjectID := audit.SubjectRef("workspace_subscription", existing.ID)
+	if _, err := audit.Record(txCtx, audit.Input{
+		TeamID:      &teamID,
+		Action:      "billing.renewal_applied_after_cancel",
+		SubjectType: subjectType,
+		SubjectID:   subjectID,
+		NewValues: map[string]any{
+			"status":               nextStatus.String(),
+			"current_period_start": paidUTC,
+			"current_period_end":   newPeriodEnd,
+			"reference":            verified.Reference,
+		},
+	}); err != nil {
+		return models.WorkspaceSubscription{}, err
+	}
+
+	return existing, nil
 }
 
 func notifyBillingAdmins(ctx context.Context, team models.Team, kind, eventKey string, data map[string]any) error {
