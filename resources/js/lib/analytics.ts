@@ -114,9 +114,32 @@ type GtagFunction = (
     params?: Record<string, string>,
 ) => void;
 
+type AnalyticsScriptElement = {
+    async: boolean;
+    src: string;
+    parentNode?: {
+        insertBefore: (
+            newNode: AnalyticsScriptElement,
+            referenceNode: AnalyticsScriptElement,
+        ) => unknown;
+    } | null;
+};
+
+type AnalyticsDocument = {
+    referrer?: string;
+    createElement?: (tagName: 'script') => AnalyticsScriptElement;
+    getElementsByTagName?: (
+        tagName: 'script',
+    ) => ArrayLike<AnalyticsScriptElement>;
+    head?: {
+        appendChild: (node: AnalyticsScriptElement) => unknown;
+    } | null;
+};
+
 type AnalyticsWindow = {
     location: { origin: string; reload?: () => void };
-    document?: { referrer?: string };
+    document?: AnalyticsDocument;
+    dataLayer?: unknown[];
     gtag?: GtagFunction;
     __FARMWELL_GTM_LOADED__?: boolean;
 };
@@ -333,6 +356,42 @@ export function trackPageView({
     return pageLocation;
 }
 
+export function loadGtmContainer(
+    win: AnalyticsWindow | undefined,
+    containerId: unknown,
+): boolean {
+    const id = normalizeGtmContainerId(containerId);
+    const doc = win?.document;
+
+    if (!win || !id || win.__FARMWELL_GTM_LOADED__ || !doc?.createElement) {
+        return false;
+    }
+
+    const firstScript = doc.getElementsByTagName?.('script')[0];
+    const insertParent = firstScript?.parentNode ?? null;
+    const head = doc.head ?? null;
+
+    if ((!insertParent || !firstScript) && !head) {
+        return false;
+    }
+
+    const script = doc.createElement('script');
+    script.async = true;
+    script.src = `https://www.googletagmanager.com/gtm.js?id=${id}`;
+
+    win.dataLayer = win.dataLayer ?? [];
+    win.dataLayer.push({ 'gtm.start': Date.now(), event: 'gtm.js' });
+    win.__FARMWELL_GTM_LOADED__ = true;
+
+    if (insertParent && firstScript) {
+        insertParent.insertBefore(script, firstScript);
+    } else {
+        head?.appendChild(script);
+    }
+
+    return true;
+}
+
 export function initializeAnalytics(
     router: AnalyticsRouter,
     options?: {
@@ -359,10 +418,14 @@ export function initializeAnalytics(
         const gtmId = normalizeGtmContainerId(page?.props?.gtmContainerId);
         const gtmLoaded = Boolean(winNow?.__FARMWELL_GTM_LOADED__);
 
-        if ((gtmLoaded && !gtmId) || (!gtmLoaded && gtmId)) {
+        if (gtmLoaded && !gtmId) {
             winNow?.location.reload?.();
 
             return;
+        }
+
+        if (!gtmLoaded && gtmId) {
+            loadGtmContainer(winNow, gtmId);
         }
 
         const id = normalizeGaMeasurementId(page?.props?.gaMeasurementId);

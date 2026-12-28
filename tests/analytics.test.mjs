@@ -313,7 +313,7 @@ test('initializeAnalytics tracks sanitized paths and component-derived titles wi
     ]);
 });
 
-test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and non-GTM pages', () => {
+test('initializeAnalytics loads GTM in-place on public entry and reloads only on protected exit', () => {
     const handlers = new Map();
     const router = {
         on(event, callback) {
@@ -323,15 +323,36 @@ test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and 
     const scheduled = [];
     let reloadCount = 0;
     const calls = [];
+    const insertedScripts = [];
+    const appendedScripts = [];
+    const existingScript = {
+        async: false,
+        src: '/existing.js',
+        parentNode: {
+            insertBefore: (node, ref) => {
+                insertedScripts.push({ node, ref });
+            },
+        },
+    };
     const win = {
         __FARMWELL_GTM_LOADED__: true,
+        dataLayer: [],
         location: {
             origin: 'https://app.farmwell.app',
             reload: () => {
                 reloadCount += 1;
             },
         },
-        document: { referrer: '' },
+        document: {
+            referrer: '',
+            createElement: () => ({ async: false, src: '' }),
+            getElementsByTagName: () => [existingScript],
+            head: {
+                appendChild: (node) => {
+                    appendedScripts.push(node);
+                },
+            },
+        },
         gtag: (...args) => calls.push(args),
     };
 
@@ -342,7 +363,7 @@ test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and 
 
     const onNavigate = handlers.get('navigate');
 
-    // Public -> public keeps GTM loaded and does not reload.
+    // Public -> public keeps GTM loaded without reload or duplicate injection.
     onNavigate({
         detail: {
             page: {
@@ -356,6 +377,8 @@ test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and 
         },
     });
     assert.equal(reloadCount, 0);
+    assert.equal(insertedScripts.length, 0);
+    assert.equal(appendedScripts.length, 0);
     assert.equal(scheduled.length, 1);
     scheduled.shift()();
     assert.equal(calls.length, 2);
@@ -376,7 +399,7 @@ test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and 
     assert.equal(reloadCount, 1);
     assert.equal(scheduled.length, 0);
 
-    // Non-GTM runtime never reloads on protected pages.
+    // Non-GTM runtime never reloads or injects GTM on protected pages.
     win.__FARMWELL_GTM_LOADED__ = false;
     onNavigate({
         detail: {
@@ -391,10 +414,40 @@ test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and 
         },
     });
     assert.equal(reloadCount, 1);
+    assert.equal(insertedScripts.length, 0);
     assert.equal(scheduled.length, 1);
     scheduled.shift()();
 
-    // Non-GTM -> public (e.g. logout redirecting to /) triggers a full reload to load GTM and skips GA4 before reload.
+    // Non-GTM -> public (e.g. password reset redirecting to /login?method=email or logout -> /)
+    // loads GTM in-place without reloading so flash messages stay intact, and tracks GA4.
+    onNavigate({
+        detail: {
+            page: {
+                component: 'auth/Login',
+                url: '/login?method=email',
+                props: {
+                    gaMeasurementId: 'G-BS508JY87X',
+                    gtmContainerId: 'GTM-MQJ2SB7C',
+                },
+            },
+        },
+    });
+    assert.equal(reloadCount, 1);
+    assert.equal(win.__FARMWELL_GTM_LOADED__, true);
+    assert.equal(insertedScripts.length, 1);
+    assert.equal(insertedScripts[0].ref, existingScript);
+    assert.equal(insertedScripts[0].node.async, true);
+    assert.equal(
+        insertedScripts[0].node.src,
+        'https://www.googletagmanager.com/gtm.js?id=GTM-MQJ2SB7C',
+    );
+    assert.equal(win.dataLayer.length, 1);
+    assert.equal(win.dataLayer[0].event, 'gtm.js');
+    assert.equal(typeof win.dataLayer[0]['gtm.start'], 'number');
+    assert.equal(scheduled.length, 1);
+    scheduled.shift()();
+
+    // Subsequent public -> public navigation does not inject a second script or duplicate gtm.js event.
     onNavigate({
         detail: {
             page: {
@@ -403,6 +456,25 @@ test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and 
                 props: {
                     gaMeasurementId: 'G-BS508JY87X',
                     gtmContainerId: 'GTM-MQJ2SB7C',
+                },
+            },
+        },
+    });
+    assert.equal(reloadCount, 1);
+    assert.equal(insertedScripts.length, 1);
+    assert.equal(win.dataLayer.length, 1);
+    assert.equal(scheduled.length, 1);
+    scheduled.shift()();
+
+    // Subsequent public -> protected navigation after dynamic load triggers reload to tear down GTM.
+    onNavigate({
+        detail: {
+            page: {
+                component: 'Dashboard',
+                url: '/jane-doe-s-team/dashboard',
+                props: {
+                    gaMeasurementId: 'G-BS508JY87X',
+                    gtmContainerId: '',
                 },
             },
         },
