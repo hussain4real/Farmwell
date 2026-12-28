@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
     initializeAnalytics,
     normalizeGaMeasurementId,
+    resolveAnalyticsTitle,
     sanitizeAnalyticsLocation,
     sanitizeAnalyticsReferrer,
 } from '../resources/js/lib/analytics.ts';
@@ -17,7 +18,7 @@ test('normalizeGaMeasurementId accepts valid GA4 IDs and rejects invalid values'
     assert.equal(normalizeGaMeasurementId('g-bs508jy87x'), '');
 });
 
-test('sanitizeAnalyticsLocation keeps allowlisted params and redacts PII and tokens', () => {
+test('sanitizeAnalyticsLocation keeps allowlisted params and redacts PII, tokens, and team slugs', () => {
     assert.deepEqual(
         sanitizeAnalyticsLocation(
             '/pricing?utm_source=whatsapp&utm_campaign=launch&plan=pro&email=user@example.com&phone=+2348012345678&token=secret&code=123456&signature=abc&reference=ref_1&trxref=tx_1&search=maize&q=feed&_gl=1*abc#details',
@@ -49,6 +50,14 @@ test('sanitizeAnalyticsLocation keeps allowlisted params and redacts PII and tok
 
     assert.equal(
         sanitizeAnalyticsLocation(
+            '/email/verify/42/abcdef1234567890?expires=9999&signature=sig',
+            'https://app.farmwell.app',
+        ).pagePath,
+        '/email/verify/[redacted]',
+    );
+
+    assert.equal(
+        sanitizeAnalyticsLocation(
             '/invitations/invite-token-12345',
             'https://app.farmwell.app',
         ).pagePath,
@@ -73,14 +82,46 @@ test('sanitizeAnalyticsLocation keeps allowlisted params and redacts PII and tok
 
     assert.equal(
         sanitizeAnalyticsLocation(
-            '/farms/550e8400-e29b-41d4-a716-446655440000/reports/user%40example.com/abcdefghijklmnopqrstuvwxyz123456',
+            '/jane-doe-s-team/dashboard?tab=overview',
             'https://app.farmwell.app',
         ).pagePath,
-        '/farms/[redacted]/reports/[redacted]/[redacted]',
+        '/[team]/dashboard?tab=overview',
+    );
+
+    assert.equal(
+        sanitizeAnalyticsLocation(
+            '/jane-doe-s-team/farms/12',
+            'https://app.farmwell.app',
+        ).pagePath,
+        '/[team]/farms/12',
+    );
+
+    assert.equal(
+        sanitizeAnalyticsLocation(
+            '/settings/teams/jane-doe-s-team',
+            'https://app.farmwell.app',
+        ).pagePath,
+        '/settings/teams/[team]',
+    );
+
+    assert.equal(
+        sanitizeAnalyticsLocation(
+            '/platform/workspaces/jane-doe-s-team/plan',
+            'https://app.farmwell.app',
+        ).pagePath,
+        '/platform/workspaces/[team]/plan',
+    );
+
+    assert.equal(
+        sanitizeAnalyticsLocation(
+            '/jane-doe-s-team/farms/550e8400-e29b-41d4-a716-446655440000/reports/user%40example.com/abcdefghijklmnopqrstuvwxyz123456',
+            'https://app.farmwell.app',
+        ).pagePath,
+        '/[team]/farms/[redacted]/reports/[redacted]/[redacted]',
     );
 });
 
-test('sanitizeAnalyticsReferrer redacts same-origin tokens and trims external referrers to origin', () => {
+test('sanitizeAnalyticsReferrer redacts same-origin tokens and team slugs and trims external referrers to origin', () => {
     assert.equal(sanitizeAnalyticsReferrer('', 'https://app.farmwell.app'), '');
     assert.equal(
         sanitizeAnalyticsReferrer('javascript:alert(1)', 'https://app.farmwell.app'),
@@ -92,6 +133,13 @@ test('sanitizeAnalyticsReferrer redacts same-origin tokens and trims external re
             'https://app.farmwell.app',
         ),
         'https://app.farmwell.app/reset-password/[redacted]',
+    );
+    assert.equal(
+        sanitizeAnalyticsReferrer(
+            'https://app.farmwell.app/jane-doe-s-team/dashboard?tab=overview',
+            'https://app.farmwell.app',
+        ),
+        'https://app.farmwell.app/[team]/dashboard?tab=overview',
     );
     assert.equal(
         sanitizeAnalyticsReferrer(
@@ -109,7 +157,18 @@ test('sanitizeAnalyticsReferrer redacts same-origin tokens and trims external re
     );
 });
 
-test('initializeAnalytics tracks initial and subsequent Inertia navigate events with updated titles', () => {
+test('resolveAnalyticsTitle returns static non-user-derived titles', () => {
+    assert.equal(resolveAnalyticsTitle('Welcome'), 'Farmwell');
+    assert.equal(resolveAnalyticsTitle('Dashboard'), 'Dashboard - Farmwell');
+    assert.equal(resolveAnalyticsTitle('teams/Edit'), 'Team settings - Farmwell');
+    assert.equal(resolveAnalyticsTitle('farms/Show'), 'Farm details - Farmwell');
+    assert.equal(resolveAnalyticsTitle('cycles/Show'), 'Cycle details - Farmwell');
+    assert.equal(resolveAnalyticsTitle('custom/View'), 'custom/View - Farmwell');
+    assert.equal(resolveAnalyticsTitle("Jane Doe's Team"), 'Farmwell');
+    assert.equal(resolveAnalyticsTitle(undefined), 'Farmwell');
+});
+
+test('initializeAnalytics tracks sanitized paths and component-derived titles without reading document.title', () => {
     const handlers = new Map();
     const router = {
         on(event, callback) {
@@ -121,7 +180,7 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
     const win = {
         location: { origin: 'https://app.farmwell.app' },
         document: {
-            title: 'Initial Title',
+            title: "Jane Doe's Team - Farmwell",
             referrer:
                 'https://app.farmwell.app/reset-password/super-secret-token?email=user@example.com',
         },
@@ -140,30 +199,31 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
     onNavigate({
         detail: {
             page: {
-                url: '/?utm_source=homepage&email=ignored@example.com',
+                component: 'teams/Edit',
+                url: '/settings/teams/jane-doe-s-team?utm_source=homepage&email=ignored@example.com',
                 props: { gaMeasurementId: 'G-BS508JY87X' },
             },
         },
     });
-    win.document.title = 'Welcome - Farmwell';
     pending.shift()();
 
-    // Subsequent SPA navigation
+    // Subsequent SPA navigation to team workspace route
     onNavigate({
         detail: {
             page: {
-                url: '/my-farm/dashboard?tab=overview&token=secret',
+                component: 'Dashboard',
+                url: '/jane-doe-s-team/dashboard?tab=overview&token=secret',
                 props: { gaMeasurementId: 'G-BS508JY87X' },
             },
         },
     });
-    win.document.title = 'Dashboard - Farmwell';
     pending.shift()();
 
     // Disabled / invalid IDs and missing gtag safely no-op
     onNavigate({
         detail: {
             page: {
+                component: 'Dashboard',
                 url: '/ignored',
                 props: { gaMeasurementId: '' },
             },
@@ -172,6 +232,7 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
     onNavigate({
         detail: {
             page: {
+                component: 'Dashboard',
                 url: '/ignored',
                 props: { gaMeasurementId: 'UA-99999-1' },
             },
@@ -183,6 +244,7 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
     onNavigate({
         detail: {
             page: {
+                component: 'Dashboard',
                 url: '/no-gtag',
                 props: { gaMeasurementId: 'G-BS508JY87X' },
             },
@@ -194,9 +256,10 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
         [
             'set',
             {
-                page_location: 'https://app.farmwell.app/?utm_source=homepage',
-                page_path: '/?utm_source=homepage',
-                page_title: 'Welcome - Farmwell',
+                page_location:
+                    'https://app.farmwell.app/settings/teams/[team]?utm_source=homepage',
+                page_path: '/settings/teams/[team]?utm_source=homepage',
+                page_title: 'Team settings - Farmwell',
                 page_referrer: 'https://app.farmwell.app/reset-password/[redacted]',
             },
         ],
@@ -204,9 +267,10 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
             'event',
             'page_view',
             {
-                page_location: 'https://app.farmwell.app/?utm_source=homepage',
-                page_path: '/?utm_source=homepage',
-                page_title: 'Welcome - Farmwell',
+                page_location:
+                    'https://app.farmwell.app/settings/teams/[team]?utm_source=homepage',
+                page_path: '/settings/teams/[team]?utm_source=homepage',
+                page_title: 'Team settings - Farmwell',
                 page_referrer: 'https://app.farmwell.app/reset-password/[redacted]',
                 send_to: 'G-BS508JY87X',
             },
@@ -215,10 +279,11 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
             'set',
             {
                 page_location:
-                    'https://app.farmwell.app/my-farm/dashboard?tab=overview',
-                page_path: '/my-farm/dashboard?tab=overview',
+                    'https://app.farmwell.app/[team]/dashboard?tab=overview',
+                page_path: '/[team]/dashboard?tab=overview',
                 page_title: 'Dashboard - Farmwell',
-                page_referrer: 'https://app.farmwell.app/?utm_source=homepage',
+                page_referrer:
+                    'https://app.farmwell.app/settings/teams/[team]?utm_source=homepage',
             },
         ],
         [
@@ -226,10 +291,11 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
             'page_view',
             {
                 page_location:
-                    'https://app.farmwell.app/my-farm/dashboard?tab=overview',
-                page_path: '/my-farm/dashboard?tab=overview',
+                    'https://app.farmwell.app/[team]/dashboard?tab=overview',
+                page_path: '/[team]/dashboard?tab=overview',
                 page_title: 'Dashboard - Farmwell',
-                page_referrer: 'https://app.farmwell.app/?utm_source=homepage',
+                page_referrer:
+                    'https://app.farmwell.app/settings/teams/[team]?utm_source=homepage',
                 send_to: 'G-BS508JY87X',
             },
         ],

@@ -17,14 +17,95 @@ const SAFE_QUERY_PARAMS = new Set([
 const REDACTED_PREFIX_ROUTES = [
     '/reset-password',
     '/verify-email',
+    '/email/verify',
     '/invitations',
     '/team-invitations',
     '/accept-invitation',
 ];
 
+// Mirrors teamSecondSegments in middleware/team_path.go so user-derived
+// default workspace slugs (e.g. /jane-doe-s-team/dashboard) are normalized.
+const TEAM_SECOND_SEGMENTS = new Set([
+    'notifications',
+    'dashboard',
+    'assistant',
+    'onboarding',
+    'farms',
+    'inventory',
+    'health',
+    'field-diary',
+    'farm-tasks',
+    'whatsapp-intakes',
+    'finance',
+    'harvests',
+    'ai-summaries',
+    'investors',
+    'investor-portal',
+    'commodities',
+    'farm-activities',
+    'investor-agreements',
+    'evidence',
+    'investor-evidence',
+    'billing',
+    'sample-farm',
+]);
+
+const ANALYTICS_PAGE_TITLES: Record<string, string> = {
+    Welcome: 'Farmwell',
+    Pricing: 'Pricing - Farmwell',
+    Dashboard: 'Dashboard - Farmwell',
+    Error: 'Error - Farmwell',
+    'ai-summaries/Index': 'AI summaries - Farmwell',
+    'assistant/Index': 'Farmwell Assistant - Farmwell',
+    'auth/ConfirmPassword': 'Confirm password - Farmwell',
+    'auth/ForgotPassword': 'Forgot password - Farmwell',
+    'auth/Login': 'Log in - Farmwell',
+    'auth/PhoneLogin': 'Phone sign-in - Farmwell',
+    'auth/Register': 'Register - Farmwell',
+    'auth/ResetPassword': 'Reset password - Farmwell',
+    'auth/TwoFactorChallenge': 'Two-factor authentication - Farmwell',
+    'auth/VerifyEmail': 'Email verification - Farmwell',
+    'billing/Index': 'Plan & Billing - Farmwell',
+    'cycles/Show': 'Cycle details - Farmwell',
+    'farm-tasks/Index': 'Task Calendar - Farmwell',
+    'farms/Index': 'Farms & Cycles - Farmwell',
+    'farms/Show': 'Farm details - Farmwell',
+    'field-diary/Exports': 'Activity Exports - Farmwell',
+    'field-diary/Index': 'Field Diary - Farmwell',
+    'finance/BudgetExports': 'Budget variance exports - Farmwell',
+    'finance/Budgets': 'Finance / Budgets - Farmwell',
+    'finance/Expenses': 'Finance / Expenses - Farmwell',
+    'finance/ExternalTransfers': 'Finance / External Transfers - Farmwell',
+    'finance/FundingPhases': 'Finance / Funding Phases - Farmwell',
+    'finance/Index': 'Finance - Farmwell',
+    'harvests/Exports': 'Harvest Exports - Farmwell',
+    'harvests/Index': 'Harvests & Sales - Farmwell',
+    'health/Index': 'Health & Vaccines - Farmwell',
+    'inventory/Index': 'Stock & Feed Inventory - Farmwell',
+    'investor-portal/Index': 'Investor Portal - Farmwell',
+    'investor-portal/Portfolio': 'My Investments - Farmwell',
+    'investor-portal/Statements': 'Investor statements - Farmwell',
+    'investors/Approvals': 'Investor Approvals - Farmwell',
+    'investors/Index': 'Investors - Farmwell',
+    'notifications/Index': 'Notifications - Farmwell',
+    'onboarding/Index': 'Onboard Farm - Farmwell',
+    'platform/AiUsage': 'AI Usage & Costs - Farmwell',
+    'platform/Index': 'Platform administration - Farmwell',
+    'settings/Appearance': 'Appearance settings - Farmwell',
+    'settings/Notifications': 'Notification settings - Farmwell',
+    'settings/Profile': 'Profile settings - Farmwell',
+    'settings/Security': 'Security settings - Farmwell',
+    'teams/Edit': 'Team settings - Farmwell',
+    'teams/Index': 'Teams - Farmwell',
+    'whatsapp-intakes/Index': 'WhatsApp Intake - Farmwell',
+};
+
 const UUID_SEGMENT_PATTERN =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPAQUE_TOKEN_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{24,}$/;
+const SAFE_COMPONENT_PATTERN = /^[A-Za-z0-9/_-]+$/;
+
+const FARMWELL_HOSTS = new Set(['farmwell.app', 'app.farmwell.app']);
 
 type GtagFunction = (
     command: 'event' | 'config' | 'js' | 'set',
@@ -32,16 +113,15 @@ type GtagFunction = (
     params?: Record<string, string>,
 ) => void;
 
-const FARMWELL_HOSTS = new Set(['farmwell.app', 'app.farmwell.app']);
-
 type AnalyticsWindow = {
     location: { origin: string };
-    document?: { title?: string; referrer?: string };
+    document?: { referrer?: string };
     gtag?: GtagFunction;
 };
 
 type NavigateEventDetail = {
     page?: {
+        component?: string;
         url?: string;
         props?: {
             gaMeasurementId?: unknown;
@@ -66,6 +146,22 @@ export function normalizeGaMeasurementId(value: unknown): string {
     return GA_MEASUREMENT_ID_PATTERN.test(trimmed) ? trimmed : '';
 }
 
+export function resolveAnalyticsTitle(component: unknown): string {
+    if (typeof component !== 'string') {
+        return 'Farmwell';
+    }
+
+    const mapped = ANALYTICS_PAGE_TITLES[component];
+
+    if (mapped) {
+        return mapped;
+    }
+
+    return SAFE_COMPONENT_PATTERN.test(component)
+        ? `${component} - Farmwell`
+        : 'Farmwell';
+}
+
 function redactPathname(pathname: string): string {
     for (const prefix of REDACTED_PREFIX_ROUTES) {
         if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
@@ -77,10 +173,27 @@ function redactPathname(pathname: string): string {
         }
     }
 
-    return pathname
-        .split('/')
+    const segments = pathname.split('/');
+
+    // Leading slash creates an empty first element: ['', seg0, seg1, seg2, ...]
+    if (
+        segments.length >= 3 &&
+        segments[1] &&
+        TEAM_SECOND_SEGMENTS.has(segments[2])
+    ) {
+        segments[1] = '[team]';
+    } else if (
+        segments.length >= 4 &&
+        ((segments[1] === 'settings' && segments[2] === 'teams') ||
+            (segments[1] === 'platform' && segments[2] === 'workspaces')) &&
+        segments[3]
+    ) {
+        segments[3] = '[team]';
+    }
+
+    return segments
         .map((segment) => {
-            if (!segment) {
+            if (!segment || segment === '[team]') {
                 return segment;
             }
 
@@ -194,7 +307,7 @@ export function trackPageView({
     const pageParams = {
         page_location: pageLocation,
         page_path: pagePath,
-        page_title: title ?? '',
+        page_title: title ?? 'Farmwell',
         page_referrer: pageReferrer,
     };
 
@@ -236,6 +349,8 @@ export function initializeAnalytics(
             return;
         }
 
+        const safeTitle = resolveAnalyticsTitle(page?.component);
+
         schedule(() => {
             const win = getWindow();
 
@@ -251,7 +366,7 @@ export function initializeAnalytics(
                 measurementId: id,
                 url,
                 origin: win.location.origin,
-                title: win.document?.title ?? '',
+                title: safeTitle,
                 referrer,
                 gtag: win.gtag,
             });

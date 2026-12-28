@@ -67,10 +67,12 @@
             gtag('js', new Date());
             var safePath = '/';
             var safeLocation = window.location.origin + '/';
+            var componentName = '{{$.Component}}';
+            var safeTitle = /^[A-Za-z0-9/_-]+$/.test(componentName) ? componentName + ' - Farmwell' : 'Farmwell';
             try {
                 var parsedUrl = new URL(window.location.href);
                 var rawPath = parsedUrl.pathname || '/';
-                var prefixRoutes = ['/reset-password', '/verify-email', '/invitations', '/team-invitations', '/accept-invitation'];
+                var prefixRoutes = ['/reset-password', '/verify-email', '/email/verify', '/invitations', '/team-invitations', '/accept-invitation'];
                 var matchedPrefix = false;
                 for (var i = 0; i < prefixRoutes.length; i++) {
                     var prefix = prefixRoutes[i];
@@ -81,8 +83,20 @@
                     }
                 }
                 if (!matchedPrefix) {
-                    rawPath = rawPath.split('/').map(function(segment) {
-                        if (!segment) return segment;
+                    var teamSecondSegments = { notifications: 1, dashboard: 1, assistant: 1, onboarding: 1, farms: 1, inventory: 1, health: 1, 'field-diary': 1, 'farm-tasks': 1, 'whatsapp-intakes': 1, finance: 1, harvests: 1, 'ai-summaries': 1, investors: 1, 'investor-portal': 1, commodities: 1, 'farm-activities': 1, 'investor-agreements': 1, evidence: 1, 'investor-evidence': 1, billing: 1, 'sample-farm': 1 };
+                    var segments = rawPath.split('/');
+                    if (segments.length >= 3 && segments[1] && teamSecondSegments[segments[2]]) {
+                        segments[1] = '[team]';
+                    } else if (
+                        segments.length >= 4 &&
+                        ((segments[1] === 'settings' && segments[2] === 'teams') ||
+                            (segments[1] === 'platform' && segments[2] === 'workspaces')) &&
+                        segments[3]
+                    ) {
+                        segments[3] = '[team]';
+                    }
+                    rawPath = segments.map(function(segment) {
+                        if (!segment || segment === '[team]') return segment;
                         var decoded = segment;
                         try { decoded = decodeURIComponent(segment); } catch (e) {}
                         if (
@@ -104,7 +118,7 @@
                 safePath = safeQuery ? rawPath + '?' + safeQuery : rawPath;
                 safeLocation = parsedUrl.origin + safePath;
             } catch (e) {}
-            gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: '' });
+            gtag('set', { page_location: safeLocation, page_path: safePath, page_title: safeTitle, page_referrer: '' });
             gtag('config', '{{.}}', { send_page_view: false });
         </script>
         {{end}}
