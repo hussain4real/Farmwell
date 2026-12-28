@@ -129,7 +129,7 @@ func TestGTMRendersOnlyOnUnauthenticatedPublicPagesWhenConfigured(t *testing.T) 
 		"PHONE_PILOT_HOST":    "app.farmwell.test",
 	}))
 
-	for _, path := range []string{"/", "/pricing", "/login", "/login/phone", "/register", "/forgot-password"} {
+	for _, path := range []string{"/", "/pricing"} {
 		res := client.Get(path).AssertOK()
 		res.AssertSee("https://www.googletagmanager.com/gtm.js?id=GTM-MQJ2SB7C").
 			AssertSee("https://www.googletagmanager.com/ns.html?id=GTM-MQJ2SB7C").
@@ -143,12 +143,14 @@ func TestGTMRendersOnlyOnUnauthenticatedPublicPagesWhenConfigured(t *testing.T) 
 			AssertSee("https://www.googletagmanager.com/ns.html?id=GTM-MQJ2SB7C")
 	}
 
-	// Sensitive unauthenticated routes must never load GTM.
-	reset := client.Get("/reset-password/some-token").AssertOK()
-	if strings.Contains(reset.Body, "googletagmanager.com/gtm.js") || strings.Contains(reset.Body, "__FARMWELL_GTM_LOADED__") {
-		t.Fatalf("expected /reset-password not to include GTM script")
+	// Authentication, credential, and sensitive unauthenticated routes must never load GTM.
+	for _, path := range []string{"/login?method=email", "/login/phone", "/register", "/forgot-password", "/reset-password/some-token"} {
+		res := client.Get(path).AssertOK()
+		if strings.Contains(res.Body, "googletagmanager.com/gtm.js") || strings.Contains(res.Body, "__FARMWELL_GTM_LOADED__") {
+			t.Fatalf("expected %s not to include GTM script", path)
+		}
+		res.AssertProp("gtmContainerId", "")
 	}
-	reset.AssertProp("gtmContainerId", "")
 
 	twoFactor := client.WithoutRedirects().Get("/two-factor-challenge")
 	if strings.Contains(twoFactor.Body, "googletagmanager.com/gtm.js") || strings.Contains(twoFactor.Body, "__FARMWELL_GTM_LOADED__") {

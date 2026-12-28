@@ -157,7 +157,7 @@ func isPublicGTMPath(rawPath string) bool {
 	}
 
 	switch trimmed {
-	case "/", "/pricing", "/login", "/login/phone", "/register", "/forgot-password":
+	case "/", "/pricing":
 		return true
 	default:
 		return false
