@@ -32,9 +32,11 @@ type GtagFunction = (
     params?: Record<string, string>,
 ) => void;
 
+const FARMWELL_HOSTS = new Set(['farmwell.app', 'app.farmwell.app']);
+
 type AnalyticsWindow = {
     location: { origin: string };
-    document?: { title?: string };
+    document?: { title?: string; referrer?: string };
     gtag?: GtagFunction;
 };
 
@@ -136,35 +138,68 @@ export function sanitizeAnalyticsLocation(
     };
 }
 
+export function sanitizeAnalyticsReferrer(
+    rawReferrer: string,
+    origin: string,
+): string {
+    const trimmed = rawReferrer.trim();
+
+    if (!trimmed) {
+        return '';
+    }
+
+    let parsed: URL;
+
+    try {
+        parsed = new URL(trimmed, origin);
+    } catch {
+        return '';
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return '';
+    }
+
+    if (parsed.origin === origin || FARMWELL_HOSTS.has(parsed.hostname)) {
+        return sanitizeAnalyticsLocation(parsed.href, origin).pageLocation;
+    }
+
+    return `${parsed.origin}/`;
+}
+
 export function trackPageView({
     measurementId,
     url,
     origin,
     title,
+    referrer,
     gtag,
 }: {
     measurementId: unknown;
     url: string;
     origin: string;
     title?: string;
+    referrer?: string;
     gtag?: GtagFunction;
-}): boolean {
+}): string | null {
     const id = normalizeGaMeasurementId(measurementId);
 
     if (!id || typeof gtag !== 'function') {
-        return false;
+        return null;
     }
 
     const { pageLocation, pagePath } = sanitizeAnalyticsLocation(url, origin);
+    const pageReferrer = sanitizeAnalyticsReferrer(referrer ?? '', origin);
 
     gtag('event', 'page_view', {
         page_location: pageLocation,
         page_path: pagePath,
         page_title: title ?? '',
+        page_referrer: pageReferrer,
         send_to: id,
     });
 
-    return true;
+    return pageLocation;
 }
 
 export function initializeAnalytics(
@@ -185,6 +220,7 @@ export function initializeAnalytics(
         ((callback: () => void) => {
             setTimeout(callback, 0);
         });
+    let lastPageLocation: string | null = null;
 
     router.on('navigate', (event) => {
         const page = event.detail?.page;
@@ -202,13 +238,22 @@ export function initializeAnalytics(
                 return;
             }
 
-            trackPageView({
+            const referrer =
+                lastPageLocation === null
+                    ? (win.document?.referrer ?? '')
+                    : lastPageLocation;
+            const trackedLocation = trackPageView({
                 measurementId: id,
                 url,
                 origin: win.location.origin,
                 title: win.document?.title ?? '',
+                referrer,
                 gtag: win.gtag,
             });
+
+            if (trackedLocation) {
+                lastPageLocation = trackedLocation;
+            }
         });
     });
 }

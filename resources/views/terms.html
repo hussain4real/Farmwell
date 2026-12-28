@@ -159,7 +159,16 @@
             function gtag(){dataLayer.push(arguments);}
             window.gtag = gtag;
             gtag('js', new Date());
-            gtag('config', '{{.GAMeasurementID}}');
+            var safeReferrer = '';
+            try {
+                if (document.referrer) {
+                    var parsedReferrer = new URL(document.referrer);
+                    if (parsedReferrer.protocol === 'http:' || parsedReferrer.protocol === 'https:') {
+                        safeReferrer = parsedReferrer.origin + '/';
+                    }
+                }
+            } catch (e) {}
+            gtag('config', '{{.GAMeasurementID}}', { page_referrer: safeReferrer });
         </script>
         {{end}}
     </head>

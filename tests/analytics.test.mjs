@@ -4,6 +4,7 @@ import {
     initializeAnalytics,
     normalizeGaMeasurementId,
     sanitizeAnalyticsLocation,
+    sanitizeAnalyticsReferrer,
 } from '../resources/js/lib/analytics.ts';
 
 test('normalizeGaMeasurementId accepts valid GA4 IDs and rejects invalid values', () => {
@@ -79,6 +80,35 @@ test('sanitizeAnalyticsLocation keeps allowlisted params and redacts PII and tok
     );
 });
 
+test('sanitizeAnalyticsReferrer redacts same-origin tokens and trims external referrers to origin', () => {
+    assert.equal(sanitizeAnalyticsReferrer('', 'https://app.farmwell.app'), '');
+    assert.equal(
+        sanitizeAnalyticsReferrer('javascript:alert(1)', 'https://app.farmwell.app'),
+        '',
+    );
+    assert.equal(
+        sanitizeAnalyticsReferrer(
+            'https://app.farmwell.app/reset-password/super-secret-token?email=user@example.com',
+            'https://app.farmwell.app',
+        ),
+        'https://app.farmwell.app/reset-password/[redacted]',
+    );
+    assert.equal(
+        sanitizeAnalyticsReferrer(
+            'https://farmwell.app/pricing?utm_source=email&token=secret',
+            'https://app.farmwell.app',
+        ),
+        'https://farmwell.app/pricing?utm_source=email',
+    );
+    assert.equal(
+        sanitizeAnalyticsReferrer(
+            'https://external.example/private/path?token=abc',
+            'https://app.farmwell.app',
+        ),
+        'https://external.example/',
+    );
+});
+
 test('initializeAnalytics tracks initial and subsequent Inertia navigate events with updated titles', () => {
     const handlers = new Map();
     const router = {
@@ -90,7 +120,11 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
     const calls = [];
     const win = {
         location: { origin: 'https://app.farmwell.app' },
-        document: { title: 'Initial Title' },
+        document: {
+            title: 'Initial Title',
+            referrer:
+                'https://app.farmwell.app/reset-password/super-secret-token?email=user@example.com',
+        },
         gtag: (...args) => calls.push(args),
     };
 
@@ -164,6 +198,7 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
                 page_location: 'https://app.farmwell.app/?utm_source=homepage',
                 page_path: '/?utm_source=homepage',
                 page_title: 'Welcome - Farmwell',
+                page_referrer: 'https://app.farmwell.app/reset-password/[redacted]',
                 send_to: 'G-BS508JY87X',
             },
         ],
@@ -175,6 +210,7 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
                     'https://app.farmwell.app/my-farm/dashboard?tab=overview',
                 page_path: '/my-farm/dashboard?tab=overview',
                 page_title: 'Dashboard - Farmwell',
+                page_referrer: 'https://app.farmwell.app/?utm_source=homepage',
                 send_to: 'G-BS508JY87X',
             },
         ],

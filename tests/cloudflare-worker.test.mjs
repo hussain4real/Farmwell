@@ -142,7 +142,10 @@ test('the public homepage injects GA4 scripts and serves /ga-init.js only when G
         gaInit.headers.get('content-type'),
         'application/javascript; charset=utf-8',
     );
-    assert.match(await gaInit.text(), /gtag\('config', 'G-BS508JY87X'\);/);
+    assert.match(
+        await gaInit.text(),
+        /gtag\('config', 'G-BS508JY87X', \{ page_referrer: safeReferrer \}\);/,
+    );
 
     const gaInitHead = homepageWorker.fetch(
         new Request('https://farmwell.app/ga-init.js', { method: 'HEAD' }),
@@ -177,6 +180,24 @@ test('the public homepage injects GA4 scripts and serves /ga-init.js only when G
         invalidEnv,
     );
     assert.equal(invalidInit.status, 404);
+
+    const rehearsalEnv = {
+        GA_MEASUREMENT_ID: 'G-BS508JY87X',
+        REHEARSAL_MODE: 'true',
+    };
+    const rehearsalPage = homepageWorker.fetch(
+        new Request('https://farmwell.app/'),
+        rehearsalEnv,
+    );
+    assert.doesNotMatch(
+        await rehearsalPage.text(),
+        /googletagmanager\.com\/gtag\/js/,
+    );
+    const rehearsalInit = homepageWorker.fetch(
+        new Request('https://farmwell.app/ga-init.js'),
+        rehearsalEnv,
+    );
+    assert.equal(rehearsalInit.status, 404);
 });
 
 test('cloudflare-worker forwards GA_MEASUREMENT_ID except in rehearsal mode and wrangler configs match', async () => {

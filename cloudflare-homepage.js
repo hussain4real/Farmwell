@@ -31,6 +31,10 @@ const CONTENT_SECURITY_POLICY = [
 ].join('; ');
 
 function resolveGaMeasurementId(env) {
+    if (env?.REHEARSAL_MODE === 'true') {
+        return '';
+    }
+
     const value =
         typeof env?.GA_MEASUREMENT_ID === 'string'
             ? env.GA_MEASUREMENT_ID.trim()
@@ -58,7 +62,16 @@ function gaInitScript(measurementId) {
         'function gtag(){window.dataLayer.push(arguments);}',
         'window.gtag = gtag;',
         "gtag('js', new Date());",
-        `gtag('config', '${measurementId}');`,
+        "var safeReferrer = '';",
+        'try {',
+        '    if (document.referrer) {',
+        '        var parsedReferrer = new URL(document.referrer);',
+        "        if (parsedReferrer.protocol === 'http:' || parsedReferrer.protocol === 'https:') {",
+        "            safeReferrer = parsedReferrer.origin + '/';",
+        '        }',
+        '    }',
+        '} catch (e) {}',
+        `gtag('config', '${measurementId}', { page_referrer: safeReferrer });`,
         '',
     ].join('\n');
 }
