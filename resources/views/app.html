@@ -105,7 +105,7 @@
                 safeLocation = parsedUrl.origin + safePath;
             } catch (e) {}
             gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: '' });
-            gtag('config', '{{.}}', { send_page_view: false, page_location: safeLocation, page_path: safePath, page_referrer: '' });
+            gtag('config', '{{.}}', { send_page_view: false });
         </script>
         {{end}}
         {{viteReactRefresh}}

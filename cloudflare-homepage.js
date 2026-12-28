@@ -83,7 +83,7 @@ function gaInitScript(measurementId) {
         '    }',
         '} catch (e) {}',
         "gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer });",
-        `gtag('config', '${measurementId}', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer });`,
+        `gtag('config', '${measurementId}');`,
         '',
     ].join('\n');
 }

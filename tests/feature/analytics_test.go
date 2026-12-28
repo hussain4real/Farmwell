@@ -35,25 +35,27 @@ func TestGA4RendersOnPublicAndAuthenticatedPagesWhenConfigured(t *testing.T) {
 	welcome := client.Get("/").AssertOK().AssertInertia("Welcome")
 	welcome.AssertSee("https://www.googletagmanager.com/gtag/js?id=G-BS508JY87X").
 		AssertSee("gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: '' })").
-		AssertSee("send_page_view: false, page_location: safeLocation, page_path: safePath, page_referrer: ''").
+		AssertSee("gtag('config', 'G-BS508JY87X', { send_page_view: false })").
 		AssertProp("gaMeasurementId", "G-BS508JY87X")
 
 	pricing := client.Get("/pricing").AssertOK().AssertInertia("Pricing")
 	pricing.AssertSee("https://www.googletagmanager.com/gtag/js?id=G-BS508JY87X").
-		AssertSee("send_page_view: false, page_location: safeLocation, page_path: safePath, page_referrer: ''").
+		AssertSee("gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: '' })").
+		AssertSee("gtag('config', 'G-BS508JY87X', { send_page_view: false })").
 		AssertProp("gaMeasurementId", "G-BS508JY87X")
 
 	for _, path := range []string{"/privacy", "/terms"} {
 		client.Get(path).AssertOK().
 			AssertSee("https://www.googletagmanager.com/gtag/js?id=G-BS508JY87X").
 			AssertSee("gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer })").
-			AssertSee("gtag('config', 'G-BS508JY87X', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer })")
+			AssertSee("gtag('config', 'G-BS508JY87X')")
 	}
 
 	user := client.Create(factories.User)
 	profile := client.ActingAs(&user).Get("/settings/profile").AssertOK()
 	profile.AssertSee("https://www.googletagmanager.com/gtag/js?id=G-BS508JY87X").
-		AssertSee("send_page_view: false, page_location: safeLocation, page_path: safePath, page_referrer: ''").
+		AssertSee("gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: '' })").
+		AssertSee("gtag('config', 'G-BS508JY87X', { send_page_view: false })").
 		AssertProp("gaMeasurementId", "G-BS508JY87X")
 }
 
