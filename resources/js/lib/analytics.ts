@@ -1,4 +1,5 @@
 export const GA_MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{4,32}$/;
+export const GTM_CONTAINER_ID_PATTERN = /^GTM-[A-Z0-9]{4,32}$/;
 
 const SAFE_QUERY_PARAMS = new Set([
     'utm_source',
@@ -114,9 +115,10 @@ type GtagFunction = (
 ) => void;
 
 type AnalyticsWindow = {
-    location: { origin: string };
+    location: { origin: string; reload?: () => void };
     document?: { referrer?: string };
     gtag?: GtagFunction;
+    __FARMWELL_GTM_LOADED__?: boolean;
 };
 
 type NavigateEventDetail = {
@@ -125,6 +127,7 @@ type NavigateEventDetail = {
         url?: string;
         props?: {
             gaMeasurementId?: unknown;
+            gtmContainerId?: unknown;
         };
     };
 };
@@ -144,6 +147,16 @@ export function normalizeGaMeasurementId(value: unknown): string {
     const trimmed = value.trim();
 
     return GA_MEASUREMENT_ID_PATTERN.test(trimmed) ? trimmed : '';
+}
+
+export function normalizeGtmContainerId(value: unknown): string {
+    if (typeof value !== 'string') {
+        return '';
+    }
+
+    const trimmed = value.trim();
+
+    return GTM_CONTAINER_ID_PATTERN.test(trimmed) ? trimmed : '';
 }
 
 export function resolveAnalyticsTitle(component: unknown): string {
@@ -342,6 +355,16 @@ export function initializeAnalytics(
 
     router.on('navigate', (event) => {
         const page = event.detail?.page;
+        const winNow = getWindow();
+        const gtmId = normalizeGtmContainerId(page?.props?.gtmContainerId);
+        const gtmLoaded = Boolean(winNow?.__FARMWELL_GTM_LOADED__);
+
+        if ((gtmLoaded && !gtmId) || (!gtmLoaded && gtmId)) {
+            winNow?.location.reload?.();
+
+            return;
+        }
+
         const id = normalizeGaMeasurementId(page?.props?.gaMeasurementId);
         const url = page?.url;
 

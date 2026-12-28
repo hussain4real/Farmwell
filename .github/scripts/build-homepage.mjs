@@ -33,7 +33,10 @@ function extractClasses(html) {
 
 function renderTemplateHtml(template) {
     return template
-        .replace(/\s*\{\{if \.GAMeasurementID\}\}[\s\S]*?\{\{end\}\}/g, '')
+        .replace(
+            /\s*\{\{if \.(?:GAMeasurementID|GTMContainerID)\}\}[\s\S]*?\{\{end\}\}/g,
+            '',
+        )
         .replaceAll('{{.AppName}}', 'Farmwell')
         .replaceAll('{{.Locale}}', 'en');
 }

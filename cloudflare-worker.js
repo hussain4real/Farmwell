@@ -101,6 +101,7 @@ function containerEnvironment(env) {
         ...(env.MARKETING_SUPPORT_EMAIL ? { MARKETING_SUPPORT_EMAIL: env.MARKETING_SUPPORT_EMAIL } : {}),
         ...(env.MARKETING_WHATSAPP_URL ? { MARKETING_WHATSAPP_URL: env.MARKETING_WHATSAPP_URL } : {}),
         GA_MEASUREMENT_ID: env.REHEARSAL_MODE === 'true' ? '' : env.GA_MEASUREMENT_ID ?? '',
+        GTM_CONTAINER_ID: env.REHEARSAL_MODE === 'true' ? '' : env.GTM_CONTAINER_ID ?? '',
         LOG_CHANNEL: 'stderr',
     };
 }

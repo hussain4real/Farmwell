@@ -10,15 +10,27 @@ import (
 	"go.laravel.com/config"
 )
 
-var gaMeasurementIDPattern = regexp.MustCompile(`^G-[A-Z0-9]{4,32}$`)
+var (
+	gaMeasurementIDPattern = regexp.MustCompile(`^G-[A-Z0-9]{4,32}$`)
+	gtmContainerIDPattern  = regexp.MustCompile(`^GTM-[A-Z0-9]{4,32}$`)
+)
 
 type AnalyticsConfig struct {
 	GAMeasurementID string
+	GTMContainerID  string
 }
 
 func NormalizeGAMeasurementID(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if !gaMeasurementIDPattern.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func NormalizeGTMContainerID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !gtmContainerIDPattern.MatchString(trimmed) {
 		return ""
 	}
 	return trimmed
@@ -156,8 +168,10 @@ func New(env *config.Env, app *laravel.App) Services {
 	}
 
 	gaMeasurementID := ""
+	gtmContainerID := ""
 	if !env.Bool("REHEARSAL_MODE", false) {
 		gaMeasurementID = NormalizeGAMeasurementID(env.String("GA_MEASUREMENT_ID"))
+		gtmContainerID = NormalizeGTMContainerID(env.String("GTM_CONTAINER_ID"))
 	}
 
 	return Services{
@@ -167,7 +181,10 @@ func New(env *config.Env, app *laravel.App) Services {
 		WhatsAppConfig: whatsappCfg,
 		AIConfig:       aiCfg,
 		Billing:        billingCfg,
-		Analytics:      AnalyticsConfig{GAMeasurementID: gaMeasurementID},
+		Analytics: AnalyticsConfig{
+			GAMeasurementID: gaMeasurementID,
+			GTMContainerID:  gtmContainerID,
+		},
 		Infobip:        NewInfobipClient(infobipCfg, phoneLogin),
 		KudiSMS:        NewKudiSMSClient(kudiCfg),
 		WhatsApp:       NewWhatsappCloudClient(whatsappCfg),
