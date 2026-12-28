@@ -1,7 +1,8 @@
-import { Form, Head, router, setLayoutProps } from '@inertiajs/react';
-import { ChevronDown, Mail, Plus, X } from 'lucide-react';
+import { Form, Head, Link, router, setLayoutProps } from '@inertiajs/react';
+import { ArrowRight, ChevronDown, Mail, Plus, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import { UpgradePromptCard } from '@/components/billing/UpgradePromptCard';
 import { Heading } from '@/components/common/Heading';
 import { InputError } from '@/components/common/InputError';
 import { CancelInvitationModal } from '@/components/teams/CancelInvitationModal';
@@ -221,7 +222,7 @@ export default function TeamsEdit({
 
             {plan && (
                 <div
-                    className="space-y-2 rounded-xl border p-5"
+                    className="space-y-3 rounded-xl border p-5"
                     data-test="workspace-plan-card"
                 >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -236,12 +237,26 @@ export default function TeamsEdit({
                                 {plan.label}
                             </Badge>
                         </div>
-                        {plan.maxMembers !== null && (
-                            <span className="text-xs text-muted-foreground">
-                                {usedSeatCount ?? members.length} of{' '}
-                                {plan.maxMembers} member seats used
-                            </span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-3">
+                            {plan.maxMembers !== null && (
+                                <span className="text-xs text-muted-foreground">
+                                    {usedSeatCount ?? members.length} of{' '}
+                                    {plan.maxMembers} member seats used
+                                </span>
+                            )}
+                            {permissions.canManageSettings && (
+                                <Link
+                                    href={routes.billing.show(team.slug)}
+                                    className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                                >
+                                    Manage plan &amp; billing
+                                    <ArrowRight
+                                        className="size-3.5"
+                                        aria-hidden="true"
+                                    />
+                                </Link>
+                            )}
+                        </div>
                     </div>
                     <p className="text-sm text-muted-foreground">
                         {plan.description}
@@ -274,7 +289,13 @@ export default function TeamsEdit({
                             </p>
                             {plan && !plan.allowsInvestorMode && (
                                 <p className="text-xs text-muted-foreground">
-                                    Requires Investor / Pilot plan.
+                                    Requires Investor / Pilot plan.{' '}
+                                    <Link
+                                        href={routes.billing.show(team.slug)}
+                                        className="font-medium text-primary underline underline-offset-4"
+                                    >
+                                        View plans &amp; billing
+                                    </Link>
                                 </p>
                             )}
                         </div>
@@ -366,10 +387,12 @@ export default function TeamsEdit({
                 </div>
 
                 {!canAddMember && plan?.maxMembers !== null && (
-                    <p className="text-xs text-muted-foreground">
-                        Member seat limit reached ({plan?.maxMembers} seats).
-                        Upgrade your workspace plan to invite more members.
-                    </p>
+                    <UpgradePromptCard
+                        title={`Member seat limit reached (${plan?.maxMembers} seats)`}
+                        description="Upgrade your workspace plan to invite more farm supervisors, managers, and collaborators."
+                        requiredPlan={plan?.key === 'pro' ? 'investor' : 'pro'}
+                        teamSlug={team.slug}
+                    />
                 )}
 
                 <TooltipProvider>

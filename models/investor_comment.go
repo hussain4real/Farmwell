@@ -14,15 +14,15 @@ type InvestorCommentSubject interface {
 type InvestorComment struct {
 	model.Model
 
-	ID                  int64                  `json:"id"`
-	TeamID              int64                  `json:"team_id"`
-	InvestorAgreementID int64                  `json:"investor_agreement_id"`
-	AuthorID            int64                  `json:"author_id"`
-	SubjectType         *string                `json:"subject_type"`
-	SubjectID           *int64                 `json:"subject_id"`
-	Body                string                 `json:"body"`
-	CreatedAt           time.Time              `json:"created_at"`
-	UpdatedAt           time.Time              `json:"updated_at"`
+	ID                  int64     `json:"id"`
+	TeamID              int64     `json:"team_id"`
+	InvestorAgreementID int64     `json:"investor_agreement_id"`
+	AuthorID            int64     `json:"author_id"`
+	SubjectType         *string   `json:"subject_type"`
+	SubjectID           *int64    `json:"subject_id"`
+	Body                string    `json:"body"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 
 	Team              *Team                  `json:"team,omitzero" model:"belongs_to"`
 	InvestorAgreement *InvestorAgreement     `json:"investor_agreement,omitzero" model:"belongs_to"`

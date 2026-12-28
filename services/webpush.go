@@ -102,6 +102,12 @@ func NotificationTitle(kind string) string {
 		return "Farm task reminder"
 	case "operations.digest":
 		return "Daily farm digest"
+	case "billing.trial_reminder":
+		return "Your Farmwell free trial is ending soon"
+	case "billing.trial_expired":
+		return "Your Farmwell free trial has ended"
+	case "billing.past_due":
+		return "Action needed: Farmwell subscription payment failed"
 	default:
 		return "Farmwell notification"
 	}

@@ -878,6 +878,27 @@ func UpdateWorkspacePlan(r *web.Request) *web.Response {
 			return err
 		}
 
+		sub, subErr := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("team_id", lockedTeam.ID).
+			First(ctx)
+		if subErr != nil && !isNotFound(subErr) {
+			return subErr
+		}
+		if subErr == nil && (sub.PaystackSubscriptionCode == nil || strings.TrimSpace(*sub.PaystackSubscriptionCode) == "") {
+			nextStatus := enums.SubscriptionStatusActive
+			if newPlan == enums.WorkspacePlanStarter {
+				nextStatus = enums.SubscriptionStatusCanceled
+			}
+			if err := model.Update(ctx, &sub, db.Values{
+				"plan":          newPlan.String(),
+				"status":        nextStatus.String(),
+				"trial_ends_at": nil,
+			}); err != nil {
+				return err
+			}
+		}
+
 		subjectType, subjectID := audit.SubjectRef("team", lockedTeam.ID)
 		_, err = audit.Record(ctx, audit.Input{
 			TeamID:      &lockedTeam.ID,

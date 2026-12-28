@@ -65,6 +65,7 @@ void createInertiaApp({
     layout: (name) => {
         switch (true) {
             case name === 'Welcome':
+            case name === 'Pricing':
             case name === 'Error':
                 return MinimalLayout;
             case name.startsWith('auth/'):

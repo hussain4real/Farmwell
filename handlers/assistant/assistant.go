@@ -25,6 +25,7 @@ import (
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
+	"app/actions/teams"
 	"app/agents"
 	"app/classifiers"
 	"app/middleware"
@@ -38,7 +39,7 @@ func Index(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -269,7 +270,7 @@ func Conversations(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -303,7 +304,7 @@ func Update(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -604,7 +605,7 @@ func Attachment(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -678,7 +679,7 @@ func Suggestions(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -746,6 +747,14 @@ func Suggestions(r *web.Request) *web.Response {
 		}
 	}
 
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		return web.JSON(map[string]any{"suggestions": []string{}})
+	}
+
 	var lines []string
 	for i := len(recent) - 1; i >= 0; i-- {
 		item := recent[i]
@@ -802,7 +811,7 @@ func ResolveApprovals(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -814,6 +823,20 @@ func ResolveApprovals(r *web.Request) *web.Response {
 			return web.Abort(http.StatusNotFound)
 		}
 		return web.Fail(err)
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		pending, err := PendingApprovalsFor(r, conversationID, owner)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if len(pending) == 0 {
+			return web.Abort(http.StatusForbidden)
+		}
 	}
 
 	var body struct {
@@ -882,7 +905,7 @@ func Destroy(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}

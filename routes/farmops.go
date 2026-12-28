@@ -25,6 +25,9 @@ func RegisterFarmOps(route *routing.Router, _ *config.Config) {
 			route.Get("/onboarding", farmops.OnboardingIndex).Name("onboarding.index")
 			route.Post("/onboarding", farmops.OnboardingStore).Name("onboarding.store")
 
+			route.Post("/sample-farm", farmops.SampleFarmStore).Name("sample-farm.store")
+			route.Delete("/sample-farm", farmops.SampleFarmDestroy).Name("sample-farm.destroy")
+
 			route.Get("/farms", farmops.FarmsIndex).Name("farms.index")
 			route.Post("/farms", farmops.FarmStore).Name("farms.store")
 			route.Get("/farms/{farm}", farmops.FarmShow).

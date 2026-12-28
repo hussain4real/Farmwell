@@ -82,6 +82,24 @@ function containerEnvironment(env) {
         ...(env.WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE_LANGUAGE
             ? { WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE_LANGUAGE: env.WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE_LANGUAGE }
             : {}),
+        PAYSTACK_SECRET_KEY: env.REHEARSAL_MODE === 'true' ? '' : env.PAYSTACK_SECRET_KEY ?? '',
+        PAYSTACK_PUBLIC_KEY: env.REHEARSAL_MODE === 'true' ? '' : env.PAYSTACK_PUBLIC_KEY ?? '',
+        PAYSTACK_WEBHOOK_SECRET: env.REHEARSAL_MODE === 'true' ? '' : env.PAYSTACK_WEBHOOK_SECRET ?? '',
+        PAYSTACK_PLAN_PRO_MONTHLY: env.PAYSTACK_PLAN_PRO_MONTHLY ?? '',
+        PAYSTACK_PLAN_PRO_ANNUAL: env.PAYSTACK_PLAN_PRO_ANNUAL ?? '',
+        PAYSTACK_PLAN_INVESTOR_MONTHLY: env.PAYSTACK_PLAN_INVESTOR_MONTHLY ?? '',
+        PAYSTACK_PLAN_INVESTOR_ANNUAL: env.PAYSTACK_PLAN_INVESTOR_ANNUAL ?? '',
+        ...(env.PAYSTACK_BASE_URL ? { PAYSTACK_BASE_URL: env.PAYSTACK_BASE_URL } : {}),
+        ...(env.BILLING_TRIAL_DAYS ? { BILLING_TRIAL_DAYS: env.BILLING_TRIAL_DAYS } : {}),
+        ...(env.BILLING_STARTER_AI_MONTHLY_LIMIT ? { BILLING_STARTER_AI_MONTHLY_LIMIT: env.BILLING_STARTER_AI_MONTHLY_LIMIT } : {}),
+        ...(env.BILLING_PRO_MONTHLY_NGN ? { BILLING_PRO_MONTHLY_NGN: env.BILLING_PRO_MONTHLY_NGN } : {}),
+        ...(env.BILLING_PRO_ANNUAL_NGN ? { BILLING_PRO_ANNUAL_NGN: env.BILLING_PRO_ANNUAL_NGN } : {}),
+        ...(env.BILLING_PRO_USD_DISPLAY ? { BILLING_PRO_USD_DISPLAY: env.BILLING_PRO_USD_DISPLAY } : {}),
+        ...(env.BILLING_INVESTOR_MONTHLY_NGN ? { BILLING_INVESTOR_MONTHLY_NGN: env.BILLING_INVESTOR_MONTHLY_NGN } : {}),
+        ...(env.BILLING_INVESTOR_ANNUAL_NGN ? { BILLING_INVESTOR_ANNUAL_NGN: env.BILLING_INVESTOR_ANNUAL_NGN } : {}),
+        ...(env.BILLING_INVESTOR_USD_DISPLAY ? { BILLING_INVESTOR_USD_DISPLAY: env.BILLING_INVESTOR_USD_DISPLAY } : {}),
+        ...(env.MARKETING_SUPPORT_EMAIL ? { MARKETING_SUPPORT_EMAIL: env.MARKETING_SUPPORT_EMAIL } : {}),
+        ...(env.MARKETING_WHATSAPP_URL ? { MARKETING_WHATSAPP_URL: env.MARKETING_WHATSAPP_URL } : {}),
         LOG_CHANNEL: 'stderr',
     };
 }
@@ -394,8 +412,9 @@ export class FarmwellQueue extends DurableObject {
                 const command = [
                     'set -e',
                     'exec 2>/proc/1/fd/2',
-                    'if [ "$2" = 7 ] && [ "$(date -u +%H:%M)" != 07:00 ]; then /var/www/html/farmwell farmwell:send-daily-reminders --no-interaction >&2; fi',
+                    'if [ "$2" = 7 ] && [ "$(date -u +%H:%M)" != 07:00 ]; then /var/www/html/farmwell farmwell:send-daily-reminders --no-interaction >&2; /var/www/html/farmwell farmwell:reconcile-subscriptions --no-interaction >&2; fi',
                     'if [ "$2" = 2 ] && [ "$(date -u +%H:%M)" != 02:00 ]; then /var/www/html/farmwell ai:sync-model-prices --no-interaction >&2; fi',
+                    'if [ -n "$2" ] && [ "$2" != 7 ] && [ "$(date -u +%M)" != 00 ]; then /var/www/html/farmwell farmwell:retry-billing-cleanups --no-interaction >&2; fi',
                     '/var/www/html/farmwell schedule:run --no-interaction >&2',
                     '/var/www/html/farmwell queue:work database "$1" --max-time=300 --no-interaction >&2',
                     'exec /var/www/html/farmwell ops:next-queue-wake --no-interaction',
