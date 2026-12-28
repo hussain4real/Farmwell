@@ -418,13 +418,13 @@ test('initializeAnalytics loads GTM in-place on public entry and reloads only on
     assert.equal(scheduled.length, 1);
     scheduled.shift()();
 
-    // Non-GTM -> public (e.g. password reset redirecting to /login?method=email or logout -> /)
+    // Non-GTM -> public (e.g. logout or auth page navigating to /pricing)
     // loads GTM in-place without reloading so flash messages stay intact, and tracks GA4.
     onNavigate({
         detail: {
             page: {
-                component: 'auth/Login',
-                url: '/login?method=email',
+                component: 'Pricing',
+                url: '/pricing',
                 props: {
                     gaMeasurementId: 'G-BS508JY87X',
                     gtmContainerId: 'GTM-MQJ2SB7C',
