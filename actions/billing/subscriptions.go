@@ -43,6 +43,9 @@ var (
 	ErrNoManageLink = errors.New("no Paystack-managed subscription is linked to this workspace")
 	// ErrCancellationCredentialsMissing indicates a Paystack-managed subscription lacks remote disable credentials.
 	ErrCancellationCredentialsMissing = errors.New("cannot disable Paystack auto-renewal because subscription cancellation credentials are not synced yet; use Manage payment method or try again shortly")
+	// ErrManagedSubscriptionPlanOverride indicates a workspace plan cannot be manually overridden
+	// while Paystack recurring billing is active, syncing, or still within a prepaid period.
+	ErrManagedSubscriptionPlanOverride = errors.New("cannot change workspace plan while Paystack billing is active or syncing; cancel recurring billing first")
 )
 
 // CheckoutResult returns the Paystack hosted checkout redirect details.
@@ -502,16 +505,39 @@ func ProcessPaystackWebhook(ctx context.Context, rawBody []byte) (bool, error) {
 	return false, nil
 }
 
-func hasPaystackBillingMetadata(sub models.WorkspaceSubscription) bool {
+// HasPaystackBillingMetadata reports whether a subscription carries any Paystack linkage metadata.
+func HasPaystackBillingMetadata(sub models.WorkspaceSubscription) bool {
 	return (sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "") ||
 		(sub.PaystackCustomerCode != nil && strings.TrimSpace(*sub.PaystackCustomerCode) != "") ||
-		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "")
+		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "") ||
+		(sub.PaystackAuthorizationCode != nil && strings.TrimSpace(*sub.PaystackAuthorizationCode) != "")
+}
+
+// SubscriptionBlocksPlanOverride reports whether a workspace subscription still has active,
+// syncing, or uncanceled remote Paystack billing that prevents a manual platform plan override.
+func SubscriptionBlocksPlanOverride(sub models.WorkspaceSubscription, now time.Time) bool {
+	if !HasPaystackBillingMetadata(sub) {
+		return false
+	}
+	nowUTC := now.UTC()
+	switch enums.SubscriptionStatus(sub.Status) {
+	case enums.SubscriptionStatusActive, enums.SubscriptionStatusPastDue, enums.SubscriptionStatusTrialing:
+		return true
+	case enums.SubscriptionStatusExpired:
+		return sub.CanceledAt == nil
+	case enums.SubscriptionStatusNonRenewing:
+		return sub.CanceledAt == nil || (sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.UTC().After(nowUTC))
+	case enums.SubscriptionStatusCanceled:
+		return false
+	default:
+		return true
+	}
 }
 
 func isLocallyExpiredRemoteSubscription(sub models.WorkspaceSubscription) bool {
 	return enums.SubscriptionStatus(sub.Status) == enums.SubscriptionStatusExpired &&
 		sub.CanceledAt == nil &&
-		hasPaystackBillingMetadata(sub)
+		HasPaystackBillingMetadata(sub)
 }
 
 func isCancelableSubscription(sub models.WorkspaceSubscription) bool {
@@ -556,7 +582,7 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 	if sub.PaystackEmailToken != nil {
 		priorEmailToken = strings.TrimSpace(*sub.PaystackEmailToken)
 	}
-	hasPaystackBilling := hasPaystackBillingMetadata(sub)
+	hasPaystackBilling := HasPaystackBillingMetadata(sub)
 	requiresRemoteDisable := priorSubCode != "" ||
 		((status == enums.SubscriptionStatusActive ||
 			status == enums.SubscriptionStatusPastDue ||
