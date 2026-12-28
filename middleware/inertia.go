@@ -13,6 +13,7 @@ import (
 	"app/enums"
 	"app/models"
 	"app/policies"
+	"app/services"
 	"app/support"
 )
 
@@ -122,8 +123,14 @@ func ShareInertia(r *web.Request) (inertia.Props, error) {
 		teams = list
 	}
 
+	gaMeasurementID := ""
+	if svc := services.From(ctx); svc != nil {
+		gaMeasurementID = svc.Analytics.GAMeasurementID
+	}
+
 	return inertia.Props{
 		"name":                   config.From(r).App.Name,
+		"gaMeasurementId":        gaMeasurementID,
 		"status":                 status,
 		"auth.user":              user,
 		"canManagePlatform":      policies.IsSuperAdmin(user),

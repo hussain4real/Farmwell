@@ -7,6 +7,7 @@ import { initializeTheme } from '@/hooks/useAppearance';
 import { AppLayout } from '@/layouts/AppLayout';
 import { AuthLayout } from '@/layouts/AuthLayout';
 import { SettingsLayout } from '@/layouts/SettingsLayout';
+import { initializeAnalytics } from '@/lib/analytics';
 import { initializeInstallPrompt } from '@/lib/installApp';
 
 const configuredAppName = import.meta.env.VITE_APP_NAME;
@@ -45,6 +46,8 @@ scheduleIdleWork(() => {
         initializeAppUpdates();
     });
 });
+
+initializeAnalytics(router);
 
 router.on('flash', (event) => {
     const flash = (event as CustomEvent).detail?.flash;

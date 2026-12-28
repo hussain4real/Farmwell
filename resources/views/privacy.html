@@ -132,6 +132,16 @@
                 }
             }
         </style>
+        {{if .GAMeasurementID}}
+        <script async src="https://www.googletagmanager.com/gtag/js?id={{.GAMeasurementID}}"></script>
+        <script>
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            window.gtag = gtag;
+            gtag('js', new Date());
+            gtag('config', '{{.GAMeasurementID}}');
+        </script>
+        {{end}}
     </head>
     <body>
         <header>
