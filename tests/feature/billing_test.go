@@ -7059,6 +7059,149 @@ func TestBillingLatePaymentAfterWorkspaceDeletionQueuesCleanupWhenSubscriptionCr
 	if subCount, err := db.Table("workspace_subscriptions").Where("team_id", "=", teamF.ID).Count(client.Context()); err != nil || subCount != 0 {
 		t.Fatalf("expected 0 workspace_subscriptions for deleted teamF, got count=%d err=%v", subCount, err)
 	}
+
+	// Sub-case G: Pending active checkout for a brand-new workspace sharing customer email and plan
+	// must protect its early subscription.create event from a deleted workspace's pending cleanup.
+	ownerG1 := client.Create(factories.User)
+	teamG1, _ := billingSeedWorkspace(t, client, "Deleted Shared G1", "deleted-shared-g1", enums.WorkspacePlanStarter, ownerG1)
+	emailG := "shared-g@farmwell.test"
+	billingInertiaClient(client.ActingAs(&ownerG1)).
+		Post(middleware.TeamPath(teamG1.Slug, "billing/checkout"), url.Values{
+			"plan":     {"pro"},
+			"interval": {"monthly"},
+			"email":    {emailG},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	refG1 := lastInitRef
+	mu.Unlock()
+
+	if err := teamactions.DeleteTeam(client.Context(), &ownerG1, &teamG1); err != nil {
+		t.Fatalf("delete teamG1: %v", err)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 920014,
+			"reference": "%s",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_shared_g", "email": "%s"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, refG1, now.Format(time.RFC3339), emailG, teamG1.ID)))
+
+	txG1, err := model.Query[models.BillingTransaction]().WhereEq("reference", refG1).First(client.Context())
+	if err != nil || txG1.Metadata == nil || txG1.Metadata.V["deleted_workspace_cleanup_pending"] != true {
+		t.Fatalf("expected txG1 deleted_workspace_cleanup_pending=true, got %+v err=%v", txG1, err)
+	}
+
+	ownerG2 := client.Create(factories.User)
+	teamG2, _ := billingSeedWorkspace(t, client, "Active Pending G2", "active-pending-g2", enums.WorkspacePlanStarter, ownerG2)
+	billingInertiaClient(client.ActingAs(&ownerG2)).
+		Post(middleware.TeamPath(teamG2.Slug, "billing/checkout"), url.Values{
+			"plan":     {"pro"},
+			"interval": {"monthly"},
+			"email":    {emailG},
+		}).AssertStatus(http.StatusConflict)
+	mu.Lock()
+	refG2 := lastInitRef
+	mu.Unlock()
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_active_g2",
+			"email_token": "tok_active_g2",
+			"customer": {"customer_code": "CUS_shared_g", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, emailG)))
+
+	evG2, err := model.Query[models.BillingWebhookEvent]().
+		WhereEq("event_type", "subscription.create").
+		OrderByDesc("id").
+		First(client.Context())
+	if err != nil || evG2.ProcessedAt != nil {
+		t.Fatalf("expected early subscription.create G2 preserved with processed_at=nil, got %+v err=%v", evG2, err)
+	}
+	if cleanupCount, err := db.Table("billing_subscription_cleanups").Where("paystack_subscription_code", "=", "SUB_active_g2").Count(client.Context()); err != nil || cleanupCount != 0 {
+		t.Fatalf("expected 0 cleanups for SUB_active_g2 while G2 checkout pending, got count=%d err=%v", cleanupCount, err)
+	}
+	if hasDisabled("SUB_active_g2:tok_active_g2") {
+		t.Fatalf("expected SUB_active_g2 NOT disabled while G2 checkout pending, calls=%v", disabledCalls)
+	}
+	txG1Mid, err := model.Query[models.BillingTransaction]().WhereEq("id", txG1.ID).First(client.Context())
+	if err != nil || txG1Mid.Metadata == nil || txG1Mid.Metadata.V["deleted_workspace_cleanup_pending"] != true {
+		t.Fatalf("expected txG1 to remain deleted_workspace_cleanup_pending=true, got %+v err=%v", txG1Mid, err)
+	}
+
+	if _, err := billingactions.ReconcileSubscriptions(client.Context()); err != nil {
+		t.Fatalf("ReconcileSubscriptions while G2 pending: %v", err)
+	}
+	evG2Mid, err := model.Query[models.BillingWebhookEvent]().WhereEq("id", evG2.ID).First(client.Context())
+	if err != nil || evG2Mid.ProcessedAt != nil {
+		t.Fatalf("expected event G2 still preserved after ReconcileSubscriptions while G2 pending, got %+v err=%v", evG2Mid, err)
+	}
+	if cleanupCount, err := db.Table("billing_subscription_cleanups").Where("paystack_subscription_code", "=", "SUB_active_g2").Count(client.Context()); err != nil || cleanupCount != 0 {
+		t.Fatalf("expected 0 cleanups for SUB_active_g2 after ReconcileSubscriptions, got count=%d err=%v", cleanupCount, err)
+	}
+	if hasDisabled("SUB_active_g2:tok_active_g2") {
+		t.Fatalf("expected SUB_active_g2 NOT disabled after ReconcileSubscriptions, calls=%v", disabledCalls)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "charge.success",
+		"data": {
+			"id": 920015,
+			"reference": "%s",
+			"amount": 1500000,
+			"currency": "NGN",
+			"paid_at": "%s",
+			"plan": "PLN_pro_monthly",
+			"customer": {"customer_code": "CUS_shared_g", "email": "%s"},
+			"subscription": {"subscription_code": "SUB_active_g2", "email_token": "tok_active_g2"},
+			"metadata": {"team_id": %d, "plan": "pro", "billing_interval": "monthly"}
+		}
+	}`, refG2, now.Format(time.RFC3339), emailG, teamG2.ID)))
+
+	subG2After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamG2.ID).First(client.Context())
+	if err != nil || subG2After.Status != enums.SubscriptionStatusActive.String() ||
+		subG2After.PaystackSubscriptionCode == nil || *subG2After.PaystackSubscriptionCode != "SUB_active_g2" ||
+		subG2After.PaystackEmailToken == nil || *subG2After.PaystackEmailToken != "tok_active_g2" {
+		t.Fatalf("expected active teamG2 linked to SUB_active_g2/tok_active_g2, got %+v err=%v", subG2After, err)
+	}
+	evG2After, err := model.Query[models.BillingWebhookEvent]().WhereEq("id", evG2.ID).First(client.Context())
+	if err != nil || evG2After.ProcessedAt == nil {
+		t.Fatalf("expected preserved event G2 marked processed after teamG2 charge.success, got %+v err=%v", evG2After, err)
+	}
+	if cleanupCount, err := db.Table("billing_subscription_cleanups").Where("paystack_subscription_code", "=", "SUB_active_g2").Count(client.Context()); err != nil || cleanupCount != 0 {
+		t.Fatalf("expected 0 cleanups for SUB_active_g2 after activation, got count=%d err=%v", cleanupCount, err)
+	}
+	if hasDisabled("SUB_active_g2:tok_active_g2") {
+		t.Fatalf("expected SUB_active_g2 NOT disabled after activation, calls=%v", disabledCalls)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_del_g1",
+			"email_token": "tok_del_g1",
+			"customer": {"customer_code": "CUS_shared_g", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, emailG)))
+
+	cleanupG1, err := model.Query[models.BillingSubscriptionCleanup]().WhereEq("paystack_subscription_code", "SUB_del_g1").First(client.Context())
+	if err != nil || cleanupG1.CompletedAt == nil || !hasDisabled("SUB_del_g1:tok_del_g1") {
+		t.Fatalf("expected completed cleanup and disable for SUB_del_g1, got %+v err=%v calls=%v", cleanupG1, err, disabledCalls)
+	}
+	txG1After, err := model.Query[models.BillingTransaction]().WhereEq("id", txG1.ID).First(client.Context())
+	if err != nil || txG1After.Metadata == nil || txG1After.Metadata.V["deleted_workspace_cleanup_pending"] != false {
+		t.Fatalf("expected txG1 deleted_workspace_cleanup_pending=false after SUB_del_g1, got %+v err=%v", txG1After, err)
+	}
 }
 
 func teamIDFromRef(t *testing.T, ref string) int64 {

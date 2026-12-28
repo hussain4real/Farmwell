@@ -148,11 +148,16 @@ func InitializeCheckout(
 		return CheckoutResult{}, subErr
 	}
 
-	txMeta := make(map[string]any, len(meta)+1)
+	txMeta := make(map[string]any, len(meta)+4)
 	for k, v := range meta {
 		txMeta[k] = v
 	}
 	txMeta["prior_subscription_code"] = priorSubCode
+	txMeta["paystack_plan_code"] = planCode
+	txMeta["paystack_customer_email"] = email
+	if subErr == nil && existingSub.PaystackCustomerCode != nil && strings.TrimSpace(*existingSub.PaystackCustomerCode) != "" {
+		txMeta["paystack_customer_code"] = strings.TrimSpace(*existingSub.PaystackCustomerCode)
+	}
 	txMetaJSON := db.NewJSON(txMeta)
 
 	txRecord := models.BillingTransaction{
@@ -3378,7 +3383,7 @@ func consumePreservedSubscriptionCreateForLinkedCode(ctx context.Context, teamID
 	return result, nil
 }
 
-func hasAnyActiveUnlinkedCreateCandidate(ctx context.Context, custCode, custEmail, planCode string) (bool, error) {
+func hasAnyActiveUnlinkedCreateCandidate(ctx context.Context, custCode, custEmail, planCode string, eventAt, now time.Time) (bool, error) {
 	if trimmedCust := strings.TrimSpace(custCode); trimmedCust != "" {
 		candidates, err := model.Query[models.WorkspaceSubscription]().
 			WhereEq("paystack_customer_code", trimmedCust).
@@ -3413,6 +3418,95 @@ func hasAnyActiveUnlinkedCreateCandidate(ctx context.Context, custCode, custEmai
 			if ok && matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
 				return true, nil
 			}
+		}
+	}
+	return hasAnyActivePendingCheckoutForCreate(ctx, custCode, custEmail, planCode, eventAt, now)
+}
+
+func hasAnyActivePendingCheckoutForCreate(ctx context.Context, custCode, custEmail, planCode string, eventAt, now time.Time) (bool, error) {
+	pendingTxs, err := model.Query[models.BillingTransaction]().
+		WhereEq("status", enums.BillingTransactionStatusPending.String()).
+		OrderBy("id").
+		Get(ctx)
+	if err != nil || len(pendingTxs) == 0 {
+		return false, err
+	}
+
+	svc := services.From(ctx)
+	trimmedCust := strings.TrimSpace(custCode)
+	trimmedEmail := strings.TrimSpace(custEmail)
+	trimmedPlan := strings.TrimSpace(planCode)
+
+	for _, tx := range pendingTxs {
+		if !tx.CreatedAt.IsZero() {
+			if now.UTC().Sub(tx.CreatedAt.UTC()) > 24*time.Hour {
+				continue
+			}
+			if !eventAt.IsZero() && eventAt.UTC().Before(tx.CreatedAt.UTC().Add(-5*time.Second)) {
+				continue
+			}
+		}
+		active, teamErr := isActiveTeamID(ctx, tx.TeamID)
+		if teamErr != nil {
+			return false, teamErr
+		}
+		if !active {
+			continue
+		}
+
+		var txPlanCode, txCustCode, txEmail string
+		if tx.Metadata != nil {
+			txPlanCode = strings.TrimSpace(anyToString(tx.Metadata.V["paystack_plan_code"]))
+			txCustCode = strings.TrimSpace(anyToString(tx.Metadata.V["paystack_customer_code"]))
+			txEmail = strings.TrimSpace(anyToString(tx.Metadata.V["paystack_customer_email"]))
+		}
+		if txPlanCode == "" && svc != nil {
+			txPlanCode = strings.TrimSpace(svc.Billing.PaystackPlanCode(enums.WorkspacePlan(tx.Plan), enums.BillingInterval(tx.BillingInterval)))
+		}
+		if trimmedPlan != "" && txPlanCode != "" && txPlanCode != trimmedPlan {
+			continue
+		}
+
+		if txCustCode == "" || txEmail == "" {
+			sub, subErr := model.Query[models.WorkspaceSubscription]().
+				WhereEq("team_id", tx.TeamID).
+				First(ctx)
+			if subErr == nil {
+				if txCustCode == "" && sub.PaystackCustomerCode != nil {
+					txCustCode = strings.TrimSpace(*sub.PaystackCustomerCode)
+				}
+				if txEmail == "" && sub.BillingEmail != nil {
+					txEmail = strings.TrimSpace(*sub.BillingEmail)
+				}
+			} else if !isNotFound(subErr) {
+				return false, subErr
+			}
+		}
+		if txEmail == "" && tx.UserID != nil {
+			user, userErr := model.Query[models.User]().
+				WhereEq("id", *tx.UserID).
+				First(ctx)
+			if userErr == nil && user.Email != nil {
+				txEmail = strings.TrimSpace(*user.Email)
+			} else if userErr != nil && !isNotFound(userErr) {
+				return false, userErr
+			}
+		}
+
+		if trimmedCust != "" && txCustCode != "" && txCustCode == trimmedCust {
+			return true, nil
+		}
+		if trimmedEmail != "" && txEmail != "" && strings.EqualFold(txEmail, trimmedEmail) {
+			return true, nil
+		}
+		if txCustCode == "" && txEmail == "" {
+			return true, nil
+		}
+		if trimmedCust != "" && txCustCode == "" && trimmedEmail == "" {
+			return true, nil
+		}
+		if trimmedEmail != "" && txEmail == "" && (trimmedCust == "" || txCustCode == "") {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -3457,7 +3551,7 @@ func matchDeletedWorkspaceCleanupTx(txCtx context.Context, subCode, emailToken, 
 		}
 	}
 
-	hasActive, err := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode)
+	hasActive, err := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode, now, now)
 	if err != nil || hasActive {
 		return 0, false, err
 	}
@@ -3618,7 +3712,7 @@ func reconcilePendingDeletedWorkspaceCreates(ctx context.Context, teamIDFilter *
 			planObj := mapField(data, "plan")
 			planCode := firstNonEmpty(stringField(planObj, "plan_code"), stringField(data, "plan"))
 
-			hasActive, activeErr := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode)
+			hasActive, activeErr := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode, ev.CreatedAt.UTC(), now)
 			if activeErr != nil {
 				return activeErr
 			}
