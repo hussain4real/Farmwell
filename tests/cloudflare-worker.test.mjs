@@ -291,7 +291,7 @@ test('the public homepage injects GTM scripts and serves /gtm-init.js only when 
     );
 });
 
-test('cloudflare-worker forwards GA_MEASUREMENT_ID and GTM_CONTAINER_ID except in rehearsal mode and wrangler configs match', async () => {
+test('cloudflare-worker forwards GA_MEASUREMENT_ID except in rehearsal mode and wrangler configs match', async () => {
     const getContainerEnvironment = vm.runInNewContext(
         `${source}\ncontainerEnvironment;`,
         {
@@ -306,12 +306,10 @@ test('cloudflare-worker forwards GA_MEASUREMENT_ID and GTM_CONTAINER_ID except i
     };
 
     assert.equal(getContainerEnvironment(baseEnv).GA_MEASUREMENT_ID, '');
-    assert.equal(getContainerEnvironment(baseEnv).GTM_CONTAINER_ID, '');
     assert.equal(
         getContainerEnvironment({
             ...baseEnv,
             GA_MEASUREMENT_ID: 'G-BS508JY87X',
-            GTM_CONTAINER_ID: 'GTM-MQJ2SB7C',
         }).GA_MEASUREMENT_ID,
         'G-BS508JY87X',
     );
@@ -319,26 +317,8 @@ test('cloudflare-worker forwards GA_MEASUREMENT_ID and GTM_CONTAINER_ID except i
         getContainerEnvironment({
             ...baseEnv,
             GA_MEASUREMENT_ID: 'G-BS508JY87X',
-            GTM_CONTAINER_ID: 'GTM-MQJ2SB7C',
-        }).GTM_CONTAINER_ID,
-        'GTM-MQJ2SB7C',
-    );
-    assert.equal(
-        getContainerEnvironment({
-            ...baseEnv,
-            GA_MEASUREMENT_ID: 'G-BS508JY87X',
-            GTM_CONTAINER_ID: 'GTM-MQJ2SB7C',
             REHEARSAL_MODE: 'true',
         }).GA_MEASUREMENT_ID,
-        '',
-    );
-    assert.equal(
-        getContainerEnvironment({
-            ...baseEnv,
-            GA_MEASUREMENT_ID: 'G-BS508JY87X',
-            GTM_CONTAINER_ID: 'GTM-MQJ2SB7C',
-            REHEARSAL_MODE: 'true',
-        }).GTM_CONTAINER_ID,
         '',
     );
 
@@ -349,7 +329,7 @@ test('cloudflare-worker forwards GA_MEASUREMENT_ID and GTM_CONTAINER_ID except i
     ]);
 
     assert.equal(prodConfig.vars.GA_MEASUREMENT_ID, 'G-BS508JY87X');
-    assert.equal(prodConfig.vars.GTM_CONTAINER_ID, 'GTM-MQJ2SB7C');
+    assert.equal(Object.hasOwn(prodConfig.vars, 'GTM_CONTAINER_ID'), false);
     assert.equal(homepageConfig.vars.GA_MEASUREMENT_ID, 'G-BS508JY87X');
     assert.equal(homepageConfig.vars.GTM_CONTAINER_ID, 'GTM-MQJ2SB7C');
     assert.equal(Object.hasOwn(stagingConfig.vars, 'GA_MEASUREMENT_ID'), false);

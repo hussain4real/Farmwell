@@ -103,114 +103,40 @@ func TestGA4RejectsInvalidMeasurementIDs(t *testing.T) {
 	}
 }
 
-func TestGTMIsDisabledWhenUnset(t *testing.T) {
-	client := tests.New(t)
-
-	for _, path := range []string{"/", "/pricing", "/login"} {
-		res := client.Get(path).AssertOK()
-		if strings.Contains(res.Body, "googletagmanager.com/gtm.js") || strings.Contains(res.Body, "__FARMWELL_GTM_LOADED__") {
-			t.Fatalf("expected %s not to include GTM script when GTM_CONTAINER_ID is unset", path)
-		}
-		res.AssertProp("gtmContainerId", "")
-	}
-
-	for _, path := range []string{"/privacy", "/terms"} {
-		res := client.Get(path).AssertOK()
-		if strings.Contains(res.Body, "googletagmanager.com/gtm.js") {
-			t.Fatalf("expected %s not to include GTM script when GTM_CONTAINER_ID is unset", path)
-		}
-	}
-}
-
-func TestGTMRendersOnlyOnUnauthenticatedPublicPagesWhenConfigured(t *testing.T) {
+func TestGTMNeverRendersOnAppOriginEvenWhenConfigured(t *testing.T) {
 	client := tests.New(t, laraveltest.Env(map[string]string{
 		"GTM_CONTAINER_ID":    "GTM-MQJ2SB7C",
 		"PHONE_LOGIN_ENABLED": "true",
 		"PHONE_PILOT_HOST":    "app.farmwell.test",
 	}))
 
-	for _, path := range []string{"/", "/pricing"} {
-		res := client.Get(path).AssertOK()
-		res.AssertSee("https://www.googletagmanager.com/gtm.js?id=GTM-MQJ2SB7C").
-			AssertSee("https://www.googletagmanager.com/ns.html?id=GTM-MQJ2SB7C").
-			AssertSee("__FARMWELL_GTM_LOADED__").
-			AssertProp("gtmContainerId", "GTM-MQJ2SB7C")
-	}
-
-	for _, path := range []string{"/privacy", "/terms"} {
-		client.Get(path).AssertOK().
-			AssertSee("https://www.googletagmanager.com/gtm.js?id=GTM-MQJ2SB7C").
-			AssertSee("https://www.googletagmanager.com/ns.html?id=GTM-MQJ2SB7C")
-	}
-
-	// Authentication, credential, and sensitive unauthenticated routes must never load GTM.
-	for _, path := range []string{"/login?method=email", "/login/phone", "/register", "/forgot-password", "/reset-password/some-token"} {
-		res := client.Get(path).AssertOK()
-		if strings.Contains(res.Body, "googletagmanager.com/gtm.js") || strings.Contains(res.Body, "__FARMWELL_GTM_LOADED__") {
-			t.Fatalf("expected %s not to include GTM script", path)
+	assertNoGTM := func(path, body string) {
+		t.Helper()
+		for _, forbidden := range []string{
+			"googletagmanager.com/gtm.js",
+			"googletagmanager.com/ns.html",
+			"__FARMWELL_GTM_LOADED__",
+			"GTM-MQJ2SB7C",
+		} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("expected %s on app origin not to contain %q", path, forbidden)
+			}
 		}
-		res.AssertProp("gtmContainerId", "")
+	}
+
+	// Marketing, legal, auth, and sensitive unauthenticated routes on the app origin must never load GTM.
+	for _, path := range []string{"/", "/pricing", "/privacy", "/terms", "/login?method=email", "/login/phone", "/register", "/forgot-password", "/reset-password/some-token"} {
+		res := client.Get(path).AssertOK()
+		assertNoGTM(path, res.Body)
 	}
 
 	twoFactor := client.WithoutRedirects().Get("/two-factor-challenge")
-	if strings.Contains(twoFactor.Body, "googletagmanager.com/gtm.js") || strings.Contains(twoFactor.Body, "__FARMWELL_GTM_LOADED__") {
-		t.Fatalf("expected /two-factor-challenge not to include GTM script")
-	}
+	assertNoGTM("/two-factor-challenge", twoFactor.Body)
 
-	// Authenticated users must never receive GTM even on public/legal pages.
+	// Authenticated routes and public/legal views when signed in must never load GTM either.
 	user := client.Create(factories.User)
-	for _, path := range []string{"/settings/profile", "/pricing"} {
+	for _, path := range []string{"/settings/profile", "/pricing", "/privacy", "/terms"} {
 		res := client.ActingAs(&user).Get(path).AssertOK()
-		if strings.Contains(res.Body, "googletagmanager.com/gtm.js") || strings.Contains(res.Body, "__FARMWELL_GTM_LOADED__") {
-			t.Fatalf("expected authenticated %s not to include GTM script", path)
-		}
-		res.AssertProp("gtmContainerId", "")
-	}
-	for _, path := range []string{"/privacy", "/terms"} {
-		res := client.ActingAs(&user).Get(path).AssertOK()
-		if strings.Contains(res.Body, "googletagmanager.com/gtm.js") {
-			t.Fatalf("expected authenticated %s not to include GTM script", path)
-		}
-	}
-}
-
-func TestGTMIsDisabledInRehearsalMode(t *testing.T) {
-	client := tests.New(t, laraveltest.Env(map[string]string{
-		"GTM_CONTAINER_ID": "GTM-MQJ2SB7C",
-		"REHEARSAL_MODE":   "true",
-	}))
-
-	welcome := client.Get("/").AssertOK().AssertInertia("Welcome")
-	if strings.Contains(welcome.Body, "googletagmanager.com/gtm.js") {
-		t.Fatalf("expected GTM script to be disabled in REHEARSAL_MODE")
-	}
-	welcome.AssertProp("gtmContainerId", "")
-
-	for _, path := range []string{"/privacy", "/terms"} {
-		page := client.Get(path).AssertOK()
-		if strings.Contains(page.Body, "googletagmanager.com/gtm.js") {
-			t.Fatalf("expected %s not to include GTM script in REHEARSAL_MODE", path)
-		}
-	}
-}
-
-func TestGTMRejectsInvalidContainerIDs(t *testing.T) {
-	for _, invalid := range []string{"G-BS508JY87X", "GTM-BAD'<script>", "gtm-mqj2sb7c", "GTM-12"} {
-		t.Run(invalid, func(t *testing.T) {
-			client := tests.New(t, laraveltest.Env(map[string]string{
-				"GTM_CONTAINER_ID": invalid,
-			}))
-
-			welcome := client.Get("/").AssertOK().AssertInertia("Welcome")
-			if strings.Contains(welcome.Body, "googletagmanager.com/gtm.js") {
-				t.Fatalf("expected invalid GTM_CONTAINER_ID %q not to render script tag", invalid)
-			}
-			welcome.AssertProp("gtmContainerId", "")
-
-			privacy := client.Get("/privacy").AssertOK()
-			if strings.Contains(privacy.Body, "googletagmanager.com/gtm.js") {
-				t.Fatalf("expected invalid GTM_CONTAINER_ID %q not to render script tag on /privacy", invalid)
-			}
-		})
+		assertNoGTM("authenticated "+path, res.Body)
 	}
 }

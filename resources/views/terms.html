@@ -183,28 +183,8 @@
             gtag('config', '{{.GAMeasurementID}}');
         </script>
         {{end}}
-        {{if .GTMContainerID}}
-        <script>
-            window.dataLayer = window.dataLayer || [];
-            window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
-            (function() {
-                var script = document.createElement('script');
-                script.async = true;
-                script.src = 'https://www.googletagmanager.com/gtm.js?id={{.GTMContainerID}}';
-                var firstScript = document.getElementsByTagName('script')[0];
-                if (firstScript && firstScript.parentNode) {
-                    firstScript.parentNode.insertBefore(script, firstScript);
-                } else {
-                    document.head.appendChild(script);
-                }
-            })();
-        </script>
-        {{end}}
     </head>
     <body>
-        {{if .GTMContainerID}}
-        <noscript><iframe src="https://www.googletagmanager.com/ns.html?id={{.GTMContainerID}}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
-        {{end}}
         <header>
             <div class="container">
                 <a href="/" class="back-link">&larr; Back to {{.AppName}}</a>
