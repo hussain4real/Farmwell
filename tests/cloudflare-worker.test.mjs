@@ -142,9 +142,14 @@ test('the public homepage injects GA4 scripts and serves /ga-init.js only when G
         gaInit.headers.get('content-type'),
         'application/javascript; charset=utf-8',
     );
+    const gaInitBody = await gaInit.text();
     assert.match(
-        await gaInit.text(),
-        /gtag\('config', 'G-BS508JY87X', \{ page_referrer: safeReferrer \}\);/,
+        gaInitBody,
+        /gtag\('set', \{ page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer \}\);/,
+    );
+    assert.match(
+        gaInitBody,
+        /gtag\('config', 'G-BS508JY87X', \{ page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer \}\);/,
     );
 
     const gaInitHead = homepageWorker.fetch(

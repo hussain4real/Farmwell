@@ -192,6 +192,15 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
 
     assert.deepEqual(calls, [
         [
+            'set',
+            {
+                page_location: 'https://app.farmwell.app/?utm_source=homepage',
+                page_path: '/?utm_source=homepage',
+                page_title: 'Welcome - Farmwell',
+                page_referrer: 'https://app.farmwell.app/reset-password/[redacted]',
+            },
+        ],
+        [
             'event',
             'page_view',
             {
@@ -200,6 +209,16 @@ test('initializeAnalytics tracks initial and subsequent Inertia navigate events 
                 page_title: 'Welcome - Farmwell',
                 page_referrer: 'https://app.farmwell.app/reset-password/[redacted]',
                 send_to: 'G-BS508JY87X',
+            },
+        ],
+        [
+            'set',
+            {
+                page_location:
+                    'https://app.farmwell.app/my-farm/dashboard?tab=overview',
+                page_path: '/my-farm/dashboard?tab=overview',
+                page_title: 'Dashboard - Farmwell',
+                page_referrer: 'https://app.farmwell.app/?utm_source=homepage',
             },
         ],
         [

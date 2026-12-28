@@ -27,8 +27,8 @@ const UUID_SEGMENT_PATTERN =
 const OPAQUE_TOKEN_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{24,}$/;
 
 type GtagFunction = (
-    command: 'event' | 'config' | 'js',
-    action: string | Date,
+    command: 'event' | 'config' | 'js' | 'set',
+    actionOrParams: string | Date | Record<string, string>,
     params?: Record<string, string>,
 ) => void;
 
@@ -191,11 +191,16 @@ export function trackPageView({
     const { pageLocation, pagePath } = sanitizeAnalyticsLocation(url, origin);
     const pageReferrer = sanitizeAnalyticsReferrer(referrer ?? '', origin);
 
-    gtag('event', 'page_view', {
+    const pageParams = {
         page_location: pageLocation,
         page_path: pagePath,
         page_title: title ?? '',
         page_referrer: pageReferrer,
+    };
+
+    gtag('set', pageParams);
+    gtag('event', 'page_view', {
+        ...pageParams,
         send_to: id,
     });
 

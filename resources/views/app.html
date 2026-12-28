@@ -65,7 +65,47 @@
             function gtag(){dataLayer.push(arguments);}
             window.gtag = gtag;
             gtag('js', new Date());
-            gtag('config', '{{.}}', { send_page_view: false, page_referrer: '' });
+            var safePath = '/';
+            var safeLocation = window.location.origin + '/';
+            try {
+                var parsedUrl = new URL(window.location.href);
+                var rawPath = parsedUrl.pathname || '/';
+                var prefixRoutes = ['/reset-password', '/verify-email', '/invitations', '/team-invitations', '/accept-invitation'];
+                var matchedPrefix = false;
+                for (var i = 0; i < prefixRoutes.length; i++) {
+                    var prefix = prefixRoutes[i];
+                    if ((rawPath === prefix || rawPath.indexOf(prefix + '/') === 0) && rawPath.length > prefix.length + 1) {
+                        rawPath = prefix + '/[redacted]';
+                        matchedPrefix = true;
+                        break;
+                    }
+                }
+                if (!matchedPrefix) {
+                    rawPath = rawPath.split('/').map(function(segment) {
+                        if (!segment) return segment;
+                        var decoded = segment;
+                        try { decoded = decodeURIComponent(segment); } catch (e) {}
+                        if (
+                            decoded.indexOf('@') !== -1 ||
+                            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment) ||
+                            /^[A-Za-z0-9_-]{24,}$/.test(segment)
+                        ) {
+                            return '[redacted]';
+                        }
+                        return segment;
+                    }).join('/');
+                }
+                var allowedParams = { utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1, utm_id: 1, plan: 1, billing: 1, tab: 1, period: 1, range: 1 };
+                var safeParams = new URLSearchParams();
+                parsedUrl.searchParams.forEach(function(value, key) {
+                    if (allowedParams[key]) safeParams.append(key, value);
+                });
+                var safeQuery = safeParams.toString();
+                safePath = safeQuery ? rawPath + '?' + safeQuery : rawPath;
+                safeLocation = parsedUrl.origin + safePath;
+            } catch (e) {}
+            gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: '' });
+            gtag('config', '{{.}}', { send_page_view: false, page_location: safeLocation, page_path: safePath, page_referrer: '' });
         </script>
         {{end}}
         {{viteReactRefresh}}
