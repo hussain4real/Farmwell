@@ -282,11 +282,13 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			WhereEq("reference", ref).
 			First(txCtx)
 		var txPtr *models.BillingTransaction
+		alreadySucceeded := false
 		if findErr == nil {
 			if lockedTx.TeamID != team.ID {
 				return ErrCrossTeamTransaction
 			}
-			if lockedTx.Status == enums.BillingTransactionStatusSucceeded.String() {
+			pendingDeletedCleanup := lockedTx.Metadata != nil && metadataBool(lockedTx.Metadata.V, "deleted_workspace_cleanup_pending")
+			if lockedTx.Status == enums.BillingTransactionStatusSucceeded.String() && !pendingDeletedCleanup {
 				skipActivation = true
 				currentSub, subErr := model.Query[models.WorkspaceSubscription]().
 					WhereEq("team_id", team.ID).
@@ -298,6 +300,7 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 				}
 				return nil
 			}
+			alreadySucceeded = lockedTx.Status == enums.BillingTransactionStatusSucceeded.String()
 			txPtr = &lockedTx
 			if !lockedTx.CreatedAt.IsZero() {
 				createdAt := lockedTx.CreatedAt.UTC()
@@ -335,6 +338,19 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 				deletedCleanupPending = true
 			}
 			skipActivation = true
+			return nil
+		}
+
+		if alreadySucceeded {
+			skipActivation = true
+			currentSub, subErr := model.Query[models.WorkspaceSubscription]().
+				WhereEq("team_id", team.ID).
+				First(txCtx)
+			if subErr == nil {
+				updatedSub = currentSub
+			} else if !isNotFound(subErr) {
+				return subErr
+			}
 			return nil
 		}
 
@@ -431,14 +447,27 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 		}
 	}
 
-	if !skipActivation && updatedSub.ID != 0 && subscriptionNeedsPaystackCredentials(updatedSub) {
-		if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, checkoutCreatedAt, priorSubCode); recErr != nil {
-			slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event after checkout.",
-				"team_id", team.ID,
-				"error", recErr,
-			)
-		} else if reconciled != nil {
-			updatedSub = *reconciled
+	if !skipActivation && updatedSub.ID != 0 {
+		if subscriptionNeedsPaystackCredentials(updatedSub) {
+			if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, checkoutCreatedAt, priorSubCode); recErr != nil {
+				slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event after checkout.",
+					"team_id", team.ID,
+					"error", recErr,
+				)
+			} else if reconciled != nil {
+				updatedSub = *reconciled
+			}
+		} else if updatedSub.PaystackSubscriptionCode != nil && strings.TrimSpace(*updatedSub.PaystackSubscriptionCode) != "" {
+			subCode := strings.TrimSpace(*updatedSub.PaystackSubscriptionCode)
+			if reconciled, recErr := consumePreservedSubscriptionCreateForLinkedCode(ctx, team.ID, subCode); recErr != nil {
+				slog.WarnContext(ctx, "Failed to consume preserved Paystack subscription.create event after checkout.",
+					"team_id", team.ID,
+					"subscription_code", subCode,
+					"error", recErr,
+				)
+			} else if reconciled != nil {
+				updatedSub = *reconciled
+			}
 		}
 	}
 
@@ -1301,17 +1330,30 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 	teamID := team.ID
 	buildPostCommits := func() []func(context.Context) {
 		var fns []func(context.Context)
-		if !skipActivation && updatedSub.ID != 0 && subscriptionNeedsPaystackCredentials(updatedSub) {
-			capturedCreatedAt := checkoutCreatedAt
-			capturedPrior := priorSubCode
-			fns = append(fns, func(postCtx context.Context) {
-				if _, _, recErr := reconcilePendingSubscriptionCreateForTeam(postCtx, teamID, capturedCreatedAt, capturedPrior); recErr != nil {
-					slog.WarnContext(postCtx, "Failed to correlate pending Paystack subscription.create event after charge.success.",
-						"team_id", teamID,
-						"error", recErr,
-					)
-				}
-			})
+		if !skipActivation && updatedSub.ID != 0 {
+			if subscriptionNeedsPaystackCredentials(updatedSub) {
+				capturedCreatedAt := checkoutCreatedAt
+				capturedPrior := priorSubCode
+				fns = append(fns, func(postCtx context.Context) {
+					if _, _, recErr := reconcilePendingSubscriptionCreateForTeam(postCtx, teamID, capturedCreatedAt, capturedPrior); recErr != nil {
+						slog.WarnContext(postCtx, "Failed to correlate pending Paystack subscription.create event after charge.success.",
+							"team_id", teamID,
+							"error", recErr,
+						)
+					}
+				})
+			} else if updatedSub.PaystackSubscriptionCode != nil && strings.TrimSpace(*updatedSub.PaystackSubscriptionCode) != "" {
+				capturedSubCode := strings.TrimSpace(*updatedSub.PaystackSubscriptionCode)
+				fns = append(fns, func(postCtx context.Context) {
+					if _, recErr := consumePreservedSubscriptionCreateForLinkedCode(postCtx, teamID, capturedSubCode); recErr != nil {
+						slog.WarnContext(postCtx, "Failed to consume preserved Paystack subscription.create event after charge.success.",
+							"team_id", teamID,
+							"subscription_code", capturedSubCode,
+							"error", recErr,
+						)
+					}
+				})
+			}
 		}
 		fns = append(fns, func(postCtx context.Context) {
 			if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, teamID); cleanupErr != nil {
@@ -1634,15 +1676,31 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 
 	completedCount := 0
 	for _, row := range rows {
-		// Safety guard: never disable a subscription code currently linked on the workspace.
-		currentSub, subErr := model.Query[models.WorkspaceSubscription]().
-			WhereEq("team_id", row.TeamID).
-			First(ctx)
-		if subErr == nil && currentSub.PaystackSubscriptionCode != nil &&
-			strings.TrimSpace(*currentSub.PaystackSubscriptionCode) == strings.TrimSpace(row.PaystackSubscriptionCode) {
-			continue
-		} else if subErr != nil && !isNotFound(subErr) {
+		// Safety guard: never disable a subscription code currently linked on the same or any active workspace.
+		linkedSubs, subErr := model.Query[models.WorkspaceSubscription]().
+			WhereEq("paystack_subscription_code", strings.TrimSpace(row.PaystackSubscriptionCode)).
+			OrderBy("id").
+			Get(ctx)
+		if subErr != nil {
 			return completedCount, subErr
+		}
+		skipCleanup := false
+		for _, linked := range linkedSubs {
+			if linked.TeamID == row.TeamID {
+				skipCleanup = true
+				break
+			}
+			active, activeErr := isActiveTeamID(ctx, linked.TeamID)
+			if activeErr != nil {
+				return completedCount, activeErr
+			}
+			if active {
+				skipCleanup = true
+				break
+			}
+		}
+		if skipCleanup {
+			continue
 		}
 
 		emailToken := strings.TrimSpace(row.PaystackEmailToken)
@@ -3135,6 +3193,11 @@ func recordDeletedWorkspacePaymentForCleanupTx(
 	billingCfg services.BillingConfig,
 	paidAt, now time.Time,
 ) error {
+	if localTx != nil && localTx.Metadata != nil &&
+		strings.TrimSpace(anyToString(localTx.Metadata.V["deleted_workspace_cleanup_subscription_code"])) != "" {
+		return nil
+	}
+
 	meta := make(map[string]any)
 	if localTx != nil && localTx.Metadata != nil {
 		for k, v := range localTx.Metadata.V {
@@ -3144,9 +3207,7 @@ func recordDeletedWorkspacePaymentForCleanupTx(
 	for k, v := range verified.Metadata {
 		meta[k] = v
 	}
-	if strings.TrimSpace(anyToString(meta["deleted_workspace_cleanup_subscription_code"])) != "" {
-		return nil
-	}
+	delete(meta, "deleted_workspace_cleanup_subscription_code")
 
 	custCode := strings.TrimSpace(verified.Customer.CustomerCode)
 	custEmail := strings.TrimSpace(verified.Customer.Email)
@@ -3217,6 +3278,106 @@ func resolveDeletedWorkspaceCleanupTxMetadata(txCtx context.Context, tx *models.
 	})
 }
 
+func findWorkspaceSubscriptionByCode(ctx context.Context, subCode string) (models.WorkspaceSubscription, bool, error) {
+	trimmed := strings.TrimSpace(subCode)
+	if trimmed == "" {
+		return models.WorkspaceSubscription{}, false, nil
+	}
+	sub, err := model.Query[models.WorkspaceSubscription]().
+		WhereEq("paystack_subscription_code", trimmed).
+		First(ctx)
+	if err == nil {
+		return sub, true, nil
+	}
+	if isNotFound(err) {
+		return models.WorkspaceSubscription{}, false, nil
+	}
+	return models.WorkspaceSubscription{}, false, err
+}
+
+func consumePreservedSubscriptionCreateForLinkedCode(ctx context.Context, teamID int64, subCode string) (*models.WorkspaceSubscription, error) {
+	trimmed := strings.TrimSpace(subCode)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	hasPending, err := model.Query[models.BillingWebhookEvent]().
+		WhereEq("event_type", "subscription.create").
+		WhereNull("processed_at").
+		Exists(ctx)
+	if err != nil || !hasPending {
+		return nil, err
+	}
+
+	now := date.Now(ctx).UTC()
+	var result *models.WorkspaceSubscription
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
+		// Strict lock order: billing_webhook_events before workspace_subscriptions.
+		pendingEvents, err := model.Query[models.BillingWebhookEvent]().
+			LockForUpdate().
+			WhereEq("event_type", "subscription.create").
+			WhereNull("processed_at").
+			OrderBy("id").
+			Get(txCtx)
+		if err != nil {
+			return err
+		}
+
+		var matchedEvents []*models.BillingWebhookEvent
+		for i := range pendingEvents {
+			data := mapField(pendingEvents[i].Payload.V, "data")
+			if stringField(data, "subscription_code") == trimmed {
+				matchedEvents = append(matchedEvents, &pendingEvents[i])
+			}
+		}
+		if len(matchedEvents) == 0 {
+			return nil
+		}
+
+		lockedSub, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("team_id", teamID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if lockedSub.PaystackSubscriptionCode == nil || strings.TrimSpace(*lockedSub.PaystackSubscriptionCode) != trimmed ||
+			subscriptionNeedsPaystackCredentials(lockedSub) {
+			return nil
+		}
+
+		for _, ev := range matchedEvents {
+			data := mapField(ev.Payload.V, "data")
+			nextPayment := parseWebhookTime(stringField(data, "next_payment_date"))
+			eventCreatedAt := firstWebhookTime(data, "createdAt", "created_at")
+			if shouldAdoptSubscriptionCreatePeriodEnd(lockedSub, nextPayment, eventCreatedAt, now) {
+				np := nextPayment.UTC()
+				if err := model.Update(txCtx, &lockedSub, db.Values{
+					"current_period_end": np,
+				}); err != nil {
+					return err
+				}
+				lockedSub.CurrentPeriodEnd = &np
+				result = &lockedSub
+			}
+			if err := model.Update(txCtx, ev, db.Values{
+				"processed_at": now,
+				"updated_at":   now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func hasAnyActiveUnlinkedCreateCandidate(ctx context.Context, custCode, custEmail, planCode string) (bool, error) {
 	if trimmedCust := strings.TrimSpace(custCode); trimmedCust != "" {
 		candidates, err := model.Query[models.WorkspaceSubscription]().
@@ -3285,6 +3446,17 @@ func deletedWorkspaceTxMatchesCreate(tx models.BillingTransaction, custCode, cus
 }
 
 func matchDeletedWorkspaceCleanupTx(txCtx context.Context, subCode, emailToken, custCode, custEmail, planCode string, now time.Time) (int64, bool, error) {
+	ownerSub, owned, ownerErr := findWorkspaceSubscriptionByCode(txCtx, subCode)
+	if ownerErr != nil {
+		return 0, false, ownerErr
+	}
+	if owned {
+		ownerActive, activeErr := isActiveTeamID(txCtx, ownerSub.TeamID)
+		if activeErr != nil || ownerActive {
+			return 0, false, activeErr
+		}
+	}
+
 	hasActive, err := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode)
 	if err != nil || hasActive {
 		return 0, false, err
@@ -3416,6 +3588,28 @@ func reconcilePendingDeletedWorkspaceCreates(ctx context.Context, teamIDFilter *
 					return err
 				}
 				continue
+			}
+
+			ownerSub, owned, ownerErr := findWorkspaceSubscriptionByCode(txCtx, subCode)
+			if ownerErr != nil {
+				return ownerErr
+			}
+			if owned {
+				ownerActive, activeErr := isActiveTeamID(txCtx, ownerSub.TeamID)
+				if activeErr != nil {
+					return activeErr
+				}
+				if ownerActive {
+					if !subscriptionNeedsPaystackCredentials(ownerSub) {
+						if err := model.Update(txCtx, ev, db.Values{
+							"processed_at": now,
+							"updated_at":   now,
+						}); err != nil {
+							return err
+						}
+					}
+					continue
+				}
 			}
 
 			customer := mapField(data, "customer")
