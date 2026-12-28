@@ -2,6 +2,13 @@ package feature_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/pquerna/otp/totp"
 	permission "github.com/spatie/laravel-permission-go"
 	"go.laravel.com/auth"
@@ -377,12 +387,45 @@ func TestPasskeyEndpointsMatchLaravelPasskeysProtocol(t *testing.T) {
 		t.Fatalf("unexpected passkey registration options: %s (%v)", regOptsRes.Body, err)
 	}
 
-	// Missing ceremony session rejects store and login cleanly with 422.
-	client.ActingAs(&user).WithSession(confirmedSession).
+	// Empty credential objects fail required check, not "must be a list".
+	emptyRegRes := client.ActingAs(&user).WithSession(confirmedSession).
 		PostJSON("/user/passkeys", map[string]any{"name": "Laptop", "credential": map[string]any{}}).
 		AssertUnprocessable()
-	client.PostJSON("/passkeys/login", map[string]any{"credential": map[string]any{}}).
+	if strings.Contains(emptyRegRes.Body, "must be a list") || !strings.Contains(emptyRegRes.Body, "The passkey credential payload is required.") {
+		t.Fatalf("unexpected empty registration credential error: %s", emptyRegRes.Body)
+	}
+	emptyLoginRes := client.PostJSON("/passkeys/login", map[string]any{"credential": map[string]any{}}).
 		AssertUnprocessable()
+	if strings.Contains(emptyLoginRes.Body, "must be a list") || !strings.Contains(emptyLoginRes.Body, "The passkey credential payload is required.") {
+		t.Fatalf("unexpected empty login credential error: %s", emptyLoginRes.Body)
+	}
+
+	// Realistic non-empty credential JSON objects without a ceremony session reach the session check.
+	sampleCredential := map[string]any{
+		"id":                      "cred-1",
+		"rawId":                   "cred-1",
+		"type":                    "public-key",
+		"authenticatorAttachment": "platform",
+		"clientExtensionResults":  map[string]any{},
+		"response": map[string]any{
+			"clientDataJSON":    "e30",
+			"authenticatorData": "AAAA",
+			"signature":         "AAAA",
+			"userHandle":        nil,
+			"transports":        []string{"internal", "hybrid"},
+		},
+	}
+	expiredRegRes := client.ActingAs(&user).WithSession(confirmedSession).
+		PostJSON("/user/passkeys", map[string]any{"name": "Android PWA", "credential": sampleCredential}).
+		AssertUnprocessable()
+	if !strings.Contains(expiredRegRes.Body, "The passkey registration session has expired.") {
+		t.Fatalf("expected expired registration session error, got %s", expiredRegRes.Body)
+	}
+	expiredLoginRes := client.PostJSON("/passkeys/login", map[string]any{"credential": sampleCredential}).
+		AssertUnprocessable()
+	if !strings.Contains(expiredLoginRes.Body, "The passkey login session has expired.") {
+		t.Fatalf("expected expired login session error, got %s", expiredLoginRes.Body)
+	}
 
 	// List and ownership-scoped delete.
 	pk := models.Passkey{
@@ -410,6 +453,151 @@ func TestPasskeyEndpointsMatchLaravelPasskeysProtocol(t *testing.T) {
 		AssertNoContent()
 
 	client.AssertDatabaseMissing("passkeys", db.Values{"id": pk.ID})
+}
+
+func TestPasskeyLoginVerifiesSignedAssertionObject(t *testing.T) {
+	const testOrigin = "https://app.farmwell.test"
+	const testAppKey = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	client := tests.New(t, laraveltest.Env(map[string]string{
+		"APP_URL": testOrigin,
+		"APP_KEY": testAppKey,
+	}))
+	user := client.Create(factories.User)
+
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	privKey.PublicKey.X.FillBytes(xBytes)
+	privKey.PublicKey.Y.FillBytes(yBytes)
+
+	coseKey := webauthncose.EC2PublicKeyData{
+		PublicKeyData: webauthncose.PublicKeyData{
+			KeyType:   int64(webauthncose.EllipticKey),
+			Algorithm: int64(webauthncose.AlgES256),
+		},
+		Curve:  1, // P-256
+		XCoord: xBytes,
+		YCoord: yBytes,
+	}
+	pubKeyBytes, err := webauthncbor.Marshal(coseKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawCredID := []byte("farmwell-pwa-test-credential-id")
+	encodedCredID := base64.RawURLEncoding.EncodeToString(rawCredID)
+	cred := webauthn.Credential{
+		ID:        rawCredID,
+		PublicKey: pubKeyBytes,
+		Flags: webauthn.CredentialFlags{
+			UserPresent:    true,
+			UserVerified:   true,
+			BackupEligible: true,
+			BackupState:    true,
+		},
+		Authenticator: webauthn.Authenticator{
+			SignCount: 1,
+		},
+	}
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var credMap map[string]any
+	if err := json.Unmarshal(credJSON, &credMap); err != nil {
+		t.Fatal(err)
+	}
+
+	pk := models.Passkey{
+		UserID:       user.ID,
+		Name:         "Chrome on Android",
+		CredentialID: encodedCredID,
+		Credential:   db.NewJSON(credMap),
+	}
+	if err := model.Create(client.Context(), &pk); err != nil {
+		t.Fatal(err)
+	}
+
+	optsRes := client.GetJSON("/passkeys/login/options").AssertOK()
+	var optsPayload struct {
+		Options struct {
+			Challenge string `json:"challenge"`
+			RPID      string `json:"rpId"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal([]byte(optsRes.Body), &optsPayload); err != nil {
+		t.Fatalf("failed to parse login options: %v (%s)", err, optsRes.Body)
+	}
+	if optsPayload.Options.Challenge == "" || optsPayload.Options.RPID != "app.farmwell.test" {
+		t.Fatalf("unexpected login options: %s", optsRes.Body)
+	}
+
+	clientDataJSON, err := json.Marshal(map[string]any{
+		"type":        "webauthn.get",
+		"challenge":   optsPayload.Options.Challenge,
+		"origin":      testOrigin,
+		"crossOrigin": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rpIDHash := sha256.Sum256([]byte(optsPayload.Options.RPID))
+	authData := make([]byte, 37)
+	copy(authData[:32], rpIDHash[:])
+	authData[32] = 0x1d // UP | UV | BE | BS
+	binary.BigEndian.PutUint32(authData[33:37], 2)
+
+	clientDataHash := sha256.Sum256(clientDataJSON)
+	signedData := append(append([]byte{}, authData...), clientDataHash[:]...)
+	digest := sha256.Sum256(signedData)
+	signature, err := ecdsa.SignASN1(rand.Reader, privKey, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mac := hmac.New(sha256.New, []byte(testAppKey))
+	mac.Write([]byte("farmwell-passkey-user:"))
+	mac.Write([]byte(strconv.FormatInt(user.ID, 10)))
+	userHandle := mac.Sum(nil)
+
+	assertion := map[string]any{
+		"id":                      encodedCredID,
+		"rawId":                   encodedCredID,
+		"type":                    "public-key",
+		"authenticatorAttachment": "platform",
+		"clientExtensionResults":  map[string]any{},
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataJSON),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(signature),
+			"userHandle":        base64.RawURLEncoding.EncodeToString(userHandle),
+		},
+	}
+
+	loginRes := client.PostJSON("/passkeys/login", map[string]any{
+		"credential": assertion,
+	}).AssertOK()
+
+	var loginBody struct {
+		Redirect string `json:"redirect"`
+	}
+	if err := json.Unmarshal([]byte(loginRes.Body), &loginBody); err != nil || loginBody.Redirect == "" {
+		t.Fatalf("expected redirect JSON from passkey login, got %s (%v)", loginRes.Body, err)
+	}
+
+	client.Refresh(&pk)
+	if pk.LastUsedAt == nil {
+		t.Fatalf("expected passkey last_used_at to be updated after login")
+	}
+
+	profileRes := client.Get("/settings/profile").AssertOK()
+	if !strings.Contains(profileRes.Body, *user.Email) {
+		t.Fatalf("expected authenticated profile page for %s after passkey login", *user.Email)
+	}
 }
 
 func TestPhoneOTPLoginWithInfobipAndKudiSMS(t *testing.T) {
