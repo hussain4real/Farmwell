@@ -17,19 +17,79 @@ const STATIC_ROUTES = new Map([
     ['/robots.txt', { body: robots, contentType: 'text/plain; charset=utf-8' }],
 ]);
 
+const GA_MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{4,32}$/;
+
 const CONTENT_SECURITY_POLICY = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
     'font-src data:',
-    'img-src https://app.farmwell.app',
-    'script-src https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/',
-    "connect-src 'self'",
+    'img-src https://app.farmwell.app https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com',
+    'script-src https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/ https://www.googletagmanager.com https://farmwell.app/ga-init.js',
+    "connect-src 'self' https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com",
     "base-uri 'none'",
     "frame-ancestors 'none'",
 ].join('; ');
 
+function resolveGaMeasurementId(env) {
+    if (env?.REHEARSAL_MODE === 'true') {
+        return '';
+    }
+
+    const value =
+        typeof env?.GA_MEASUREMENT_ID === 'string'
+            ? env.GA_MEASUREMENT_ID.trim()
+            : '';
+
+    return GA_MEASUREMENT_ID_PATTERN.test(value) ? value : '';
+}
+
+function injectGaScripts(html, measurementId) {
+    if (!measurementId) {
+        return html;
+    }
+
+    const snippet = [
+        `<script async src="https://www.googletagmanager.com/gtag/js?id=${measurementId}"></script>`,
+        '<script defer src="/ga-init.js"></script>',
+    ].join('\n    ');
+
+    return html.replace('</head>', `    ${snippet}\n</head>`);
+}
+
+function gaInitScript(measurementId) {
+    return [
+        'window.dataLayer = window.dataLayer || [];',
+        'function gtag(){window.dataLayer.push(arguments);}',
+        'window.gtag = gtag;',
+        "gtag('js', new Date());",
+        "var safePath = '/';",
+        "var safeLocation = window.location.origin + '/';",
+        "var safeReferrer = '';",
+        'try {',
+        '    var parsedUrl = new URL(window.location.href);',
+        '    var allowedParams = { utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1, utm_id: 1, plan: 1, billing: 1, tab: 1, period: 1, range: 1 };',
+        '    var safeParams = new URLSearchParams();',
+        '    parsedUrl.searchParams.forEach(function(value, key) {',
+        '        if (allowedParams[key]) safeParams.append(key, value);',
+        '    });',
+        '    var safeQuery = safeParams.toString();',
+        "    safePath = safeQuery ? (parsedUrl.pathname || '/') + '?' + safeQuery : (parsedUrl.pathname || '/');",
+        '    safeLocation = parsedUrl.origin + safePath;',
+        '    if (document.referrer) {',
+        '        var parsedReferrer = new URL(document.referrer);',
+        "        if (parsedReferrer.protocol === 'http:' || parsedReferrer.protocol === 'https:') {",
+        "            safeReferrer = parsedReferrer.origin + '/';",
+        '        }',
+        '    }',
+        '} catch (e) {}',
+        "gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer });",
+        `gtag('config', '${measurementId}');`,
+        '',
+    ].join('\n');
+}
+
 export default {
-    fetch(request) {
+    fetch(request, env) {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
             return new Response(null, {
                 status: 405,
@@ -38,9 +98,49 @@ export default {
         }
 
         const url = new URL(request.url);
+        const gaMeasurementId = resolveGaMeasurementId(env);
+
+        if (url.pathname === '/ga-init.js') {
+            if (!gaMeasurementId) {
+                return new Response(null, {
+                    status: 404,
+                    headers: { 'Cache-Control': 'no-store' },
+                });
+            }
+
+            if (url.hostname === 'www.farmwell.app' || url.protocol !== 'https:') {
+                const target = new URL('https://farmwell.app/ga-init.js');
+
+                return new Response(null, {
+                    status: 302,
+                    headers: {
+                        'Cache-Control': 'no-store',
+                        Location: target.href,
+                    },
+                });
+            }
+
+            return new Response(
+                request.method === 'HEAD'
+                    ? null
+                    : gaInitScript(gaMeasurementId),
+                {
+                    headers: {
+                        'Cache-Control': 'public, max-age=300',
+                        'Content-Type': 'application/javascript; charset=utf-8',
+                        'X-Content-Type-Options': 'nosniff',
+                    },
+                },
+            );
+        }
+
         const route = STATIC_ROUTES.get(url.pathname);
 
-        if (!route || url.hostname === 'www.farmwell.app' || url.protocol !== 'https:') {
+        if (
+            !route ||
+            url.hostname === 'www.farmwell.app' ||
+            url.protocol !== 'https:'
+        ) {
             const target = new URL(
                 route ? 'https://farmwell.app' : 'https://app.farmwell.app',
             );
@@ -57,7 +157,11 @@ export default {
             url.pathname === '/' &&
             url.searchParams.get('refresh-homepage') === '1';
 
-        return new Response(request.method === 'HEAD' ? null : route.body, {
+        const body = route.contentType.startsWith('text/html')
+            ? injectGaScripts(route.body, gaMeasurementId)
+            : route.body;
+
+        return new Response(request.method === 'HEAD' ? null : body, {
             headers: {
                 'Cache-Control': refreshHomepageCache
                     ? 'no-store'

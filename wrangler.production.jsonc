@@ -38,7 +38,8 @@
         "AI_CLASSIFICATION_MODEL": "gemini-decision-1",
         "WHATSAPP_CLOUD_ENABLED": "true",
         "WHATSAPP_CLOUD_API_VERSION": "v25.0",
-        "WEB_INACTIVITY_TIMEOUT_MS": "90000"
+        "WEB_INACTIVITY_TIMEOUT_MS": "90000",
+        "GA_MEASUREMENT_ID": "G-BS508JY87X"
     },
     "observability": { "enabled": true },
     "tail_consumers": [

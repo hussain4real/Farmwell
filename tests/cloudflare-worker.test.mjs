@@ -68,9 +68,19 @@ test('the public homepage serves farm information, JSON-LD, CSP, and account lin
 
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+    const csp = response.headers.get('content-security-policy') ?? '';
     assert.match(
-        response.headers.get('content-security-policy') ?? '',
-        /script-src https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js/,
+        csp,
+        /script-src https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js\/ https:\/\/www\.googletagmanager\.com https:\/\/farmwell\.app\/ga-init\.js/,
+    );
+    assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
+    assert.match(
+        csp,
+        /connect-src 'self' https:\/\/\*\.google-analytics\.com https:\/\/analytics\.google\.com https:\/\/\*\.analytics\.google\.com https:\/\/\*\.googletagmanager\.com/,
+    );
+    assert.match(
+        csp,
+        /img-src https:\/\/app\.farmwell\.app https:\/\/\*\.google-analytics\.com https:\/\/analytics\.google\.com https:\/\/\*\.analytics\.google\.com https:\/\/\*\.googletagmanager\.com/,
     );
     const html = await response.text();
     assert.match(html, /Run your entire farm from stocking or planting/);
@@ -81,10 +91,160 @@ test('the public homepage serves farm information, JSON-LD, CSP, and account lin
     assert.match(html, /href="\/terms"/);
     assert.match(html, /"@type":"SoftwareApplication"/);
     assert.match(html, /"@type":"FAQPage"/);
+    assert.doesNotMatch(html, /googletagmanager\.com\/gtag\/js/);
+    assert.doesNotMatch(html, /\/ga-init\.js/);
     assert.doesNotMatch(
         html,
         /<script(?![^>]*type="application\/(?:ld\+)?json")/i,
     );
+});
+
+test('the public homepage injects GA4 scripts and serves /ga-init.js only when GA_MEASUREMENT_ID is valid', async () => {
+    const gaEnv = { GA_MEASUREMENT_ID: 'G-BS508JY87X' };
+
+    for (const path of ['/', '/pricing', '/privacy', '/terms']) {
+        const res = homepageWorker.fetch(
+            new Request(`https://farmwell.app${path}`),
+            gaEnv,
+        );
+        assert.equal(res.status, 200);
+        const html = await res.text();
+        assert.match(
+            html,
+            /<script async src="https:\/\/www\.googletagmanager\.com\/gtag\/js\?id=G-BS508JY87X"><\/script>/,
+        );
+        assert.match(html, /<script defer src="\/ga-init\.js"><\/script>/);
+        assert.doesNotMatch(html, /\{\{if/);
+        assert.doesNotMatch(
+            html,
+            /<script(?![^>]*type="application\/(?:ld\+)?json")(?![^>]*\bsrc=)[^>]*>/i,
+        );
+    }
+
+    const sitemap = homepageWorker.fetch(
+        new Request('https://farmwell.app/sitemap.xml'),
+        gaEnv,
+    );
+    assert.doesNotMatch(await sitemap.text(), /gtag\/js/);
+
+    const robots = homepageWorker.fetch(
+        new Request('https://farmwell.app/robots.txt'),
+        gaEnv,
+    );
+    assert.doesNotMatch(await robots.text(), /gtag\/js/);
+
+    const gaInit = homepageWorker.fetch(
+        new Request('https://farmwell.app/ga-init.js'),
+        gaEnv,
+    );
+    assert.equal(gaInit.status, 200);
+    assert.equal(
+        gaInit.headers.get('content-type'),
+        'application/javascript; charset=utf-8',
+    );
+    const gaInitBody = await gaInit.text();
+    assert.match(
+        gaInitBody,
+        /gtag\('set', \{ page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer \}\);/,
+    );
+    assert.match(
+        gaInitBody,
+        /gtag\('config', 'G-BS508JY87X'\);/,
+    );
+
+    const gaInitHead = homepageWorker.fetch(
+        new Request('https://farmwell.app/ga-init.js', { method: 'HEAD' }),
+        gaEnv,
+    );
+    assert.equal(gaInitHead.status, 200);
+    assert.equal(gaInitHead.body, null);
+
+    const gaInitWww = homepageWorker.fetch(
+        new Request('https://www.farmwell.app/ga-init.js'),
+        gaEnv,
+    );
+    assert.equal(gaInitWww.status, 302);
+    assert.equal(
+        gaInitWww.headers.get('location'),
+        'https://farmwell.app/ga-init.js',
+    );
+
+    const gaInitUnset = homepageWorker.fetch(
+        new Request('https://farmwell.app/ga-init.js'),
+    );
+    assert.equal(gaInitUnset.status, 404);
+
+    const invalidEnv = { GA_MEASUREMENT_ID: 'invalid' };
+    const invalidPage = homepageWorker.fetch(
+        new Request('https://farmwell.app/'),
+        invalidEnv,
+    );
+    assert.doesNotMatch(await invalidPage.text(), /googletagmanager\.com\/gtag\/js/);
+    const invalidInit = homepageWorker.fetch(
+        new Request('https://farmwell.app/ga-init.js'),
+        invalidEnv,
+    );
+    assert.equal(invalidInit.status, 404);
+
+    const rehearsalEnv = {
+        GA_MEASUREMENT_ID: 'G-BS508JY87X',
+        REHEARSAL_MODE: 'true',
+    };
+    const rehearsalPage = homepageWorker.fetch(
+        new Request('https://farmwell.app/'),
+        rehearsalEnv,
+    );
+    assert.doesNotMatch(
+        await rehearsalPage.text(),
+        /googletagmanager\.com\/gtag\/js/,
+    );
+    const rehearsalInit = homepageWorker.fetch(
+        new Request('https://farmwell.app/ga-init.js'),
+        rehearsalEnv,
+    );
+    assert.equal(rehearsalInit.status, 404);
+});
+
+test('cloudflare-worker forwards GA_MEASUREMENT_ID except in rehearsal mode and wrangler configs match', async () => {
+    const getContainerEnvironment = vm.runInNewContext(
+        `${source}\ncontainerEnvironment;`,
+        {
+            URL,
+            DurableObject: class {},
+        },
+    );
+
+    const baseEnv = {
+        DB_URL: 'postgres://db-pooler.example/test',
+        CLOUDFLARE_ACCOUNT_ID: 'test-account',
+    };
+
+    assert.equal(getContainerEnvironment(baseEnv).GA_MEASUREMENT_ID, '');
+    assert.equal(
+        getContainerEnvironment({
+            ...baseEnv,
+            GA_MEASUREMENT_ID: 'G-BS508JY87X',
+        }).GA_MEASUREMENT_ID,
+        'G-BS508JY87X',
+    );
+    assert.equal(
+        getContainerEnvironment({
+            ...baseEnv,
+            GA_MEASUREMENT_ID: 'G-BS508JY87X',
+            REHEARSAL_MODE: 'true',
+        }).GA_MEASUREMENT_ID,
+        '',
+    );
+
+    const [prodConfig, homepageConfig, stagingConfig] = await Promise.all([
+        readFile(new URL('../wrangler.production.jsonc', import.meta.url), 'utf8').then(JSON.parse),
+        readFile(new URL('../wrangler.homepage.jsonc', import.meta.url), 'utf8').then(JSON.parse),
+        readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8').then(JSON.parse),
+    ]);
+
+    assert.equal(prodConfig.vars.GA_MEASUREMENT_ID, 'G-BS508JY87X');
+    assert.equal(homepageConfig.vars.GA_MEASUREMENT_ID, 'G-BS508JY87X');
+    assert.equal(Object.hasOwn(stagingConfig.vars, 'GA_MEASUREMENT_ID'), false);
 });
 
 test('the public pricing page serves NGN/USD pricing, comparison table, JSON-LD, and strict CSP', async () => {
