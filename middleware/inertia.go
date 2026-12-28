@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"context"
-	"strings"
 
 	"go.laravel.com/config"
 	"go.laravel.com/date"
@@ -125,18 +124,13 @@ func ShareInertia(r *web.Request) (inertia.Props, error) {
 	}
 
 	gaMeasurementID := ""
-	gtmContainerID := ""
 	if svc := services.From(ctx); svc != nil {
 		gaMeasurementID = svc.Analytics.GAMeasurementID
-		if user == nil && isPublicGTMPath(r.URL.Path) {
-			gtmContainerID = svc.Analytics.GTMContainerID
-		}
 	}
 
 	return inertia.Props{
 		"name":                   config.From(r).App.Name,
 		"gaMeasurementId":        gaMeasurementID,
-		"gtmContainerId":         gtmContainerID,
 		"status":                 status,
 		"auth.user":              user,
 		"canManagePlatform":      policies.IsSuperAdmin(user),
@@ -148,20 +142,6 @@ func ShareInertia(r *web.Request) (inertia.Props, error) {
 		"currentTeamFeatures":    currentTeamFeatures,
 		"teams":                  teams,
 	}, nil
-}
-
-func isPublicGTMPath(rawPath string) bool {
-	trimmed := strings.TrimSuffix(rawPath, "/")
-	if trimmed == "" {
-		trimmed = "/"
-	}
-
-	switch trimmed {
-	case "/", "/pricing":
-		return true
-	default:
-		return false
-	}
 }
 
 func resolveTeamFeatures(ctx context.Context, team *models.Team) (map[string]any, error) {

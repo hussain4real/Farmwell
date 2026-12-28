@@ -1,5 +1,4 @@
 export const GA_MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{4,32}$/;
-export const GTM_CONTAINER_ID_PATTERN = /^GTM-[A-Z0-9]{4,32}$/;
 
 const SAFE_QUERY_PARAMS = new Set([
     'utm_source',
@@ -114,34 +113,10 @@ type GtagFunction = (
     params?: Record<string, string>,
 ) => void;
 
-type AnalyticsScriptElement = {
-    async: boolean;
-    src: string;
-    parentNode?: {
-        insertBefore: (
-            newNode: AnalyticsScriptElement,
-            referenceNode: AnalyticsScriptElement,
-        ) => unknown;
-    } | null;
-};
-
-type AnalyticsDocument = {
-    referrer?: string;
-    createElement?: (tagName: 'script') => AnalyticsScriptElement;
-    getElementsByTagName?: (
-        tagName: 'script',
-    ) => ArrayLike<AnalyticsScriptElement>;
-    head?: {
-        appendChild: (node: AnalyticsScriptElement) => unknown;
-    } | null;
-};
-
 type AnalyticsWindow = {
-    location: { origin: string; reload?: () => void };
-    document?: AnalyticsDocument;
-    dataLayer?: unknown[];
+    location: { origin: string };
+    document?: { referrer?: string };
     gtag?: GtagFunction;
-    __FARMWELL_GTM_LOADED__?: boolean;
 };
 
 type NavigateEventDetail = {
@@ -150,7 +125,6 @@ type NavigateEventDetail = {
         url?: string;
         props?: {
             gaMeasurementId?: unknown;
-            gtmContainerId?: unknown;
         };
     };
 };
@@ -170,16 +144,6 @@ export function normalizeGaMeasurementId(value: unknown): string {
     const trimmed = value.trim();
 
     return GA_MEASUREMENT_ID_PATTERN.test(trimmed) ? trimmed : '';
-}
-
-export function normalizeGtmContainerId(value: unknown): string {
-    if (typeof value !== 'string') {
-        return '';
-    }
-
-    const trimmed = value.trim();
-
-    return GTM_CONTAINER_ID_PATTERN.test(trimmed) ? trimmed : '';
 }
 
 export function resolveAnalyticsTitle(component: unknown): string {
@@ -356,42 +320,6 @@ export function trackPageView({
     return pageLocation;
 }
 
-export function loadGtmContainer(
-    win: AnalyticsWindow | undefined,
-    containerId: unknown,
-): boolean {
-    const id = normalizeGtmContainerId(containerId);
-    const doc = win?.document;
-
-    if (!win || !id || win.__FARMWELL_GTM_LOADED__ || !doc?.createElement) {
-        return false;
-    }
-
-    const firstScript = doc.getElementsByTagName?.('script')[0];
-    const insertParent = firstScript?.parentNode ?? null;
-    const head = doc.head ?? null;
-
-    if ((!insertParent || !firstScript) && !head) {
-        return false;
-    }
-
-    const script = doc.createElement('script');
-    script.async = true;
-    script.src = `https://www.googletagmanager.com/gtm.js?id=${id}`;
-
-    win.dataLayer = win.dataLayer ?? [];
-    win.dataLayer.push({ 'gtm.start': Date.now(), event: 'gtm.js' });
-    win.__FARMWELL_GTM_LOADED__ = true;
-
-    if (insertParent && firstScript) {
-        insertParent.insertBefore(script, firstScript);
-    } else {
-        head?.appendChild(script);
-    }
-
-    return true;
-}
-
 export function initializeAnalytics(
     router: AnalyticsRouter,
     options?: {
@@ -414,20 +342,6 @@ export function initializeAnalytics(
 
     router.on('navigate', (event) => {
         const page = event.detail?.page;
-        const winNow = getWindow();
-        const gtmId = normalizeGtmContainerId(page?.props?.gtmContainerId);
-        const gtmLoaded = Boolean(winNow?.__FARMWELL_GTM_LOADED__);
-
-        if (gtmLoaded && !gtmId) {
-            winNow?.location.reload?.();
-
-            return;
-        }
-
-        if (!gtmLoaded && gtmId) {
-            loadGtmContainer(winNow, gtmId);
-        }
-
         const id = normalizeGaMeasurementId(page?.props?.gaMeasurementId);
         const url = page?.url;
 
