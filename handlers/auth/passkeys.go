@@ -31,8 +31,8 @@ const (
 )
 
 type StorePasskeyForm struct {
-	Name       string          `json:"name"`
-	Credential json.RawMessage `json:"credential"`
+	Name       string         `json:"name"`
+	Credential map[string]any `json:"credential"`
 }
 
 func (f *StorePasskeyForm) Rules() validation.Rules {
@@ -42,7 +42,7 @@ func (f *StorePasskeyForm) Rules() validation.Rules {
 }
 
 type PasskeyLoginForm struct {
-	Credential json.RawMessage `json:"credential"`
+	Credential map[string]any `json:"credential"`
 }
 
 func (f *PasskeyLoginForm) Rules() validation.Rules {
@@ -242,7 +242,14 @@ func StorePasskey(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	parsed, err := protocol.ParseCredentialCreationResponseBytes(form.Credential)
+	rawCredential, err := json.Marshal(form.Credential)
+	if err != nil {
+		return web.JSON(map[string]any{
+			"message": "Invalid passkey registration payload.",
+		}).WithStatus(http.StatusUnprocessableEntity)
+	}
+
+	parsed, err := protocol.ParseCredentialCreationResponseBytes(rawCredential)
 	if err != nil {
 		return web.JSON(map[string]any{
 			"message": "Invalid passkey registration payload.",
@@ -355,7 +362,14 @@ func PasskeyLogin(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	parsed, err := protocol.ParseCredentialRequestResponseBytes(form.Credential)
+	rawCredential, err := json.Marshal(form.Credential)
+	if err != nil {
+		return web.JSON(map[string]any{
+			"message": "Invalid passkey assertion payload.",
+		}).WithStatus(http.StatusUnprocessableEntity)
+	}
+
+	parsed, err := protocol.ParseCredentialRequestResponseBytes(rawCredential)
 	if err != nil {
 		return web.JSON(map[string]any{
 			"message": "Invalid passkey assertion payload.",
