@@ -2,11 +2,14 @@ package platform
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/inertia"
 	"go.laravel.com/model"
@@ -15,6 +18,7 @@ import (
 	"go.laravel.com/web"
 
 	"app/actions/audit"
+	billingactions "app/actions/billing"
 	"app/actions/teams"
 	"app/enums"
 	"app/models"
@@ -857,6 +861,13 @@ func UpdateWorkspacePlan(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
+	if _, recErr := billingactions.ReconcilePendingSubscriptionCreateForTeam(r, routeTeam.ID); recErr != nil {
+		slog.WarnContext(r, "Failed to correlate pending Paystack subscription.create event before platform workspace plan update.",
+			"team_id", routeTeam.ID,
+			"error", recErr,
+		)
+	}
+
 	actor := models.CurrentUser(r)
 	if err := db.Transaction(r, func(ctx context.Context) error {
 		lockedTeam, err := model.Query[models.Team]().
@@ -866,6 +877,17 @@ func UpdateWorkspacePlan(r *web.Request) *web.Response {
 			First(ctx)
 		if err != nil {
 			return err
+		}
+
+		sub, subErr := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("team_id", lockedTeam.ID).
+			First(ctx)
+		if subErr != nil && !isNotFound(subErr) {
+			return subErr
+		}
+		if subErr == nil && billingactions.SubscriptionBlocksPlanOverride(sub, date.Now(ctx).UTC()) {
+			return billingactions.ErrManagedSubscriptionPlanOverride
 		}
 
 		previousPlan, err := teams.ResolveWorkspacePlan(ctx, &lockedTeam)
@@ -878,14 +900,7 @@ func UpdateWorkspacePlan(r *web.Request) *web.Response {
 			return err
 		}
 
-		sub, subErr := model.Query[models.WorkspaceSubscription]().
-			LockForUpdate().
-			WhereEq("team_id", lockedTeam.ID).
-			First(ctx)
-		if subErr != nil && !isNotFound(subErr) {
-			return subErr
-		}
-		if subErr == nil && (sub.PaystackSubscriptionCode == nil || strings.TrimSpace(*sub.PaystackSubscriptionCode) == "") {
+		if subErr == nil && !billingactions.HasPaystackBillingMetadata(sub) {
 			nextStatus := enums.SubscriptionStatusActive
 			if newPlan == enums.WorkspacePlanStarter {
 				nextStatus = enums.SubscriptionStatusCanceled
@@ -894,6 +909,12 @@ func UpdateWorkspacePlan(r *web.Request) *web.Response {
 				"plan":          newPlan.String(),
 				"status":        nextStatus.String(),
 				"trial_ends_at": nil,
+			}); err != nil {
+				return err
+			}
+		} else if subErr == nil && enums.SubscriptionStatus(sub.Status) == enums.SubscriptionStatusNonRenewing {
+			if err := model.Update(ctx, &sub, db.Values{
+				"status": enums.SubscriptionStatusExpired.String(),
 			}); err != nil {
 				return err
 			}
@@ -912,6 +933,12 @@ func UpdateWorkspacePlan(r *web.Request) *web.Response {
 		})
 		return err
 	}); err != nil {
+		if errors.Is(err, billingactions.ErrManagedSubscriptionPlanOverride) {
+			return web.Invalid("plan", err.Error())
+		}
+		if isNotFound(err) {
+			return web.Abort(http.StatusNotFound)
+		}
 		return web.Fail(err)
 	}
 

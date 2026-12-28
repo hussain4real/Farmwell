@@ -78,7 +78,8 @@ func PrepareTeamSubscriptionForDeletionTx(tx context.Context, team *models.Team,
 
 	hasPaystackMeta := subCode != "" ||
 		(sub.PaystackCustomerCode != nil && strings.TrimSpace(*sub.PaystackCustomerCode) != "") ||
-		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "")
+		(sub.PaystackPlanCode != nil && strings.TrimSpace(*sub.PaystackPlanCode) != "") ||
+		(sub.PaystackAuthorizationCode != nil && strings.TrimSpace(*sub.PaystackAuthorizationCode) != "")
 
 	status := enums.SubscriptionStatus(sub.Status)
 	var remotelyActive bool

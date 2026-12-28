@@ -5562,6 +5562,285 @@ func TestBillingInvoicePaymentFailedWebhookRollsBackWhenNotificationQueueingFail
 	}
 }
 
+func TestBillingPlatformPlanOverridePreservesSyncingAndManagedPaystackSubscriptions(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		disabledCalls []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/subscription/disable" {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "Subscription disabled"})
+			return
+		}
+		http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	monthly := enums.BillingIntervalMonthly.String()
+	admin := newSuperAdmin(client)
+	adminClient := client.ActingAs(&admin).From("/platform")
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Sub-case A: Active Paystack subscription awaiting subscription.create is blocked from override,
+	// stays active, correlates subsequent subscription.create, and can still be canceled cleanly.
+	ownerA := client.Create(factories.User)
+	teamA, _ := billingSeedWorkspace(t, client, "Plat Sync Farm", "plat-sync-farm", enums.WorkspacePlanPro, ownerA)
+	custA, planA, emailA := "CUS_plat_sync", "PLN_pro_monthly", "plat-sync@farmwell.test"
+	startA, endA := now.Add(-1*time.Hour), now.Add(30*24*time.Hour)
+	subA := models.WorkspaceSubscription{
+		TeamID:               teamA.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode: &custA,
+		PaystackPlanCode:     &planA,
+		BillingEmail:         &emailA,
+		CurrentPeriodStart:   &startA,
+		CurrentPeriodEnd:     &endA,
+	}
+	if err := model.Create(client.Context(), &subA); err != nil {
+		t.Fatal(err)
+	}
+
+	adminClient.Patch("/platform/workspaces/"+teamA.Slug+"/plan", url.Values{
+		"plan":   {"starter"},
+		"reason": {"Test override while syncing"},
+	}).AssertRedirectBackWithErrors("plan")
+
+	subAAfterBlock, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamA.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subAAfterBlock.Status != enums.SubscriptionStatusActive.String() || subAAfterBlock.Plan != enums.WorkspacePlanPro.String() {
+		t.Fatalf("expected subA to stay active/pro when blocked, got %+v", subAAfterBlock)
+	}
+	if cnt, err := db.Table("audit_events").Where("team_id", "=", teamA.ID).Where("action", "=", "platform.workspace_plan_updated").Count(client.Context()); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 platform.workspace_plan_updated audit events, got count=%d err=%v", cnt, err)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_plat_sync",
+			"email_token": "tok_plat_sync",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_plat_sync", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, endA.Format(time.RFC3339), emailA)))
+
+	subACorrelated, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamA.ID).First(client.Context())
+	if err != nil || subACorrelated.PaystackSubscriptionCode == nil || *subACorrelated.PaystackSubscriptionCode != "SUB_plat_sync" ||
+		subACorrelated.PaystackEmailToken == nil || *subACorrelated.PaystackEmailToken != "tok_plat_sync" {
+		t.Fatalf("expected SUB_plat_sync:tok_plat_sync correlated after blocked override, got %+v err=%v", subACorrelated, err)
+	}
+
+	client.ActingAs(&ownerA).WithoutRedirects().
+		Post(middleware.TeamPath(teamA.Slug, "billing/cancel"), url.Values{}).
+		AssertRedirect(middleware.TeamPath(teamA.Slug, "billing"))
+
+	mu.Lock()
+	gotCalls := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls) != 1 || gotCalls[0] != "SUB_plat_sync:tok_plat_sync" {
+		t.Fatalf("expected [SUB_plat_sync:tok_plat_sync] disabled, got %v", gotCalls)
+	}
+
+	// Sub-case B: Preserved subscription.create is correlated on override attempt, and override stays blocked while active.
+	ownerB := client.Create(factories.User)
+	teamB, _ := billingSeedWorkspace(t, client, "Plat Reconcile Farm", "plat-reconcile-farm", enums.WorkspacePlanPro, ownerB)
+	custB, planB, emailB := "CUS_plat_rec", "PLN_pro_monthly", "plat-rec@farmwell.test"
+	subB := models.WorkspaceSubscription{
+		TeamID:               teamB.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode: &custB,
+		PaystackPlanCode:     &planB,
+		BillingEmail:         &emailB,
+		CurrentPeriodStart:   &startA,
+		CurrentPeriodEnd:     &endA,
+	}
+	if err := model.Create(client.Context(), &subB); err != nil {
+		t.Fatal(err)
+	}
+	recPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_plat_reconciled",
+			"email_token": "tok_plat_reconciled",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_plat_rec", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, endA.Format(time.RFC3339), emailB)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "plat-reconcile-create-ev",
+		"event_type": "subscription.create",
+		"payload":    recPayload,
+		"created_at": now.Add(-10 * time.Minute),
+		"updated_at": now.Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("insert preserved subscription.create: %v", err)
+	}
+
+	adminClient.Patch("/platform/workspaces/"+teamB.Slug+"/plan", url.Values{
+		"plan":   {"starter"},
+		"reason": {"Attempt override with preserved create"},
+	}).AssertRedirectBackWithErrors("plan")
+
+	subBAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamB.ID).First(client.Context())
+	if err != nil || subBAfter.Status != enums.SubscriptionStatusActive.String() ||
+		subBAfter.PaystackSubscriptionCode == nil || *subBAfter.PaystackSubscriptionCode != "SUB_plat_reconciled" ||
+		subBAfter.PaystackEmailToken == nil || *subBAfter.PaystackEmailToken != "tok_plat_reconciled" {
+		t.Fatalf("expected active subscription with SUB_plat_reconciled:tok_plat_reconciled correlated, got %+v err=%v", subBAfter, err)
+	}
+
+	// Sub-case C: Locally expired remote Paystack subscription (canceled_at=nil) and active non_renewing are both blocked.
+	ownerC1 := client.Create(factories.User)
+	teamC1, _ := billingSeedWorkspace(t, client, "Plat Expired Remote", "plat-expired-remote", enums.WorkspacePlanStarter, ownerC1)
+	authC1 := "AUTH_plat_exp"
+	pastEnd := now.Add(-2 * 24 * time.Hour)
+	subC1 := models.WorkspaceSubscription{
+		TeamID:                    teamC1.ID,
+		Plan:                      enums.WorkspacePlanPro.String(),
+		BillingInterval:           &monthly,
+		Status:                    enums.SubscriptionStatusExpired.String(),
+		PaystackAuthorizationCode: &authC1,
+		CurrentPeriodEnd:          &pastEnd,
+	}
+	if err := model.Create(client.Context(), &subC1); err != nil {
+		t.Fatal(err)
+	}
+	adminClient.Patch("/platform/workspaces/"+teamC1.Slug+"/plan", url.Values{
+		"plan":   {"investor"},
+		"reason": {"Override locally expired remote"},
+	}).AssertRedirectBackWithErrors("plan")
+
+	ownerC2 := client.Create(factories.User)
+	teamC2, _ := billingSeedWorkspace(t, client, "Plat Active NR", "plat-active-nr", enums.WorkspacePlanPro, ownerC2)
+	custC2, codeC2 := "CUS_plat_nr", "SUB_plat_nr"
+	canceledAt := now.Add(-1 * time.Hour)
+	subC2 := models.WorkspaceSubscription{
+		TeamID:                   teamC2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusNonRenewing.String(),
+		PaystackCustomerCode:     &custC2,
+		PaystackSubscriptionCode: &codeC2,
+		CurrentPeriodEnd:         &endA,
+		CanceledAt:               &canceledAt,
+	}
+	if err := model.Create(client.Context(), &subC2); err != nil {
+		t.Fatal(err)
+	}
+	adminClient.Patch("/platform/workspaces/"+teamC2.Slug+"/plan", url.Values{
+		"plan":   {"starter"},
+		"reason": {"Override active non_renewing"},
+	}).AssertRedirectBackWithErrors("plan")
+
+	// Sub-case D: Terminally canceled and elapsed non_renewing Paystack subscriptions can be overridden without resurrecting active status.
+	ownerD1 := client.Create(factories.User)
+	teamD1, _ := billingSeedWorkspace(t, client, "Plat Canceled Farm", "plat-canceled-farm", enums.WorkspacePlanStarter, ownerD1)
+	custD1, codeD1 := "CUS_plat_can", "SUB_plat_can"
+	subD1 := models.WorkspaceSubscription{
+		TeamID:                   teamD1.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusCanceled.String(),
+		PaystackCustomerCode:     &custD1,
+		PaystackSubscriptionCode: &codeD1,
+		CanceledAt:               &canceledAt,
+	}
+	if err := model.Create(client.Context(), &subD1); err != nil {
+		t.Fatal(err)
+	}
+	adminClient.Patch("/platform/workspaces/"+teamD1.Slug+"/plan", url.Values{
+		"plan":   {"investor"},
+		"reason": {"Comp investor after cancel"},
+	}).AssertRedirect("/platform")
+
+	subD1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamD1.ID).First(client.Context())
+	if err != nil || subD1After.Status != enums.SubscriptionStatusCanceled.String() || subD1After.Plan != enums.WorkspacePlanPro.String() {
+		t.Fatalf("expected canceled Paystack history preserved, got %+v err=%v", subD1After, err)
+	}
+	planD1, err := teamactions.ResolveWorkspacePlan(client.Context(), &teamD1)
+	if err != nil || planD1 != enums.WorkspacePlanInvestor {
+		t.Fatalf("expected resolved plan investor for canceled override, got %q err=%v", planD1, err)
+	}
+
+	ownerD2 := client.Create(factories.User)
+	teamD2, _ := billingSeedWorkspace(t, client, "Plat Elapsed NR", "plat-elapsed-nr", enums.WorkspacePlanStarter, ownerD2)
+	custD2, codeD2 := "CUS_plat_el_nr", "SUB_plat_el_nr"
+	subD2 := models.WorkspaceSubscription{
+		TeamID:                   teamD2.ID,
+		Plan:                     enums.WorkspacePlanPro.String(),
+		BillingInterval:          &monthly,
+		Status:                   enums.SubscriptionStatusNonRenewing.String(),
+		PaystackCustomerCode:     &custD2,
+		PaystackSubscriptionCode: &codeD2,
+		CurrentPeriodEnd:         &pastEnd,
+		CanceledAt:               &canceledAt,
+	}
+	if err := model.Create(client.Context(), &subD2); err != nil {
+		t.Fatal(err)
+	}
+	adminClient.Patch("/platform/workspaces/"+teamD2.Slug+"/plan", url.Values{
+		"plan":   {"investor"},
+		"reason": {"Comp investor after elapsed non_renewing"},
+	}).AssertRedirect("/platform")
+
+	subD2After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamD2.ID).First(client.Context())
+	if err != nil || subD2After.Status != enums.SubscriptionStatusExpired.String() || subD2After.CanceledAt == nil {
+		t.Fatalf("expected elapsed non_renewing transitioned to expired preserving canceled_at, got %+v err=%v", subD2After, err)
+	}
+	planD2, err := teamactions.ResolveWorkspacePlan(client.Context(), &teamD2)
+	if err != nil || planD2 != enums.WorkspacePlanInvestor {
+		t.Fatalf("expected resolved plan investor for elapsed non_renewing override, got %q err=%v", planD2, err)
+	}
+
+	// Sub-case E: Unmanaged local trial (no Paystack metadata) can still be overridden to starter.
+	ownerE := client.Create(factories.User)
+	teamE, _ := billingSeedWorkspace(t, client, "Plat Unmanaged Trial", "plat-unmanaged-trial", enums.WorkspacePlanStarter, ownerE)
+	trialPlan := enums.WorkspacePlanPro.String()
+	trialEnds := now.Add(30 * 24 * time.Hour)
+	subE := models.WorkspaceSubscription{
+		TeamID:         teamE.ID,
+		Plan:           enums.WorkspacePlanStarter.String(),
+		Status:         enums.SubscriptionStatusTrialing.String(),
+		TrialPlan:      &trialPlan,
+		TrialStartedAt: &now,
+		TrialEndsAt:    &trialEnds,
+	}
+	if err := model.Create(client.Context(), &subE); err != nil {
+		t.Fatal(err)
+	}
+	adminClient.Patch("/platform/workspaces/"+teamE.Slug+"/plan", url.Values{
+		"plan":   {"starter"},
+		"reason": {"End unmanaged trial"},
+	}).AssertRedirect("/platform")
+
+	subEAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", teamE.ID).First(client.Context())
+	if err != nil || subEAfter.Status != enums.SubscriptionStatusCanceled.String() || subEAfter.TrialEndsAt != nil || subEAfter.Plan != enums.WorkspacePlanStarter.String() {
+		t.Fatalf("expected unmanaged trial canceled with trial_ends_at cleared, got %+v err=%v", subEAfter, err)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")
