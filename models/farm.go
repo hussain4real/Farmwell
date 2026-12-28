@@ -15,6 +15,7 @@ type Farm struct {
 	FarmType           string    `json:"farm_type"`
 	Location           *string   `json:"location"`
 	Status             string    `json:"status" db:",default"`
+	IsSample           bool      `json:"is_sample" db:",default"`
 	RegistrationNumber *string   `json:"registration_number"`
 	ContactName        *string   `json:"contact_name"`
 	ContactPhone       *string   `json:"contact_phone"`

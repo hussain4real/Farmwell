@@ -1001,4 +1001,3 @@ func TestOpenAIProviderStreamTextSanitizesStrictNullToolArgs(t *testing.T) {
 		t.Fatalf("expected sanitized streamed tool args, got %s", string(gotCalls[0].Arguments))
 	}
 }
-

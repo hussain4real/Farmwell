@@ -2,6 +2,7 @@ package teams
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	billingactions "app/actions/billing"
 	teamactions "app/actions/teams"
 	"app/enums"
 	"app/middleware"
@@ -314,8 +316,25 @@ func Destroy(r *web.Request) *web.Response {
 		return web.Invalid("name", "The team name does not match.")
 	}
 
+	if _, err := billingactions.ReconcilePendingSubscriptionCreateForTeam(r, team.ID); err != nil {
+		slog.WarnContext(r, "Failed to correlate pending Paystack subscription.create event before workspace deletion.",
+			"team_id", team.ID,
+			"error", err,
+		)
+	}
+
 	if err := teamactions.DeleteTeam(r, user, team); err != nil {
+		if errors.Is(err, teamactions.ErrTeamHasPendingBillingSync) {
+			return web.Invalid("name", err.Error())
+		}
 		return web.Fail(err)
+	}
+
+	if _, cleanupErr := billingactions.RetryPendingSubscriptionCleanupsForTeam(r, team.ID); cleanupErr != nil {
+		slog.WarnContext(r, "Failed to disable recurring Paystack subscription immediately after workspace deletion; will retry.",
+			"team_id", team.ID,
+			"error", cleanupErr,
+		)
 	}
 
 	support.SuccessToast("Team deleted.").Flash(r)

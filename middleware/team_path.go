@@ -45,6 +45,8 @@ var teamSecondSegments = map[string]bool{
 	"investor-agreements": true,
 	"evidence":            true,
 	"investor-evidence":   true,
+	"billing":             true,
+	"sample-farm":         true,
 }
 
 // TeamPath builds an external team-scoped URL path without ever emitting the internal /_t prefix.

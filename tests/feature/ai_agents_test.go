@@ -1034,4 +1034,3 @@ func TestFarmwellAssistantInvestorPendingApprovalsStrictNullArgs(t *testing.T) {
 		}
 	})
 }
-

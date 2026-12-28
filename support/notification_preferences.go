@@ -18,11 +18,11 @@ const (
 var quietTimePattern = regexp.MustCompile(`^(\d{2}):(\d{2})$`)
 
 type NotificationPreferencesInput struct {
-	RawPreferences           map[string]any
-	FinanceEmailEnabled      bool
-	OperationsEmailEnabled   bool
-	Timezone                 string
-	PausedUntil              *time.Time
+	RawPreferences         map[string]any
+	FinanceEmailEnabled    bool
+	OperationsEmailEnabled bool
+	Timezone               string
+	PausedUntil            *time.Time
 }
 
 type NotificationPreferences struct {

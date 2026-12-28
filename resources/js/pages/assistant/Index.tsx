@@ -1,4 +1,10 @@
-import { Head, resetLayoutProps, setLayoutProps } from '@inertiajs/react';
+import {
+    Head,
+    Link,
+    resetLayoutProps,
+    setLayoutProps,
+    usePage,
+} from '@inertiajs/react';
 import {
     ArrowDown,
     ExternalLink,
@@ -132,7 +138,13 @@ export default function AssistantIndex({ initialConversationId }: Props) {
         scrollToBottom,
     });
 
+    const page = usePage();
     const currentTeamSlug = currentTeam?.slug ?? '';
+    const billing = page.props.currentTeamFeatures?.billing;
+    const isQuotaExhausted =
+        !isCrossWorkspaceContext &&
+        billing?.effectivePlan === 'starter' &&
+        billing?.canUseAssistant === false;
 
     useEffect(() => {
         setLayoutProps({
@@ -738,6 +750,38 @@ export default function AssistantIndex({ initialConversationId }: Props) {
                 </div>
 
                 <div className="mx-auto w-full max-w-3xl">
+                    {isQuotaExhausted && billing && (
+                        <div
+                            role="status"
+                            data-testid="assistant-quota-banner"
+                            className="mx-4 mb-2 flex flex-col gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between dark:text-amber-100"
+                        >
+                            <div className="space-y-0.5">
+                                <p className="font-medium">
+                                    Monthly Starter AI limit reached (
+                                    {billing.starterAiUsed}/
+                                    {billing.starterAiLimit})
+                                </p>
+                                <p className="text-xs text-amber-900/80 dark:text-amber-200/80">
+                                    Your past conversations remain readable and
+                                    pending actions can still be completed.
+                                    Upgrade to Pro Farm or Investor / Pilot for
+                                    unlimited prompts.
+                                </p>
+                            </div>
+                            <Button
+                                asChild
+                                size="sm"
+                                className="shrink-0 self-start sm:self-center"
+                            >
+                                <Link
+                                    href={routes.billing.show(currentTeamSlug)}
+                                >
+                                    View plans &amp; billing
+                                </Link>
+                            </Button>
+                        </div>
+                    )}
                     <AssistantComposer
                         key={activeTeam?.slug || currentTeamSlug || 'default'}
                         value={promptInput}

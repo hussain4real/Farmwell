@@ -18,10 +18,10 @@ const (
 )
 
 var (
-	ErrPlatformAccessExpired       = errors.New("the admin session has expired or is no longer authorized")
-	ErrPlatformAccessWrongTeam     = errors.New("exit the admin session before changing workspace")
-	ErrPlatformAccessReadOnly      = errors.New("this admin session is read-only")
-	ErrImpersonationTargetInvalid  = errors.New("super admins cannot impersonate themselves or another super admin")
+	ErrPlatformAccessExpired      = errors.New("the admin session has expired or is no longer authorized")
+	ErrPlatformAccessWrongTeam    = errors.New("exit the admin session before changing workspace")
+	ErrPlatformAccessReadOnly     = errors.New("this admin session is read-only")
+	ErrImpersonationTargetInvalid = errors.New("super admins cannot impersonate themselves or another super admin")
 )
 
 var platformAccessReadRoutes = []string{

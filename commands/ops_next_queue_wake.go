@@ -9,11 +9,13 @@ import (
 
 	"go.laravel.com/config"
 	"go.laravel.com/console"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/queue"
 
 	notifact "app/actions/notifications"
 	"app/enums"
+	"app/services"
 )
 
 // OpsNextQueueWake prints the earliest pending task reminder, notification delivery,
@@ -95,6 +97,20 @@ func (*OpsNextQueueWake) Run(ctx context.Context, c *console.Console) error {
 	}
 	if ts, ok := parseTimestampUnix(reservedRaw); ok {
 		deadlines = append(deadlines, ts+int64(queue.Lease.Seconds()))
+	}
+
+	if svc := services.From(ctx); svc != nil && svc.Paystack != nil && svc.Paystack.Enabled() {
+		pendingCleanups, err := db.Table("billing_subscription_cleanups").
+			WhereNull("completed_at").
+			Where("attempts", "<", 12).
+			Count(ctx)
+		if err != nil {
+			return err
+		}
+		if pendingCleanups > 0 {
+			nextCleanup := date.Now(ctx).UTC().Truncate(15 * time.Minute).Add(15 * time.Minute)
+			deadlines = append(deadlines, nextCleanup.Unix())
+		}
 	}
 
 	if len(deadlines) == 0 {

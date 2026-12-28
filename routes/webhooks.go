@@ -17,4 +17,8 @@ func Webhooks(route *routing.Router, _ *config.Config) {
 	route.Post("/webhooks/whatsapp", webhooks.Receive).
 		Middleware(middleware.ThrottlePerMinute(120).WithBucket("whatsapp-webhook")).
 		Name("webhooks.whatsapp.receive")
+
+	route.Post("/webhooks/paystack", webhooks.Paystack).
+		Middleware(middleware.ThrottlePerMinute(120).WithBucket("paystack-webhook")).
+		Name("webhooks.paystack.receive")
 }
