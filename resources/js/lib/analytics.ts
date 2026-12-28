@@ -357,9 +357,10 @@ export function initializeAnalytics(
         const page = event.detail?.page;
         const winNow = getWindow();
         const gtmId = normalizeGtmContainerId(page?.props?.gtmContainerId);
+        const gtmLoaded = Boolean(winNow?.__FARMWELL_GTM_LOADED__);
 
-        if (winNow?.__FARMWELL_GTM_LOADED__ && !gtmId) {
-            winNow.location.reload?.();
+        if ((gtmLoaded && !gtmId) || (!gtmLoaded && gtmId)) {
+            winNow?.location.reload?.();
 
             return;
         }

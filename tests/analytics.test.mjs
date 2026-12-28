@@ -313,7 +313,7 @@ test('initializeAnalytics tracks sanitized paths and component-derived titles wi
     ]);
 });
 
-test('initializeAnalytics reloads cleanly when navigating from a GTM-loaded page to a non-GTM page', () => {
+test('initializeAnalytics reloads cleanly when crossing between GTM-enabled and non-GTM pages', () => {
     const handlers = new Map();
     const router = {
         on(event, callback) {
@@ -392,4 +392,21 @@ test('initializeAnalytics reloads cleanly when navigating from a GTM-loaded page
     });
     assert.equal(reloadCount, 1);
     assert.equal(scheduled.length, 1);
+    scheduled.shift()();
+
+    // Non-GTM -> public (e.g. logout redirecting to /) triggers a full reload to load GTM and skips GA4 before reload.
+    onNavigate({
+        detail: {
+            page: {
+                component: 'Welcome',
+                url: '/',
+                props: {
+                    gaMeasurementId: 'G-BS508JY87X',
+                    gtmContainerId: 'GTM-MQJ2SB7C',
+                },
+            },
+        },
+    });
+    assert.equal(reloadCount, 2);
+    assert.equal(scheduled.length, 0);
 });
