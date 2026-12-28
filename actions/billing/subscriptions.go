@@ -46,6 +46,9 @@ var (
 	// ErrManagedSubscriptionPlanOverride indicates a workspace plan cannot be manually overridden
 	// while Paystack recurring billing is active, syncing, or still within a prepaid period.
 	ErrManagedSubscriptionPlanOverride = errors.New("cannot change workspace plan while Paystack billing is active or syncing; cancel recurring billing first")
+	// ErrPriorSubscriptionSyncPending indicates a replacement checkout cannot proceed while an active
+	// Paystack subscription is still awaiting its remote subscription code from Paystack.
+	ErrPriorSubscriptionSyncPending = errors.New("your current Paystack subscription is still syncing; please wait a moment and try again before changing plans")
 )
 
 // CheckoutResult returns the Paystack hosted checkout redirect details.
@@ -125,6 +128,19 @@ func InitializeCheckout(
 		WhereEq("team_id", team.ID).
 		First(ctx)
 	if subErr == nil {
+		if subscriptionAwaitingRemoteCode(existingSub) {
+			if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, nil, ""); recErr != nil {
+				slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event before checkout initialization.",
+					"team_id", team.ID,
+					"error", recErr,
+				)
+			} else if reconciled != nil {
+				existingSub = *reconciled
+			}
+			if subscriptionAwaitingRemoteCode(existingSub) {
+				return CheckoutResult{}, ErrPriorSubscriptionSyncPending
+			}
+		}
 		if existingSub.PaystackSubscriptionCode != nil {
 			priorSubCode = strings.TrimSpace(*existingSub.PaystackSubscriptionCode)
 		}
@@ -531,6 +547,23 @@ func SubscriptionBlocksPlanOverride(sub models.WorkspaceSubscription, now time.T
 		return false
 	default:
 		return true
+	}
+}
+
+func subscriptionAwaitingRemoteCode(sub models.WorkspaceSubscription) bool {
+	if !HasPaystackBillingMetadata(sub) {
+		return false
+	}
+	if sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "" {
+		return false
+	}
+	switch enums.SubscriptionStatus(sub.Status) {
+	case enums.SubscriptionStatusActive, enums.SubscriptionStatusPastDue:
+		return true
+	case enums.SubscriptionStatusExpired:
+		return sub.CanceledAt == nil
+	default:
+		return false
 	}
 }
 

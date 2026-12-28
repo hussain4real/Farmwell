@@ -5841,6 +5841,299 @@ func TestBillingPlatformPlanOverridePreservesSyncingAndManagedPaystackSubscripti
 	}
 }
 
+func TestBillingReplacementCheckoutBlockedWhilePriorSubscriptionCodeSyncing(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		initCalls      int
+		lastInitRef    string
+		initTeamByRef  = map[string]int64{}
+		initCustByRef  = map[string]string{}
+		initEmailByRef = map[string]string{}
+		disabledCalls  []string
+		verifyPaidAt   time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			teamID := teamIDFromRef(t, req.Reference)
+			mu.Lock()
+			initCalls++
+			lastInitRef = req.Reference
+			initTeamByRef[req.Reference] = teamID
+			initEmailByRef[req.Reference] = req.Email
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/" + req.Reference,
+					"access_code":       "acc_" + req.Reference,
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			mu.Lock()
+			teamID := initTeamByRef[ref]
+			cust := initCustByRef[ref]
+			email := initEmailByRef[ref]
+			paid := verifyPaidAt
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":        880001,
+					"status":    "success",
+					"reference": ref,
+					"amount":    4500000,
+					"currency":  "NGN",
+					"paid_at":   paid.Format(time.RFC3339),
+					"plan":      "PLN_investor_monthly",
+					"customer":  map[string]any{"customer_code": cust, "email": email},
+					"metadata":  map[string]any{"team_id": teamID, "plan": "investor", "billing_interval": "monthly"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "Subscription disabled"})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	verifyPaidAt = now
+	monthly := enums.BillingIntervalMonthly.String()
+	start := now.Add(-10 * time.Minute)
+	end := now.Add(30 * 24 * time.Hour)
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Sub-case A: Active Pro subscription without subscription_code blocks replacement checkout
+	// until subscription.create arrives, then records prior_subscription_code and disables it on replacement.
+	ownerA := client.Create(factories.User)
+	teamA, _ := billingSeedWorkspace(t, client, "Sync Checkout A", "sync-checkout-a", enums.WorkspacePlanPro, ownerA)
+	custA, planA, emailA := "CUS_sync_co_a", "PLN_pro_monthly", "sync-co-a@farmwell.test"
+	subA := models.WorkspaceSubscription{
+		TeamID:               teamA.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode: &custA,
+		PaystackPlanCode:     &planA,
+		BillingEmail:         &emailA,
+		CurrentPeriodStart:   &start,
+		CurrentPeriodEnd:     &end,
+	}
+	if err := model.Create(client.Context(), &subA); err != nil {
+		t.Fatal(err)
+	}
+
+	billingInertiaClient(client.ActingAs(&ownerA)).WithoutRedirects().
+		Post(middleware.TeamPath(teamA.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {emailA},
+		}).AssertRedirect(middleware.TeamPath(teamA.Slug, "billing"))
+
+	mu.Lock()
+	callsAfterBlock := initCalls
+	mu.Unlock()
+	if callsAfterBlock != 0 {
+		t.Fatalf("expected 0 Paystack initialize calls while syncing, got %d", callsAfterBlock)
+	}
+	if txCount, err := db.Table("billing_transactions").Where("team_id", "=", teamA.ID).Count(client.Context()); err != nil || txCount != 0 {
+		t.Fatalf("expected 0 billing_transactions created while syncing, got count=%d err=%v", txCount, err)
+	}
+	if _, err := billingactions.InitializeCheckout(
+		client.Context(),
+		&teamA,
+		&ownerA,
+		enums.WorkspacePlanInvestor,
+		enums.BillingIntervalMonthly,
+		emailA,
+		"https://app.farmwell.test/callback",
+	); !errors.Is(err, billingactions.ErrPriorSubscriptionSyncPending) {
+		t.Fatalf("expected ErrPriorSubscriptionSyncPending, got %v", err)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_pro_synced",
+			"email_token": "tok_pro_synced",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_sync_co_a", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, end.Format(time.RFC3339), emailA)))
+
+	billingInertiaClient(client.ActingAs(&ownerA)).
+		Post(middleware.TeamPath(teamA.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {emailA},
+		}).AssertStatus(http.StatusConflict)
+
+	mu.Lock()
+	refA := lastInitRef
+	initCustByRef[refA] = custA
+	callsAfterSync := initCalls
+	mu.Unlock()
+	if callsAfterSync != 1 {
+		t.Fatalf("expected 1 Paystack initialize call after sync, got %d", callsAfterSync)
+	}
+	txA, err := model.Query[models.BillingTransaction]().WhereEq("reference", refA).First(client.Context())
+	if err != nil || txA.Metadata == nil || txA.Metadata.V["prior_subscription_code"] != "SUB_pro_synced" {
+		t.Fatalf("expected prior_subscription_code=SUB_pro_synced on txA, got %+v err=%v", txA, err)
+	}
+
+	client.ActingAs(&ownerA).
+		Get(middleware.TeamPath(teamA.Slug, "billing/callback") + "?reference=" + url.QueryEscape(refA)).
+		AssertRedirect(middleware.TeamPath(teamA.Slug, "billing"))
+
+	mu.Lock()
+	gotCallsA := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCallsA) != 1 || gotCallsA[0] != "SUB_pro_synced:tok_pro_synced" {
+		t.Fatalf("expected [SUB_pro_synced:tok_pro_synced] disabled, got %v", gotCallsA)
+	}
+
+	// Sub-case B: Preserved subscription.create correlates automatically inside InitializeCheckout.
+	ownerB := client.Create(factories.User)
+	teamB, _ := billingSeedWorkspace(t, client, "Sync Checkout B", "sync-checkout-b", enums.WorkspacePlanPro, ownerB)
+	custB, planB, emailB := "CUS_sync_co_b", "PLN_pro_monthly", "sync-co-b@farmwell.test"
+	subB := models.WorkspaceSubscription{
+		TeamID:               teamB.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusActive.String(),
+		PaystackCustomerCode: &custB,
+		PaystackPlanCode:     &planB,
+		BillingEmail:         &emailB,
+		CurrentPeriodStart:   &start,
+		CurrentPeriodEnd:     &end,
+	}
+	if err := model.Create(client.Context(), &subB); err != nil {
+		t.Fatal(err)
+	}
+	recPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_rec_co",
+			"email_token": "tok_rec_co",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_sync_co_b", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, end.Format(time.RFC3339), emailB)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "sync-co-b-create-ev",
+		"event_type": "subscription.create",
+		"payload":    recPayload,
+		"created_at": now.Add(-5 * time.Minute),
+		"updated_at": now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("insert preserved subscription.create: %v", err)
+	}
+
+	billingInertiaClient(client.ActingAs(&ownerB)).
+		Post(middleware.TeamPath(teamB.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {emailB},
+		}).AssertStatus(http.StatusConflict)
+
+	mu.Lock()
+	refB := lastInitRef
+	initCustByRef[refB] = custB
+	mu.Unlock()
+	txB, err := model.Query[models.BillingTransaction]().WhereEq("reference", refB).First(client.Context())
+	if err != nil || txB.Metadata == nil || txB.Metadata.V["prior_subscription_code"] != "SUB_rec_co" {
+		t.Fatalf("expected prior_subscription_code=SUB_rec_co on txB, got %+v err=%v", txB, err)
+	}
+
+	client.ActingAs(&ownerB).
+		Get(middleware.TeamPath(teamB.Slug, "billing/callback") + "?reference=" + url.QueryEscape(refB)).
+		AssertRedirect(middleware.TeamPath(teamB.Slug, "billing"))
+
+	mu.Lock()
+	gotCallsB := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCallsB) != 2 || gotCallsB[1] != "SUB_rec_co:tok_rec_co" {
+		t.Fatalf("expected SUB_rec_co:tok_rec_co disabled, got %v", gotCallsB)
+	}
+
+	// Sub-case C: past_due and locally expired (canceled_at=nil) without subscription_code are blocked;
+	// canceled and non_renewing (canceled_at!=nil) without subscription_code are allowed to start checkout.
+	canceledAt := now.Add(-1 * time.Hour)
+	pastEnd := now.Add(-2 * 24 * time.Hour)
+	cases := []struct {
+		name       string
+		status     enums.SubscriptionStatus
+		canceledAt *time.Time
+		periodEnd  *time.Time
+		wantErr    bool
+	}{
+		{"past_due", enums.SubscriptionStatusPastDue, nil, &pastEnd, true},
+		{"expired_uncanceled", enums.SubscriptionStatusExpired, nil, &pastEnd, true},
+		{"canceled", enums.SubscriptionStatusCanceled, &canceledAt, &pastEnd, false},
+		{"non_renewing", enums.SubscriptionStatusNonRenewing, &canceledAt, &end, false},
+	}
+	for i, tc := range cases {
+		owner := client.Create(factories.User)
+		slug := fmt.Sprintf("sync-co-case-%d", i)
+		team, _ := billingSeedWorkspace(t, client, "Sync Case "+tc.name, slug, enums.WorkspacePlanStarter, owner)
+		cust := fmt.Sprintf("CUS_sync_case_%d", i)
+		planCode := "PLN_pro_monthly"
+		email := fmt.Sprintf("sync-case-%d@farmwell.test", i)
+		sub := models.WorkspaceSubscription{
+			TeamID:               team.ID,
+			Plan:                 enums.WorkspacePlanPro.String(),
+			BillingInterval:      &monthly,
+			Status:               tc.status.String(),
+			PaystackCustomerCode: &cust,
+			PaystackPlanCode:     &planCode,
+			BillingEmail:         &email,
+			CurrentPeriodEnd:     tc.periodEnd,
+			CanceledAt:           tc.canceledAt,
+		}
+		if err := model.Create(client.Context(), &sub); err != nil {
+			t.Fatal(err)
+		}
+		_, err := billingactions.InitializeCheckout(
+			client.Context(),
+			&team,
+			&owner,
+			enums.WorkspacePlanInvestor,
+			enums.BillingIntervalMonthly,
+			email,
+			"https://app.farmwell.test/callback",
+		)
+		if tc.wantErr {
+			if !errors.Is(err, billingactions.ErrPriorSubscriptionSyncPending) {
+				t.Fatalf("case %s: expected ErrPriorSubscriptionSyncPending, got %v", tc.name, err)
+			}
+		} else if err != nil {
+			t.Fatalf("case %s: expected checkout allowed, got %v", tc.name, err)
+		}
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")
