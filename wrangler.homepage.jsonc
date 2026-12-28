@@ -11,5 +11,8 @@
     ],
     "rules": [
         { "type": "Text", "globs": ["**/*.html", "**/*.xml", "**/*.txt"], "fallthrough": true }
-    ]
+    ],
+    "vars": {
+        "GA_MEASUREMENT_ID": "G-BS508JY87X"
+    }
 }

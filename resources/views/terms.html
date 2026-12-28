@@ -152,6 +152,37 @@
                 }
             }
         </style>
+        {{if .GAMeasurementID}}
+        <script async src="https://www.googletagmanager.com/gtag/js?id={{.GAMeasurementID}}"></script>
+        <script>
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            window.gtag = gtag;
+            gtag('js', new Date());
+            var safePath = '/';
+            var safeLocation = window.location.origin + '/';
+            var safeReferrer = '';
+            try {
+                var parsedUrl = new URL(window.location.href);
+                var allowedParams = { utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1, utm_id: 1, plan: 1, billing: 1, tab: 1, period: 1, range: 1 };
+                var safeParams = new URLSearchParams();
+                parsedUrl.searchParams.forEach(function(value, key) {
+                    if (allowedParams[key]) safeParams.append(key, value);
+                });
+                var safeQuery = safeParams.toString();
+                safePath = safeQuery ? (parsedUrl.pathname || '/') + '?' + safeQuery : (parsedUrl.pathname || '/');
+                safeLocation = parsedUrl.origin + safePath;
+                if (document.referrer) {
+                    var parsedReferrer = new URL(document.referrer);
+                    if (parsedReferrer.protocol === 'http:' || parsedReferrer.protocol === 'https:') {
+                        safeReferrer = parsedReferrer.origin + '/';
+                    }
+                }
+            } catch (e) {}
+            gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer });
+            gtag('config', '{{.GAMeasurementID}}');
+        </script>
+        {{end}}
     </head>
     <body>
         <header>

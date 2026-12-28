@@ -100,6 +100,7 @@ function containerEnvironment(env) {
         ...(env.BILLING_INVESTOR_USD_DISPLAY ? { BILLING_INVESTOR_USD_DISPLAY: env.BILLING_INVESTOR_USD_DISPLAY } : {}),
         ...(env.MARKETING_SUPPORT_EMAIL ? { MARKETING_SUPPORT_EMAIL: env.MARKETING_SUPPORT_EMAIL } : {}),
         ...(env.MARKETING_WHATSAPP_URL ? { MARKETING_WHATSAPP_URL: env.MARKETING_WHATSAPP_URL } : {}),
+        GA_MEASUREMENT_ID: env.REHEARSAL_MODE === 'true' ? '' : env.GA_MEASUREMENT_ID ?? '',
         LOG_CHANNEL: 'stderr',
     };
 }
