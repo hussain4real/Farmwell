@@ -3,10 +3,26 @@ package services
 import (
 	"cmp"
 	"context"
+	"regexp"
+	"strings"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 )
+
+var gaMeasurementIDPattern = regexp.MustCompile(`^G-[A-Z0-9]{4,32}$`)
+
+type AnalyticsConfig struct {
+	GAMeasurementID string
+}
+
+func NormalizeGAMeasurementID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !gaMeasurementIDPattern.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 type PhoneLoginConfig struct {
 	Enabled               bool
@@ -43,6 +59,7 @@ type Services struct {
 	WhatsAppConfig WhatsAppConfig
 	AIConfig       AIConfig
 	Billing        BillingConfig
+	Analytics      AnalyticsConfig
 
 	Infobip   *InfobipClient
 	KudiSMS   *KudiSMSClient
@@ -138,6 +155,11 @@ func New(env *config.Env, app *laravel.App) Services {
 		WhatsAppSalesURL:            env.String("MARKETING_WHATSAPP_URL"),
 	}
 
+	gaMeasurementID := ""
+	if !env.Bool("REHEARSAL_MODE", false) {
+		gaMeasurementID = NormalizeGAMeasurementID(env.String("GA_MEASUREMENT_ID"))
+	}
+
 	return Services{
 		PhoneLogin:     phoneLogin,
 		Cloudflare:     cloudflareCfg,
@@ -145,6 +167,7 @@ func New(env *config.Env, app *laravel.App) Services {
 		WhatsAppConfig: whatsappCfg,
 		AIConfig:       aiCfg,
 		Billing:        billingCfg,
+		Analytics:      AnalyticsConfig{GAMeasurementID: gaMeasurementID},
 		Infobip:        NewInfobipClient(infobipCfg, phoneLogin),
 		KudiSMS:        NewKudiSMSClient(kudiCfg),
 		WhatsApp:       NewWhatsappCloudClient(whatsappCfg),

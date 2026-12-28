@@ -69,17 +69,26 @@ func Pricing(r *web.Request) *web.Response {
 	return inertia.Render("Pricing", marketingProps(r))
 }
 
+func gaMeasurementIDFromRequest(r *web.Request) string {
+	if svc := services.From(r.Context()); svc != nil {
+		return svc.Analytics.GAMeasurementID
+	}
+	return ""
+}
+
 func Privacy(r *web.Request) *web.Response {
 	return web.View("privacy", map[string]string{
-		"AppName": appNameFromRequest(r),
-		"Locale":  "en",
+		"AppName":         appNameFromRequest(r),
+		"Locale":          "en",
+		"GAMeasurementID": gaMeasurementIDFromRequest(r),
 	})
 }
 
 func Terms(r *web.Request) *web.Response {
 	return web.View("terms", map[string]string{
-		"AppName": appNameFromRequest(r),
-		"Locale":  "en",
+		"AppName":         appNameFromRequest(r),
+		"Locale":          "en",
+		"GAMeasurementID": gaMeasurementIDFromRequest(r),
 	})
 }
 
