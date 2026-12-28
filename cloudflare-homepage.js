@@ -18,14 +18,16 @@ const STATIC_ROUTES = new Map([
 ]);
 
 const GA_MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{4,32}$/;
+const GTM_CONTAINER_ID_PATTERN = /^GTM-[A-Z0-9]{4,32}$/;
 
 const CONTENT_SECURITY_POLICY = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
     'font-src data:',
     'img-src https://app.farmwell.app https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com',
-    'script-src https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/ https://www.googletagmanager.com https://farmwell.app/ga-init.js',
+    'script-src https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/ https://www.googletagmanager.com https://farmwell.app/ga-init.js https://farmwell.app/gtm-init.js',
     "connect-src 'self' https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com",
+    'frame-src https://www.googletagmanager.com',
     "base-uri 'none'",
     "frame-ancestors 'none'",
 ].join('; ');
@@ -43,17 +45,47 @@ function resolveGaMeasurementId(env) {
     return GA_MEASUREMENT_ID_PATTERN.test(value) ? value : '';
 }
 
-function injectGaScripts(html, measurementId) {
-    if (!measurementId) {
-        return html;
+function resolveGtmContainerId(env) {
+    if (env?.REHEARSAL_MODE === 'true') {
+        return '';
     }
 
-    const snippet = [
-        `<script async src="https://www.googletagmanager.com/gtag/js?id=${measurementId}"></script>`,
-        '<script defer src="/ga-init.js"></script>',
-    ].join('\n    ');
+    const value =
+        typeof env?.GTM_CONTAINER_ID === 'string'
+            ? env.GTM_CONTAINER_ID.trim()
+            : '';
 
-    return html.replace('</head>', `    ${snippet}\n</head>`);
+    return GTM_CONTAINER_ID_PATTERN.test(value) ? value : '';
+}
+
+function injectTrackingScripts(html, gaMeasurementId, gtmContainerId) {
+    let result = html;
+    const headTags = [];
+
+    if (gaMeasurementId) {
+        headTags.push(
+            `<script async src="https://www.googletagmanager.com/gtag/js?id=${gaMeasurementId}"></script>`,
+            '<script defer src="/ga-init.js"></script>',
+        );
+    }
+
+    if (gtmContainerId) {
+        headTags.push('<script defer src="/gtm-init.js"></script>');
+    }
+
+    if (headTags.length > 0) {
+        result = result.replace(
+            '</head>',
+            `    ${headTags.join('\n    ')}\n</head>`,
+        );
+    }
+
+    if (gtmContainerId) {
+        const noscript = `<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=${gtmContainerId}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`;
+        result = result.replace(/<body\b[^>]*>/i, (match) => `${match}\n    ${noscript}`);
+    }
+
+    return result;
 }
 
 function gaInitScript(measurementId) {
@@ -88,6 +120,54 @@ function gaInitScript(measurementId) {
     ].join('\n');
 }
 
+function gtmInitScript(containerId) {
+    return [
+        'window.dataLayer = window.dataLayer || [];',
+        "window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });",
+        '(function() {',
+        "    var script = document.createElement('script');",
+        '    script.async = true;',
+        `    script.src = 'https://www.googletagmanager.com/gtm.js?id=${containerId}';`,
+        "    var firstScript = document.getElementsByTagName('script')[0];",
+        '    if (firstScript && firstScript.parentNode) {',
+        '        firstScript.parentNode.insertBefore(script, firstScript);',
+        '    } else {',
+        '        document.head.appendChild(script);',
+        '    }',
+        '})();',
+        '',
+    ].join('\n');
+}
+
+function serveExternalInitScript(request, url, scriptPath, id, renderBody) {
+    if (!id) {
+        return new Response(null, {
+            status: 404,
+            headers: { 'Cache-Control': 'no-store' },
+        });
+    }
+
+    if (url.hostname === 'www.farmwell.app' || url.protocol !== 'https:') {
+        const target = new URL(`https://farmwell.app${scriptPath}`);
+
+        return new Response(null, {
+            status: 302,
+            headers: {
+                'Cache-Control': 'no-store',
+                Location: target.href,
+            },
+        });
+    }
+
+    return new Response(request.method === 'HEAD' ? null : renderBody(id), {
+        headers: {
+            'Cache-Control': 'public, max-age=300',
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    });
+}
+
 export default {
     fetch(request, env) {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -99,38 +179,25 @@ export default {
 
         const url = new URL(request.url);
         const gaMeasurementId = resolveGaMeasurementId(env);
+        const gtmContainerId = resolveGtmContainerId(env);
 
         if (url.pathname === '/ga-init.js') {
-            if (!gaMeasurementId) {
-                return new Response(null, {
-                    status: 404,
-                    headers: { 'Cache-Control': 'no-store' },
-                });
-            }
+            return serveExternalInitScript(
+                request,
+                url,
+                '/ga-init.js',
+                gaMeasurementId,
+                gaInitScript,
+            );
+        }
 
-            if (url.hostname === 'www.farmwell.app' || url.protocol !== 'https:') {
-                const target = new URL('https://farmwell.app/ga-init.js');
-
-                return new Response(null, {
-                    status: 302,
-                    headers: {
-                        'Cache-Control': 'no-store',
-                        Location: target.href,
-                    },
-                });
-            }
-
-            return new Response(
-                request.method === 'HEAD'
-                    ? null
-                    : gaInitScript(gaMeasurementId),
-                {
-                    headers: {
-                        'Cache-Control': 'public, max-age=300',
-                        'Content-Type': 'application/javascript; charset=utf-8',
-                        'X-Content-Type-Options': 'nosniff',
-                    },
-                },
+        if (url.pathname === '/gtm-init.js') {
+            return serveExternalInitScript(
+                request,
+                url,
+                '/gtm-init.js',
+                gtmContainerId,
+                gtmInitScript,
             );
         }
 
@@ -158,7 +225,7 @@ export default {
             url.searchParams.get('refresh-homepage') === '1';
 
         const body = route.contentType.startsWith('text/html')
-            ? injectGaScripts(route.body, gaMeasurementId)
+            ? injectTrackingScripts(route.body, gaMeasurementId, gtmContainerId)
             : route.body;
 
         return new Response(request.method === 'HEAD' ? null : body, {

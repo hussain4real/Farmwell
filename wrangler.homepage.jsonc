@@ -13,6 +13,7 @@
         { "type": "Text", "globs": ["**/*.html", "**/*.xml", "**/*.txt"], "fallthrough": true }
     ],
     "vars": {
-        "GA_MEASUREMENT_ID": "G-BS508JY87X"
+        "GA_MEASUREMENT_ID": "G-BS508JY87X",
+        "GTM_CONTAINER_ID": "GTM-MQJ2SB7C"
     }
 }
