@@ -6134,6 +6134,335 @@ func TestBillingReplacementCheckoutBlockedWhilePriorSubscriptionCodeSyncing(t *t
 	}
 }
 
+func TestBillingLocallyExpiredSubscriptionRecoversRemoteCodeForCancelAndCheckout(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		lastInitRef    string
+		initTeamByRef  = map[string]int64{}
+		initCustByRef  = map[string]string{}
+		initEmailByRef = map[string]string{}
+		disabledCalls  []string
+		verifyPaidAt   time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transaction/initialize":
+			var req services.PaystackInitializeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			teamID := teamIDFromRef(t, req.Reference)
+			mu.Lock()
+			lastInitRef = req.Reference
+			initTeamByRef[req.Reference] = teamID
+			initEmailByRef[req.Reference] = req.Email
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"authorization_url": "https://checkout.paystack.com/" + req.Reference,
+					"access_code":       "acc_" + req.Reference,
+					"reference":         req.Reference,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transaction/verify/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
+			mu.Lock()
+			teamID := initTeamByRef[ref]
+			cust := initCustByRef[ref]
+			email := initEmailByRef[ref]
+			paid := verifyPaidAt
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true,
+				"data": map[string]any{
+					"id":        881001,
+					"status":    "success",
+					"reference": ref,
+					"amount":    4500000,
+					"currency":  "NGN",
+					"paid_at":   paid.Format(time.RFC3339),
+					"plan":      "PLN_investor_monthly",
+					"customer":  map[string]any{"customer_code": cust, "email": email},
+					"metadata":  map[string]any{"team_id": teamID, "plan": "investor", "billing_interval": "monthly"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/subscription/disable":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			disabledCalls = append(disabledCalls, body["code"]+":"+body["token"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "Subscription disabled"})
+		default:
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := billingNewClient(t, map[string]string{"PAYSTACK_BASE_URL": srv.URL})
+	now := date.Now(client.Context()).UTC().Truncate(time.Second)
+	verifyPaidAt = now
+	monthly := enums.BillingIntervalMonthly.String()
+	oldStart := now.Add(-40 * 24 * time.Hour)
+	oldEnd := now.Add(-10 * 24 * time.Hour)
+
+	sendModern := func(body []byte) {
+		t.Helper()
+		sig := billingModernSignature(body, billingTestWebhookSecret, date.Now(client.Context()).UTC().Unix())
+		client.WithHeader("Paystack-Signature", sig).
+			PostBody("/webhooks/paystack", "application/json", body).
+			AssertOK()
+	}
+
+	// Case 1: Direct subscription.create webhook recovers code/token on uncanceled locally expired Paystack subscription.
+	owner1 := client.Create(factories.User)
+	team1, _ := billingSeedWorkspace(t, client, "Expired Recovery WH", "expired-recovery-wh", enums.WorkspacePlanStarter, owner1)
+	cust1, plan1, email1 := "CUS_exp_rec_1", "PLN_pro_monthly", "exp-rec-1@farmwell.test"
+	sub1 := models.WorkspaceSubscription{
+		TeamID:               team1.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusExpired.String(),
+		PaystackCustomerCode: &cust1,
+		PaystackPlanCode:     &plan1,
+		BillingEmail:         &email1,
+		CurrentPeriodStart:   &oldStart,
+		CurrentPeriodEnd:     &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub1); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := billingactions.InitializeCheckout(
+		client.Context(),
+		&team1,
+		&owner1,
+		enums.WorkspacePlanInvestor,
+		enums.BillingIntervalMonthly,
+		email1,
+		"https://app.farmwell.test/callback",
+	); !errors.Is(err, billingactions.ErrPriorSubscriptionSyncPending) {
+		t.Fatalf("expected ErrPriorSubscriptionSyncPending before recovery, got %v", err)
+	}
+
+	sendModern([]byte(fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_exp_rec_1",
+			"email_token": "tok_exp_rec_1",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_exp_rec_1", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, now.Add(20*24*time.Hour).Format(time.RFC3339), email1)))
+
+	sub1After, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team1.ID).First(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub1After.Status != enums.SubscriptionStatusExpired.String() ||
+		sub1After.PaystackSubscriptionCode == nil || *sub1After.PaystackSubscriptionCode != "SUB_exp_rec_1" ||
+		sub1After.PaystackEmailToken == nil || *sub1After.PaystackEmailToken != "tok_exp_rec_1" ||
+		sub1After.CurrentPeriodEnd == nil || !sub1After.CurrentPeriodEnd.UTC().Equal(oldEnd) {
+		t.Fatalf("expected expired status and period end preserved with SUB_exp_rec_1:tok_exp_rec_1 attached, got %+v", sub1After)
+	}
+
+	billingInertiaClient(client.ActingAs(&owner1)).
+		Post(middleware.TeamPath(team1.Slug, "billing/checkout"), url.Values{
+			"plan":     {"investor"},
+			"interval": {"monthly"},
+			"email":    {email1},
+		}).AssertStatus(http.StatusConflict)
+
+	mu.Lock()
+	ref1 := lastInitRef
+	initCustByRef[ref1] = cust1
+	mu.Unlock()
+	tx1, err := model.Query[models.BillingTransaction]().WhereEq("reference", ref1).First(client.Context())
+	if err != nil || tx1.Metadata == nil || tx1.Metadata.V["prior_subscription_code"] != "SUB_exp_rec_1" {
+		t.Fatalf("expected prior_subscription_code=SUB_exp_rec_1 on tx1, got %+v err=%v", tx1, err)
+	}
+
+	client.ActingAs(&owner1).
+		Get(middleware.TeamPath(team1.Slug, "billing/callback") + "?reference=" + url.QueryEscape(ref1)).
+		AssertRedirect(middleware.TeamPath(team1.Slug, "billing"))
+
+	mu.Lock()
+	gotCalls1 := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls1) != 1 || gotCalls1[0] != "SUB_exp_rec_1:tok_exp_rec_1" {
+		t.Fatalf("expected [SUB_exp_rec_1:tok_exp_rec_1] disabled, got %v", gotCalls1)
+	}
+
+	// Case 2a: Scheduled ReconcilePendingSubscriptionCreates recovers a >24h-old preserved subscription.create.
+	owner2a := client.Create(factories.User)
+	team2a, _ := billingSeedWorkspace(t, client, "Expired Recovery Sched", "expired-recovery-sched", enums.WorkspacePlanStarter, owner2a)
+	cust2a, plan2a, email2a := "CUS_exp_sched", "PLN_pro_monthly", "exp-sched@farmwell.test"
+	sub2a := models.WorkspaceSubscription{
+		TeamID:               team2a.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusExpired.String(),
+		PaystackCustomerCode: &cust2a,
+		PaystackPlanCode:     &plan2a,
+		BillingEmail:         &email2a,
+		CurrentPeriodStart:   &oldStart,
+		CurrentPeriodEnd:     &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub2a); err != nil {
+		t.Fatal(err)
+	}
+	schedPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_exp_sched",
+			"email_token": "tok_exp_sched",
+			"next_payment_date": "%s",
+			"customer": {"customer_code": "CUS_exp_sched", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, oldEnd.Format(time.RFC3339), email2a)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "exp-sched-create-ev",
+		"event_type": "subscription.create",
+		"payload":    schedPayload,
+		"created_at": oldStart,
+		"updated_at": oldStart,
+	}); err != nil {
+		t.Fatalf("insert preserved event 2a: %v", err)
+	}
+
+	// Case 3 (seeded before scheduled run): expired local trial and canceled+expired Paystack row must NOT match.
+	owner3a := client.Create(factories.User)
+	team3a, _ := billingSeedWorkspace(t, client, "Expired Local Trial", "expired-local-trial", enums.WorkspacePlanStarter, owner3a)
+	trialPlan := enums.WorkspacePlanPro.String()
+	email3a := "exp-trial@farmwell.test"
+	sub3a := models.WorkspaceSubscription{
+		TeamID:         team3a.ID,
+		Plan:           enums.WorkspacePlanStarter.String(),
+		Status:         enums.SubscriptionStatusExpired.String(),
+		TrialPlan:      &trialPlan,
+		TrialStartedAt: &oldStart,
+		TrialEndsAt:    &oldEnd,
+		BillingEmail:   &email3a,
+	}
+	if err := model.Create(client.Context(), &sub3a); err != nil {
+		t.Fatal(err)
+	}
+	owner3b := client.Create(factories.User)
+	team3b, _ := billingSeedWorkspace(t, client, "Canceled Expired Row", "canceled-expired-row", enums.WorkspacePlanStarter, owner3b)
+	cust3b, plan3b, email3b := "CUS_exp_can", "PLN_pro_monthly", "exp-can@farmwell.test"
+	canceledAt := oldEnd.Add(-1 * time.Hour)
+	sub3b := models.WorkspaceSubscription{
+		TeamID:               team3b.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusExpired.String(),
+		PaystackCustomerCode: &cust3b,
+		PaystackPlanCode:     &plan3b,
+		BillingEmail:         &email3b,
+		CurrentPeriodStart:   &oldStart,
+		CurrentPeriodEnd:     &oldEnd,
+		CanceledAt:           &canceledAt,
+	}
+	if err := model.Create(client.Context(), &sub3b); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []struct {
+		key, code, cust, email string
+	}{
+		{"exp-trial-create-ev", "SUB_exp_trial_no", "", email3a},
+		{"exp-can-create-ev", "SUB_exp_can_no", cust3b, email3b},
+	} {
+		payload := fmt.Sprintf(`{
+			"event": "subscription.create",
+			"data": {
+				"subscription_code": "%s",
+				"email_token": "tok_no",
+				"customer": {"customer_code": "%s", "email": "%s"},
+				"plan": {"plan_code": "PLN_pro_monthly"}
+			}
+		}`, ev.code, ev.cust, ev.email)
+		if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+			"event_key":  ev.key,
+			"event_type": "subscription.create",
+			"payload":    payload,
+			"created_at": oldStart,
+			"updated_at": oldStart,
+		}); err != nil {
+			t.Fatalf("insert negative event %s: %v", ev.key, err)
+		}
+	}
+
+	linked, err := billingactions.ReconcilePendingSubscriptionCreates(client.Context())
+	if err != nil || linked != 1 {
+		t.Fatalf("expected ReconcilePendingSubscriptionCreates linked=1 err=nil, got linked=%d err=%v", linked, err)
+	}
+	sub2aAfter, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", team2a.ID).First(client.Context())
+	if err != nil || sub2aAfter.Status != enums.SubscriptionStatusExpired.String() ||
+		sub2aAfter.PaystackSubscriptionCode == nil || *sub2aAfter.PaystackSubscriptionCode != "SUB_exp_sched" ||
+		sub2aAfter.PaystackEmailToken == nil || *sub2aAfter.PaystackEmailToken != "tok_exp_sched" {
+		t.Fatalf("expected SUB_exp_sched:tok_exp_sched attached to expired sub2a, got %+v err=%v", sub2aAfter, err)
+	}
+	for _, negTeamID := range []int64{team3a.ID, team3b.ID} {
+		negSub, err := model.Query[models.WorkspaceSubscription]().WhereEq("team_id", negTeamID).First(client.Context())
+		if err != nil || negSub.PaystackSubscriptionCode != nil {
+			t.Fatalf("team %d should NOT have matched subscription.create, got %+v err=%v", negTeamID, negSub, err)
+		}
+	}
+
+	// Case 2b: CancelSubscription recovers a >24h-old preserved subscription.create and disables remotely.
+	owner2b := client.Create(factories.User)
+	team2b, _ := billingSeedWorkspace(t, client, "Expired Recovery Cancel", "expired-recovery-cancel", enums.WorkspacePlanStarter, owner2b)
+	cust2b, plan2b, email2b := "CUS_exp_cancel_rec", "PLN_pro_monthly", "exp-cancel-rec@farmwell.test"
+	sub2b := models.WorkspaceSubscription{
+		TeamID:               team2b.ID,
+		Plan:                 enums.WorkspacePlanPro.String(),
+		BillingInterval:      &monthly,
+		Status:               enums.SubscriptionStatusExpired.String(),
+		PaystackCustomerCode: &cust2b,
+		PaystackPlanCode:     &plan2b,
+		BillingEmail:         &email2b,
+		CurrentPeriodStart:   &oldStart,
+		CurrentPeriodEnd:     &oldEnd,
+	}
+	if err := model.Create(client.Context(), &sub2b); err != nil {
+		t.Fatal(err)
+	}
+	cancelPayload := fmt.Sprintf(`{
+		"event": "subscription.create",
+		"data": {
+			"subscription_code": "SUB_exp_cancel_rec",
+			"email_token": "tok_exp_cancel_rec",
+			"customer": {"customer_code": "CUS_exp_cancel_rec", "email": "%s"},
+			"plan": {"plan_code": "PLN_pro_monthly"}
+		}
+	}`, email2b)
+	if err := db.Table("billing_webhook_events").Insert(client.Context(), db.Values{
+		"event_key":  "exp-cancel-rec-create-ev",
+		"event_type": "subscription.create",
+		"payload":    cancelPayload,
+		"created_at": oldStart,
+		"updated_at": oldStart,
+	}); err != nil {
+		t.Fatalf("insert preserved event 2b: %v", err)
+	}
+
+	canceledSub, err := billingactions.CancelSubscription(client.Context(), &team2b, &owner2b)
+	if err != nil {
+		t.Fatalf("expected CancelSubscription to recover and disable expired sub2b, got %v", err)
+	}
+	if canceledSub.Status != enums.SubscriptionStatusCanceled.String() || canceledSub.CanceledAt == nil {
+		t.Fatalf("expected canceled status with canceled_at set, got %+v", canceledSub)
+	}
+	mu.Lock()
+	gotCalls2b := append([]string(nil), disabledCalls...)
+	mu.Unlock()
+	if len(gotCalls2b) != 2 || gotCalls2b[1] != "SUB_exp_cancel_rec:tok_exp_cancel_rec" {
+		t.Fatalf("expected SUB_exp_cancel_rec:tok_exp_cancel_rec disabled, got %v", gotCalls2b)
+	}
+}
+
 func teamIDFromRef(t *testing.T, ref string) int64 {
 	t.Helper()
 	parts := strings.Split(ref, "-")

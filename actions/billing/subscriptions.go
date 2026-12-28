@@ -608,6 +608,21 @@ func CancelSubscription(ctx context.Context, team *models.Team, actor *models.Us
 		return nil, ErrNoActiveSubscription
 	}
 
+	if HasPaystackBillingMetadata(sub) && subscriptionNeedsPaystackCredentials(sub) {
+		if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, nil, ""); recErr != nil {
+			slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event before cancellation.",
+				"team_id", team.ID,
+				"error", recErr,
+			)
+		} else if reconciled != nil {
+			sub = *reconciled
+			status = enums.SubscriptionStatus(sub.Status)
+			if !isCancelableSubscription(sub) {
+				return nil, ErrNoActiveSubscription
+			}
+		}
+	}
+
 	var priorSubCode, priorEmailToken string
 	if sub.PaystackSubscriptionCode != nil {
 		priorSubCode = strings.TrimSpace(*sub.PaystackSubscriptionCode)
@@ -1698,12 +1713,14 @@ func subscriptionNeedsPaystackCredentials(sub models.WorkspaceSubscription) bool
 }
 
 // ReconcilePendingSubscriptionCreates correlates preserved subscription.create webhook events
-// with active or past_due workspace subscriptions that are still awaiting a Paystack subscription code or email token.
+// with active, past_due, or uncanceled locally expired workspace subscriptions that are still
+// awaiting a Paystack subscription code or email token.
 func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 	subs, err := model.Query[models.WorkspaceSubscription]().
 		WhereIn("status", []string{
 			enums.SubscriptionStatusActive.String(),
 			enums.SubscriptionStatusPastDue.String(),
+			enums.SubscriptionStatusExpired.String(),
 		}).
 		OrderBy("id").
 		Get(ctx)
@@ -1713,6 +1730,9 @@ func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 
 	linked := 0
 	for _, sub := range subs {
+		if enums.SubscriptionStatus(sub.Status) == enums.SubscriptionStatusExpired && !isLocallyExpiredRemoteSubscription(sub) {
+			continue
+		}
 		if !subscriptionNeedsPaystackCredentials(sub) {
 			continue
 		}
@@ -1798,6 +1818,12 @@ func reconcilePendingSubscriptionCreateForTeam(ctx context.Context, teamID int64
 		var matches []pendingMatch
 		priorTrimmed := strings.TrimSpace(priorSubCode)
 		cutoff := now.Add(-24 * time.Hour)
+		if lockedSub.CurrentPeriodStart != nil && !lockedSub.CurrentPeriodStart.IsZero() {
+			periodCutoff := lockedSub.CurrentPeriodStart.UTC().Add(-24 * time.Hour)
+			if periodCutoff.Before(cutoff) {
+				cutoff = periodCutoff
+			}
+		}
 		var checkoutCutoff *time.Time
 		if checkoutCreatedAt != nil && !checkoutCreatedAt.IsZero() {
 			t := checkoutCreatedAt.UTC().Add(-5 * time.Second)
@@ -2659,8 +2685,12 @@ func isActiveTeamID(ctx context.Context, teamID int64) (bool, error) {
 
 func matchesUnlinkedSubscriptionAndPlan(sub models.WorkspaceSubscription, planCode string) bool {
 	switch enums.SubscriptionStatus(sub.Status) {
-	case enums.SubscriptionStatusCanceled, enums.SubscriptionStatusNonRenewing, enums.SubscriptionStatusExpired:
+	case enums.SubscriptionStatusCanceled, enums.SubscriptionStatusNonRenewing:
 		return false
+	case enums.SubscriptionStatusExpired:
+		if !isLocallyExpiredRemoteSubscription(sub) {
+			return false
+		}
 	}
 	if sub.PaystackSubscriptionCode != nil && strings.TrimSpace(*sub.PaystackSubscriptionCode) != "" {
 		return false
