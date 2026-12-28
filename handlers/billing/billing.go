@@ -247,7 +247,8 @@ func Checkout(r *web.Request) *web.Response {
 		switch {
 		case errors.Is(err, billingactions.ErrBillingUnavailable),
 			errors.Is(err, billingactions.ErrInvalidPlanSelection),
-			errors.Is(err, billingactions.ErrBillingEmailRequired):
+			errors.Is(err, billingactions.ErrBillingEmailRequired),
+			errors.Is(err, billingactions.ErrPriorSubscriptionSyncPending):
 			support.ErrorToast(err.Error()).Flash(r)
 			return web.Redirect(middleware.TeamPath(team.Slug, "billing"))
 		default:
