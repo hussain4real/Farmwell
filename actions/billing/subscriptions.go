@@ -3442,13 +3442,18 @@ func hasAnyActivePendingCheckoutForCreate(ctx context.Context, custCode, custEma
 	trimmedCust := strings.TrimSpace(custCode)
 	trimmedEmail := strings.TrimSpace(custEmail)
 	trimmedPlan := strings.TrimSpace(planCode)
+	effectiveEventAt := eventAt.UTC()
+	if eventAt.IsZero() {
+		effectiveEventAt = now.UTC()
+	}
 
 	for _, tx := range pendingTxs {
 		if !tx.CreatedAt.IsZero() {
-			if now.UTC().Sub(tx.CreatedAt.UTC()) > 24*time.Hour {
+			txCreatedUTC := tx.CreatedAt.UTC()
+			if effectiveEventAt.Before(txCreatedUTC.Add(-5 * time.Second)) {
 				continue
 			}
-			if !eventAt.IsZero() && eventAt.UTC().Before(tx.CreatedAt.UTC().Add(-5*time.Second)) {
+			if effectiveEventAt.Sub(txCreatedUTC) > 24*time.Hour {
 				continue
 			}
 		}
@@ -3472,7 +3477,10 @@ func hasAnyActivePendingCheckoutForCreate(ctx context.Context, custCode, custEma
 			continue
 		}
 
-		var txCustCode string
+		var (
+			txCustCode string
+			subEmail   string
+		)
 		sub, subErr := model.Query[models.WorkspaceSubscription]().
 			WhereEq("team_id", tx.TeamID).
 			First(ctx)
@@ -3480,19 +3488,22 @@ func hasAnyActivePendingCheckoutForCreate(ctx context.Context, custCode, custEma
 			if sub.PaystackCustomerCode != nil {
 				txCustCode = strings.TrimSpace(*sub.PaystackCustomerCode)
 			}
-			if txEmail == "" && sub.BillingEmail != nil {
-				txEmail = strings.TrimSpace(*sub.BillingEmail)
+			if sub.BillingEmail != nil {
+				subEmail = strings.TrimSpace(*sub.BillingEmail)
+			}
+			if txEmail == "" {
+				txEmail = subEmail
 			}
 		} else if !isNotFound(subErr) {
 			return false, subErr
 		}
 
-		// Proof 1: Provider-bound customer code match (never user-supplied).
-		if trimmedCust != "" && txCustCode != "" {
-			if txCustCode == trimmedCust {
+		// Proof 1: Provider-bound customer code match when the pending checkout still targets
+		// that existing customer (not a replacement checkout switched to a different email).
+		if trimmedCust != "" && txCustCode != "" && txCustCode == trimmedCust {
+			if subEmail == "" || txEmail == "" || strings.EqualFold(subEmail, txEmail) {
 				return true, nil
 			}
-			continue
 		}
 
 		if trimmedEmail == "" || txEmail == "" || !strings.EqualFold(txEmail, trimmedEmail) {
