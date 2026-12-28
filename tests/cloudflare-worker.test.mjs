@@ -71,9 +71,10 @@ test('the public homepage serves farm information, JSON-LD, CSP, and account lin
     const csp = response.headers.get('content-security-policy') ?? '';
     assert.match(
         csp,
-        /script-src https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js\/ https:\/\/www\.googletagmanager\.com https:\/\/farmwell\.app\/ga-init\.js/,
+        /script-src https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js\/ https:\/\/www\.googletagmanager\.com https:\/\/farmwell\.app\/ga-init\.js https:\/\/farmwell\.app\/gtm-init\.js/,
     );
     assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
+    assert.match(csp, /frame-src https:\/\/www\.googletagmanager\.com/);
     assert.match(
         csp,
         /connect-src 'self' https:\/\/\*\.google-analytics\.com https:\/\/analytics\.google\.com https:\/\/\*\.analytics\.google\.com https:\/\/\*\.googletagmanager\.com/,
@@ -205,6 +206,91 @@ test('the public homepage injects GA4 scripts and serves /ga-init.js only when G
     assert.equal(rehearsalInit.status, 404);
 });
 
+test('the public homepage injects GTM scripts and serves /gtm-init.js only when GTM_CONTAINER_ID is valid', async () => {
+    const gtmEnv = { GTM_CONTAINER_ID: 'GTM-MQJ2SB7C' };
+
+    for (const path of ['/', '/pricing', '/privacy', '/terms']) {
+        const res = homepageWorker.fetch(
+            new Request(`https://farmwell.app${path}`),
+            gtmEnv,
+        );
+        assert.equal(res.status, 200);
+        const html = await res.text();
+        assert.match(html, /<script defer src="\/gtm-init\.js"><\/script>/);
+        assert.match(
+            html,
+            /<noscript><iframe src="https:\/\/www\.googletagmanager\.com\/ns\.html\?id=GTM-MQJ2SB7C"/,
+        );
+        assert.doesNotMatch(html, /\{\{if/);
+        assert.doesNotMatch(
+            html,
+            /<script(?![^>]*type="application\/(?:ld\+)?json")(?![^>]*\bsrc=)[^>]*>/i,
+        );
+    }
+
+    const sitemap = homepageWorker.fetch(
+        new Request('https://farmwell.app/sitemap.xml'),
+        gtmEnv,
+    );
+    assert.doesNotMatch(await sitemap.text(), /gtm-init\.js/);
+
+    const robots = homepageWorker.fetch(
+        new Request('https://farmwell.app/robots.txt'),
+        gtmEnv,
+    );
+    assert.doesNotMatch(await robots.text(), /gtm-init\.js/);
+
+    const gtmInit = homepageWorker.fetch(
+        new Request('https://farmwell.app/gtm-init.js'),
+        gtmEnv,
+    );
+    assert.equal(gtmInit.status, 200);
+    assert.equal(
+        gtmInit.headers.get('content-type'),
+        'application/javascript; charset=utf-8',
+    );
+    assert.match(
+        await gtmInit.text(),
+        /https:\/\/www\.googletagmanager\.com\/gtm\.js\?id=GTM-MQJ2SB7C/,
+    );
+
+    const gtmInitHead = homepageWorker.fetch(
+        new Request('https://farmwell.app/gtm-init.js', { method: 'HEAD' }),
+        gtmEnv,
+    );
+    assert.equal(gtmInitHead.status, 200);
+    assert.equal(gtmInitHead.body, null);
+
+    const gtmInitWww = homepageWorker.fetch(
+        new Request('https://www.farmwell.app/gtm-init.js'),
+        gtmEnv,
+    );
+    assert.equal(gtmInitWww.status, 302);
+    assert.equal(
+        gtmInitWww.headers.get('location'),
+        'https://farmwell.app/gtm-init.js',
+    );
+
+    assert.equal(
+        homepageWorker.fetch(new Request('https://farmwell.app/gtm-init.js'))
+            .status,
+        404,
+    );
+    assert.equal(
+        homepageWorker.fetch(new Request('https://farmwell.app/gtm-init.js'), {
+            GTM_CONTAINER_ID: 'G-BS508JY87X',
+        }).status,
+        404,
+    );
+    assert.equal(
+        homepageWorker.fetch(new Request('https://farmwell.app/gtm-init.js'), {
+            GTM_CONTAINER_ID: 'GTM-MQJ2SB7C',
+            REHEARSAL_MODE: 'true',
+        }).status,
+        404,
+    );
+});
+
 test('cloudflare-worker forwards GA_MEASUREMENT_ID except in rehearsal mode and wrangler configs match', async () => {
     const getContainerEnvironment = vm.runInNewContext(
         `${source}\ncontainerEnvironment;`,
@@ -243,8 +329,11 @@ test('cloudflare-worker forwards GA_MEASUREMENT_ID except in rehearsal mode and 
     ]);
 
     assert.equal(prodConfig.vars.GA_MEASUREMENT_ID, 'G-BS508JY87X');
+    assert.equal(Object.hasOwn(prodConfig.vars, 'GTM_CONTAINER_ID'), false);
     assert.equal(homepageConfig.vars.GA_MEASUREMENT_ID, 'G-BS508JY87X');
+    assert.equal(homepageConfig.vars.GTM_CONTAINER_ID, 'GTM-MQJ2SB7C');
     assert.equal(Object.hasOwn(stagingConfig.vars, 'GA_MEASUREMENT_ID'), false);
+    assert.equal(Object.hasOwn(stagingConfig.vars, 'GTM_CONTAINER_ID'), false);
 });
 
 test('the public pricing page serves NGN/USD pricing, comparison table, JSON-LD, and strict CSP', async () => {
