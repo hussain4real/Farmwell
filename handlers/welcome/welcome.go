@@ -5,6 +5,7 @@ import (
 	"go.laravel.com/inertia"
 	"go.laravel.com/web"
 
+	"app/models"
 	"app/services"
 )
 
@@ -76,11 +77,22 @@ func gaMeasurementIDFromRequest(r *web.Request) string {
 	return ""
 }
 
+func publicGTMContainerIDFromRequest(r *web.Request) string {
+	if models.CurrentUser(r.Context()) != nil {
+		return ""
+	}
+	if svc := services.From(r.Context()); svc != nil {
+		return svc.Analytics.GTMContainerID
+	}
+	return ""
+}
+
 func Privacy(r *web.Request) *web.Response {
 	return web.View("privacy", map[string]string{
 		"AppName":         appNameFromRequest(r),
 		"Locale":          "en",
 		"GAMeasurementID": gaMeasurementIDFromRequest(r),
+		"GTMContainerID":  publicGTMContainerIDFromRequest(r),
 	})
 }
 
@@ -89,6 +101,7 @@ func Terms(r *web.Request) *web.Response {
 		"AppName":         appNameFromRequest(r),
 		"Locale":          "en",
 		"GAMeasurementID": gaMeasurementIDFromRequest(r),
+		"GTMContainerID":  publicGTMContainerIDFromRequest(r),
 	})
 }
 

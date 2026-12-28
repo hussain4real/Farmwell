@@ -39,7 +39,8 @@
         "WHATSAPP_CLOUD_ENABLED": "true",
         "WHATSAPP_CLOUD_API_VERSION": "v25.0",
         "WEB_INACTIVITY_TIMEOUT_MS": "90000",
-        "GA_MEASUREMENT_ID": "G-BS508JY87X"
+        "GA_MEASUREMENT_ID": "G-BS508JY87X",
+        "GTM_CONTAINER_ID": "GTM-MQJ2SB7C"
     },
     "observability": { "enabled": true },
     "tail_consumers": [

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
     initializeAnalytics,
     normalizeGaMeasurementId,
+    normalizeGtmContainerId,
     resolveAnalyticsTitle,
     sanitizeAnalyticsLocation,
     sanitizeAnalyticsReferrer,
@@ -16,6 +17,16 @@ test('normalizeGaMeasurementId accepts valid GA4 IDs and rejects invalid values'
     assert.equal(normalizeGaMeasurementId('UA-12345-1'), '');
     assert.equal(normalizeGaMeasurementId("G-BAD'<script>"), '');
     assert.equal(normalizeGaMeasurementId('g-bs508jy87x'), '');
+});
+
+test('normalizeGtmContainerId accepts valid GTM container IDs and rejects invalid values', () => {
+    assert.equal(normalizeGtmContainerId('GTM-MQJ2SB7C'), 'GTM-MQJ2SB7C');
+    assert.equal(normalizeGtmContainerId('  GTM-ABCD1234  '), 'GTM-ABCD1234');
+    assert.equal(normalizeGtmContainerId(''), '');
+    assert.equal(normalizeGtmContainerId(undefined), '');
+    assert.equal(normalizeGtmContainerId('G-BS508JY87X'), '');
+    assert.equal(normalizeGtmContainerId("GTM-BAD'<script>"), '');
+    assert.equal(normalizeGtmContainerId('gtm-mqj2sb7c'), '');
 });
 
 test('sanitizeAnalyticsLocation keeps allowlisted params and redacts PII, tokens, and team slugs', () => {
@@ -300,4 +311,85 @@ test('initializeAnalytics tracks sanitized paths and component-derived titles wi
             },
         ],
     ]);
+});
+
+test('initializeAnalytics reloads cleanly when navigating from a GTM-loaded page to a non-GTM page', () => {
+    const handlers = new Map();
+    const router = {
+        on(event, callback) {
+            handlers.set(event, callback);
+        },
+    };
+    const scheduled = [];
+    let reloadCount = 0;
+    const calls = [];
+    const win = {
+        __FARMWELL_GTM_LOADED__: true,
+        location: {
+            origin: 'https://app.farmwell.app',
+            reload: () => {
+                reloadCount += 1;
+            },
+        },
+        document: { referrer: '' },
+        gtag: (...args) => calls.push(args),
+    };
+
+    initializeAnalytics(router, {
+        getWindow: () => win,
+        schedule: (cb) => scheduled.push(cb),
+    });
+
+    const onNavigate = handlers.get('navigate');
+
+    // Public -> public keeps GTM loaded and does not reload.
+    onNavigate({
+        detail: {
+            page: {
+                component: 'Pricing',
+                url: '/pricing',
+                props: {
+                    gaMeasurementId: 'G-BS508JY87X',
+                    gtmContainerId: 'GTM-MQJ2SB7C',
+                },
+            },
+        },
+    });
+    assert.equal(reloadCount, 0);
+    assert.equal(scheduled.length, 1);
+    scheduled.shift()();
+    assert.equal(calls.length, 2);
+
+    // Public -> authenticated/protected triggers a full reload and skips GA4 before reload.
+    onNavigate({
+        detail: {
+            page: {
+                component: 'Dashboard',
+                url: '/jane-doe-s-team/dashboard',
+                props: {
+                    gaMeasurementId: 'G-BS508JY87X',
+                    gtmContainerId: '',
+                },
+            },
+        },
+    });
+    assert.equal(reloadCount, 1);
+    assert.equal(scheduled.length, 0);
+
+    // Non-GTM runtime never reloads on protected pages.
+    win.__FARMWELL_GTM_LOADED__ = false;
+    onNavigate({
+        detail: {
+            page: {
+                component: 'Dashboard',
+                url: '/jane-doe-s-team/dashboard',
+                props: {
+                    gaMeasurementId: 'G-BS508JY87X',
+                    gtmContainerId: '',
+                },
+            },
+        },
+    });
+    assert.equal(reloadCount, 1);
+    assert.equal(scheduled.length, 1);
 });

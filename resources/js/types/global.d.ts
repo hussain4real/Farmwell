@@ -19,6 +19,7 @@ declare module '@inertiajs/core' {
         sharedPageProps: {
             name: string;
             gaMeasurementId?: string;
+            gtmContainerId?: string;
             status?: string | null;
             auth: Auth;
             sidebarOpen: boolean;

@@ -122,11 +122,32 @@
             gtag('config', '{{.}}', { send_page_view: false });
         </script>
         {{end}}
+        {{with .Props.gtmContainerId}}
+        <script>
+            window.__FARMWELL_GTM_LOADED__ = true;
+            window.dataLayer = window.dataLayer || [];
+            window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
+            (function() {
+                var script = document.createElement('script');
+                script.async = true;
+                script.src = 'https://www.googletagmanager.com/gtm.js?id={{.}}';
+                var firstScript = document.getElementsByTagName('script')[0];
+                if (firstScript && firstScript.parentNode) {
+                    firstScript.parentNode.insertBefore(script, firstScript);
+                } else {
+                    document.head.appendChild(script);
+                }
+            })();
+        </script>
+        {{end}}
         {{viteReactRefresh}}
         {{vite "resources/js/app.tsx" (print "resources/js/pages/" .Component ".tsx")}}
         {{.Head}}
     </head>
     <body class="font-sans antialiased">
+        {{with .Props.gtmContainerId}}
+        <noscript><iframe src="https://www.googletagmanager.com/ns.html?id={{.}}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+        {{end}}
         {{.Body}}
         <aside
             id="farmwell-install"
