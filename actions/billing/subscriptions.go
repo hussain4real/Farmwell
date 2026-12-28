@@ -148,11 +148,16 @@ func InitializeCheckout(
 		return CheckoutResult{}, subErr
 	}
 
-	txMeta := make(map[string]any, len(meta)+1)
+	txMeta := make(map[string]any, len(meta)+4)
 	for k, v := range meta {
 		txMeta[k] = v
 	}
 	txMeta["prior_subscription_code"] = priorSubCode
+	txMeta["paystack_plan_code"] = planCode
+	txMeta["paystack_customer_email"] = email
+	if subErr == nil && existingSub.PaystackCustomerCode != nil && strings.TrimSpace(*existingSub.PaystackCustomerCode) != "" {
+		txMeta["paystack_customer_code"] = strings.TrimSpace(*existingSub.PaystackCustomerCode)
+	}
 	txMetaJSON := db.NewJSON(txMeta)
 
 	txRecord := models.BillingTransaction{
@@ -269,10 +274,11 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 	}
 
 	var (
-		updatedSub        models.WorkspaceSubscription
-		priorSubCode      string
-		checkoutCreatedAt *time.Time
-		skipActivation    bool
+		updatedSub            models.WorkspaceSubscription
+		priorSubCode          string
+		checkoutCreatedAt     *time.Time
+		skipActivation        bool
+		deletedCleanupPending bool
 	)
 
 	err = db.Transaction(ctx, func(txCtx context.Context) error {
@@ -281,11 +287,13 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 			WhereEq("reference", ref).
 			First(txCtx)
 		var txPtr *models.BillingTransaction
+		alreadySucceeded := false
 		if findErr == nil {
 			if lockedTx.TeamID != team.ID {
 				return ErrCrossTeamTransaction
 			}
-			if lockedTx.Status == enums.BillingTransactionStatusSucceeded.String() {
+			pendingDeletedCleanup := lockedTx.Metadata != nil && metadataBool(lockedTx.Metadata.V, "deleted_workspace_cleanup_pending")
+			if lockedTx.Status == enums.BillingTransactionStatusSucceeded.String() && !pendingDeletedCleanup {
 				skipActivation = true
 				currentSub, subErr := model.Query[models.WorkspaceSubscription]().
 					WhereEq("team_id", team.ID).
@@ -297,6 +305,7 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 				}
 				return nil
 			}
+			alreadySucceeded = lockedTx.Status == enums.BillingTransactionStatusSucceeded.String()
 			txPtr = &lockedTx
 			if !lockedTx.CreatedAt.IsZero() {
 				createdAt := lockedTx.CreatedAt.UTC()
@@ -322,8 +331,31 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 				if err := enqueueSupersededSubscriptionCleanupTx(txCtx, team.ID, verified.Subscription.SubscriptionCode, verified.Subscription.EmailToken, now); err != nil {
 					return err
 				}
+				if txPtr != nil && txPtr.Metadata != nil && metadataBool(txPtr.Metadata.V, "deleted_workspace_cleanup_pending") {
+					if err := resolveDeletedWorkspaceCleanupTxMetadata(txCtx, txPtr, verified.Subscription.SubscriptionCode); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := recordDeletedWorkspacePaymentForCleanupTx(txCtx, team.ID, ref, txPtr, plan, interval, verified, svc.Billing, paidAt, now); err != nil {
+					return err
+				}
+				deletedCleanupPending = true
 			}
 			skipActivation = true
+			return nil
+		}
+
+		if alreadySucceeded {
+			skipActivation = true
+			currentSub, subErr := model.Query[models.WorkspaceSubscription]().
+				WhereEq("team_id", team.ID).
+				First(txCtx)
+			if subErr == nil {
+				updatedSub = currentSub
+			} else if !isNotFound(subErr) {
+				return subErr
+			}
 			return nil
 		}
 
@@ -411,14 +443,36 @@ func CompleteCheckoutFromReference(ctx context.Context, team *models.Team, refer
 		return nil, err
 	}
 
-	if !skipActivation && updatedSub.ID != 0 && subscriptionNeedsPaystackCredentials(updatedSub) {
-		if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, checkoutCreatedAt, priorSubCode); recErr != nil {
-			slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event after checkout.",
+	if deletedCleanupPending {
+		if _, recErr := reconcilePendingDeletedWorkspaceCreates(ctx, &team.ID); recErr != nil {
+			slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event for deleted workspace after checkout.",
 				"team_id", team.ID,
 				"error", recErr,
 			)
-		} else if reconciled != nil {
-			updatedSub = *reconciled
+		}
+	}
+
+	if !skipActivation && updatedSub.ID != 0 {
+		if subscriptionNeedsPaystackCredentials(updatedSub) {
+			if reconciled, _, recErr := reconcilePendingSubscriptionCreateForTeam(ctx, team.ID, checkoutCreatedAt, priorSubCode); recErr != nil {
+				slog.WarnContext(ctx, "Failed to correlate pending Paystack subscription.create event after checkout.",
+					"team_id", team.ID,
+					"error", recErr,
+				)
+			} else if reconciled != nil {
+				updatedSub = *reconciled
+			}
+		} else if updatedSub.PaystackSubscriptionCode != nil && strings.TrimSpace(*updatedSub.PaystackSubscriptionCode) != "" {
+			subCode := strings.TrimSpace(*updatedSub.PaystackSubscriptionCode)
+			if reconciled, recErr := consumePreservedSubscriptionCreateForLinkedCode(ctx, team.ID, subCode); recErr != nil {
+				slog.WarnContext(ctx, "Failed to consume preserved Paystack subscription.create event after checkout.",
+					"team_id", team.ID,
+					"subscription_code", subCode,
+					"error", recErr,
+				)
+			} else if reconciled != nil {
+				updatedSub = *reconciled
+			}
 		}
 	}
 
@@ -1187,33 +1241,6 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 			}
 		}
 	}
-	if !hasTeam {
-		if deletedTeamID > 0 && subCode != "" {
-			if err := enqueueSupersededSubscriptionCleanupTx(txCtx, deletedTeamID, subCode, stringField(subObj, "email_token"), now); err != nil {
-				return webhookHandleResult{}, err
-			}
-			capturedTeamID := deletedTeamID
-			return webhookHandleResult{
-				markProcessed: true,
-				postCommits: []func(context.Context){
-					func(postCtx context.Context) {
-						if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, capturedTeamID); cleanupErr != nil {
-							slog.WarnContext(postCtx, "Failed to retry Paystack subscription cleanup for deleted workspace after charge.success.",
-								"team_id", capturedTeamID,
-								"error", cleanupErr,
-							)
-						}
-					},
-				},
-			}, nil
-		}
-		return webhookHandleResult{markProcessed: true}, nil
-	}
-
-	if localTx != nil && localTx.TeamID != team.ID {
-		return webhookHandleResult{}, ErrCrossTeamTransaction
-	}
-
 	paidAt := now
 	if raw := stringField(data, "paid_at"); raw != "" {
 		if parsed := parseWebhookTime(raw); parsed != nil {
@@ -1248,6 +1275,52 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 		Metadata: meta,
 	}
 
+	if !hasTeam {
+		if deletedTeamID > 0 {
+			var postCommits []func(context.Context)
+			capturedTeamID := deletedTeamID
+			if subCode != "" {
+				if err := enqueueSupersededSubscriptionCleanupTx(txCtx, deletedTeamID, subCode, stringField(subObj, "email_token"), now); err != nil {
+					return webhookHandleResult{}, err
+				}
+				if localTx != nil && localTx.Metadata != nil && metadataBool(localTx.Metadata.V, "deleted_workspace_cleanup_pending") {
+					if err := resolveDeletedWorkspaceCleanupTxMetadata(txCtx, localTx, subCode); err != nil {
+						return webhookHandleResult{}, err
+					}
+				}
+			} else {
+				if err := recordDeletedWorkspacePaymentForCleanupTx(txCtx, deletedTeamID, ref, localTx, plan, interval, verified, billingCfg, paidAt, now); err != nil {
+					return webhookHandleResult{}, err
+				}
+				postCommits = append(postCommits, func(postCtx context.Context) {
+					if _, recErr := reconcilePendingDeletedWorkspaceCreates(postCtx, &capturedTeamID); recErr != nil {
+						slog.WarnContext(postCtx, "Failed to correlate pending Paystack subscription.create event for deleted workspace after charge.success.",
+							"team_id", capturedTeamID,
+							"error", recErr,
+						)
+					}
+				})
+			}
+			postCommits = append(postCommits, func(postCtx context.Context) {
+				if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, capturedTeamID); cleanupErr != nil {
+					slog.WarnContext(postCtx, "Failed to retry Paystack subscription cleanup for deleted workspace after charge.success.",
+						"team_id", capturedTeamID,
+						"error", cleanupErr,
+					)
+				}
+			})
+			return webhookHandleResult{
+				markProcessed: true,
+				postCommits:   postCommits,
+			}, nil
+		}
+		return webhookHandleResult{markProcessed: true}, nil
+	}
+
+	if localTx != nil && localTx.TeamID != team.ID {
+		return webhookHandleResult{}, ErrCrossTeamTransaction
+	}
+
 	var (
 		priorSubCode      string
 		checkoutCreatedAt *time.Time
@@ -1262,17 +1335,30 @@ func handleChargeSuccessWebhookTx(txCtx context.Context, data map[string]any, no
 	teamID := team.ID
 	buildPostCommits := func() []func(context.Context) {
 		var fns []func(context.Context)
-		if !skipActivation && updatedSub.ID != 0 && subscriptionNeedsPaystackCredentials(updatedSub) {
-			capturedCreatedAt := checkoutCreatedAt
-			capturedPrior := priorSubCode
-			fns = append(fns, func(postCtx context.Context) {
-				if _, _, recErr := reconcilePendingSubscriptionCreateForTeam(postCtx, teamID, capturedCreatedAt, capturedPrior); recErr != nil {
-					slog.WarnContext(postCtx, "Failed to correlate pending Paystack subscription.create event after charge.success.",
-						"team_id", teamID,
-						"error", recErr,
-					)
-				}
-			})
+		if !skipActivation && updatedSub.ID != 0 {
+			if subscriptionNeedsPaystackCredentials(updatedSub) {
+				capturedCreatedAt := checkoutCreatedAt
+				capturedPrior := priorSubCode
+				fns = append(fns, func(postCtx context.Context) {
+					if _, _, recErr := reconcilePendingSubscriptionCreateForTeam(postCtx, teamID, capturedCreatedAt, capturedPrior); recErr != nil {
+						slog.WarnContext(postCtx, "Failed to correlate pending Paystack subscription.create event after charge.success.",
+							"team_id", teamID,
+							"error", recErr,
+						)
+					}
+				})
+			} else if updatedSub.PaystackSubscriptionCode != nil && strings.TrimSpace(*updatedSub.PaystackSubscriptionCode) != "" {
+				capturedSubCode := strings.TrimSpace(*updatedSub.PaystackSubscriptionCode)
+				fns = append(fns, func(postCtx context.Context) {
+					if _, recErr := consumePreservedSubscriptionCreateForLinkedCode(postCtx, teamID, capturedSubCode); recErr != nil {
+						slog.WarnContext(postCtx, "Failed to consume preserved Paystack subscription.create event after charge.success.",
+							"team_id", teamID,
+							"subscription_code", capturedSubCode,
+							"error", recErr,
+						)
+					}
+				})
+			}
 		}
 		fns = append(fns, func(postCtx context.Context) {
 			if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, teamID); cleanupErr != nil {
@@ -1595,15 +1681,31 @@ func retryPendingSubscriptionCleanups(ctx context.Context, teamIDFilter *int64) 
 
 	completedCount := 0
 	for _, row := range rows {
-		// Safety guard: never disable a subscription code currently linked on the workspace.
-		currentSub, subErr := model.Query[models.WorkspaceSubscription]().
-			WhereEq("team_id", row.TeamID).
-			First(ctx)
-		if subErr == nil && currentSub.PaystackSubscriptionCode != nil &&
-			strings.TrimSpace(*currentSub.PaystackSubscriptionCode) == strings.TrimSpace(row.PaystackSubscriptionCode) {
-			continue
-		} else if subErr != nil && !isNotFound(subErr) {
+		// Safety guard: never disable a subscription code currently linked on the same or any active workspace.
+		linkedSubs, subErr := model.Query[models.WorkspaceSubscription]().
+			WhereEq("paystack_subscription_code", strings.TrimSpace(row.PaystackSubscriptionCode)).
+			OrderBy("id").
+			Get(ctx)
+		if subErr != nil {
 			return completedCount, subErr
+		}
+		skipCleanup := false
+		for _, linked := range linkedSubs {
+			if linked.TeamID == row.TeamID {
+				skipCleanup = true
+				break
+			}
+			active, activeErr := isActiveTeamID(ctx, linked.TeamID)
+			if activeErr != nil {
+				return completedCount, activeErr
+			}
+			if active {
+				skipCleanup = true
+				break
+			}
+		}
+		if skipCleanup {
+			continue
 		}
 
 		emailToken := strings.TrimSpace(row.PaystackEmailToken)
@@ -1754,6 +1856,11 @@ func ReconcilePendingSubscriptionCreates(ctx context.Context) (int, error) {
 			linked++
 		}
 	}
+	deletedLinked, delErr := reconcilePendingDeletedWorkspaceCreates(ctx, nil)
+	if delErr != nil {
+		return linked, delErr
+	}
+	linked += deletedLinked
 	return linked, nil
 }
 
@@ -2015,6 +2122,29 @@ func handleSubscriptionCreateWebhookTx(txCtx context.Context, data map[string]an
 		return webhookHandleResult{}, err
 	}
 	if !found {
+		if shouldPreserveUnmatched {
+			cleanupTeamID, matchedDeleted, delErr := matchDeletedWorkspaceCleanupTx(txCtx, subCode, emailToken, custCode, custEmail, planCode, now)
+			if delErr != nil {
+				return webhookHandleResult{}, delErr
+			}
+			if matchedDeleted {
+				capturedTeamID := cleanupTeamID
+				return webhookHandleResult{
+					markProcessed: true,
+					postCommits: []func(context.Context){
+						func(postCtx context.Context) {
+							if _, cleanupErr := RetryPendingSubscriptionCleanupsForTeam(postCtx, capturedTeamID); cleanupErr != nil {
+								slog.WarnContext(postCtx, "Failed to retry Paystack subscription cleanup for deleted workspace after subscription.create.",
+									"team_id", capturedTeamID,
+									"subscription_code", subCode,
+									"error", cleanupErr,
+								)
+							}
+						},
+					},
+				}, nil
+			}
+		}
 		return webhookHandleResult{markProcessed: !shouldPreserveUnmatched}, nil
 	}
 
@@ -3055,6 +3185,660 @@ func cloneReminderMap(in *db.JSON[map[string]string]) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func recordDeletedWorkspacePaymentForCleanupTx(
+	txCtx context.Context,
+	teamID int64,
+	ref string,
+	localTx *models.BillingTransaction,
+	plan enums.WorkspacePlan,
+	interval enums.BillingInterval,
+	verified services.PaystackTransaction,
+	billingCfg services.BillingConfig,
+	paidAt, now time.Time,
+) error {
+	if localTx != nil && localTx.Metadata != nil &&
+		strings.TrimSpace(anyToString(localTx.Metadata.V["deleted_workspace_cleanup_subscription_code"])) != "" {
+		return nil
+	}
+
+	meta := make(map[string]any)
+	if localTx != nil && localTx.Metadata != nil {
+		for k, v := range localTx.Metadata.V {
+			meta[k] = v
+		}
+	}
+	for k, v := range verified.Metadata {
+		meta[k] = v
+	}
+	delete(meta, "deleted_workspace_cleanup_subscription_code")
+
+	custCode := strings.TrimSpace(verified.Customer.CustomerCode)
+	custEmail := strings.TrimSpace(verified.Customer.Email)
+	effectivePlanCode := firstNonEmpty(verified.PlanCode, billingCfg.PaystackPlanCode(plan, interval))
+	meta["deleted_workspace_cleanup_pending"] = true
+	if custCode != "" {
+		meta["paystack_customer_code"] = custCode
+	}
+	if custEmail != "" {
+		meta["paystack_customer_email"] = custEmail
+	}
+	if effectivePlanCode != "" {
+		meta["paystack_plan_code"] = effectivePlanCode
+	}
+
+	metaJSON := db.NewJSON(meta)
+	if localTx != nil {
+		updates := db.Values{
+			"status":   enums.BillingTransactionStatusSucceeded.String(),
+			"paid_at":  paidAt,
+			"metadata": metaJSON,
+		}
+		if verified.ID != "" {
+			updates["paystack_transaction_id"] = verified.ID
+		}
+		if verified.Amount > 0 {
+			updates["amount_minor"] = verified.Amount
+		}
+		return model.Update(txCtx, localTx, updates)
+	}
+
+	txRef := strings.TrimSpace(ref)
+	if txRef == "" {
+		txRef = fmt.Sprintf("deleted-%d-%s", teamID, firstNonEmpty(verified.ID, strconv.FormatInt(now.UnixNano(), 10)))
+	}
+	var paystackTxID *string
+	if verified.ID != "" {
+		id := verified.ID
+		paystackTxID = &id
+	}
+	currency := firstNonEmpty(strings.ToUpper(verified.Currency), "NGN")
+	record := models.BillingTransaction{
+		TeamID:                teamID,
+		Reference:             txRef,
+		Plan:                  plan.String(),
+		BillingInterval:       interval.String(),
+		AmountMinor:           verified.Amount,
+		Currency:              currency,
+		Status:                enums.BillingTransactionStatusSucceeded.String(),
+		PaystackTransactionID: paystackTxID,
+		PaidAt:                &paidAt,
+		Metadata:              &metaJSON,
+	}
+	return model.Create(txCtx, &record)
+}
+
+func resolveDeletedWorkspaceCleanupTxMetadata(txCtx context.Context, tx *models.BillingTransaction, subCode string) error {
+	nextMeta := make(map[string]any)
+	if tx.Metadata != nil {
+		for k, v := range tx.Metadata.V {
+			nextMeta[k] = v
+		}
+	}
+	nextMeta["deleted_workspace_cleanup_pending"] = false
+	nextMeta["deleted_workspace_cleanup_subscription_code"] = strings.TrimSpace(subCode)
+	return model.Update(txCtx, tx, db.Values{
+		"metadata": db.NewJSON(nextMeta),
+	})
+}
+
+func findWorkspaceSubscriptionByCode(ctx context.Context, subCode string) (models.WorkspaceSubscription, bool, error) {
+	trimmed := strings.TrimSpace(subCode)
+	if trimmed == "" {
+		return models.WorkspaceSubscription{}, false, nil
+	}
+	sub, err := model.Query[models.WorkspaceSubscription]().
+		WhereEq("paystack_subscription_code", trimmed).
+		First(ctx)
+	if err == nil {
+		return sub, true, nil
+	}
+	if isNotFound(err) {
+		return models.WorkspaceSubscription{}, false, nil
+	}
+	return models.WorkspaceSubscription{}, false, err
+}
+
+func consumePreservedSubscriptionCreateForLinkedCode(ctx context.Context, teamID int64, subCode string) (*models.WorkspaceSubscription, error) {
+	trimmed := strings.TrimSpace(subCode)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	hasPending, err := model.Query[models.BillingWebhookEvent]().
+		WhereEq("event_type", "subscription.create").
+		WhereNull("processed_at").
+		Exists(ctx)
+	if err != nil || !hasPending {
+		return nil, err
+	}
+
+	now := date.Now(ctx).UTC()
+	var result *models.WorkspaceSubscription
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
+		// Strict lock order: billing_webhook_events before workspace_subscriptions.
+		pendingEvents, err := model.Query[models.BillingWebhookEvent]().
+			LockForUpdate().
+			WhereEq("event_type", "subscription.create").
+			WhereNull("processed_at").
+			OrderBy("id").
+			Get(txCtx)
+		if err != nil {
+			return err
+		}
+
+		var matchedEvents []*models.BillingWebhookEvent
+		for i := range pendingEvents {
+			data := mapField(pendingEvents[i].Payload.V, "data")
+			if stringField(data, "subscription_code") == trimmed {
+				matchedEvents = append(matchedEvents, &pendingEvents[i])
+			}
+		}
+		if len(matchedEvents) == 0 {
+			return nil
+		}
+
+		lockedSub, err := model.Query[models.WorkspaceSubscription]().
+			LockForUpdate().
+			WhereEq("team_id", teamID).
+			First(txCtx)
+		if err != nil {
+			if isNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if lockedSub.PaystackSubscriptionCode == nil || strings.TrimSpace(*lockedSub.PaystackSubscriptionCode) != trimmed ||
+			subscriptionNeedsPaystackCredentials(lockedSub) {
+			return nil
+		}
+
+		for _, ev := range matchedEvents {
+			data := mapField(ev.Payload.V, "data")
+			nextPayment := parseWebhookTime(stringField(data, "next_payment_date"))
+			eventCreatedAt := firstWebhookTime(data, "createdAt", "created_at")
+			if shouldAdoptSubscriptionCreatePeriodEnd(lockedSub, nextPayment, eventCreatedAt, now) {
+				np := nextPayment.UTC()
+				if err := model.Update(txCtx, &lockedSub, db.Values{
+					"current_period_end": np,
+				}); err != nil {
+					return err
+				}
+				lockedSub.CurrentPeriodEnd = &np
+				result = &lockedSub
+			}
+			if err := model.Update(txCtx, ev, db.Values{
+				"processed_at": now,
+				"updated_at":   now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func hasAnyActiveUnlinkedCreateCandidate(ctx context.Context, custCode, custEmail, planCode string, deletedTxUserID *int64, eventAt, now time.Time) (bool, error) {
+	trimmedCust := strings.TrimSpace(custCode)
+	if trimmedCust != "" {
+		candidates, err := model.Query[models.WorkspaceSubscription]().
+			WhereEq("paystack_customer_code", trimmedCust).
+			OrderBy("id").
+			Get(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, candidate := range candidates {
+			ok, teamErr := isActiveTeamID(ctx, candidate.TeamID)
+			if teamErr != nil {
+				return false, teamErr
+			}
+			if ok && matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
+				return true, nil
+			}
+		}
+	}
+	if trimmedEmail := strings.TrimSpace(custEmail); trimmedEmail != "" {
+		candidates, err := model.Query[models.WorkspaceSubscription]().
+			WhereEq("billing_email", trimmedEmail).
+			OrderBy("id").
+			Get(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, candidate := range candidates {
+			if trimmedCust != "" && candidate.PaystackCustomerCode != nil &&
+				strings.TrimSpace(*candidate.PaystackCustomerCode) != "" &&
+				strings.TrimSpace(*candidate.PaystackCustomerCode) != trimmedCust {
+				continue
+			}
+			ok, teamErr := isActiveTeamID(ctx, candidate.TeamID)
+			if teamErr != nil {
+				return false, teamErr
+			}
+			if ok && matchesUnlinkedSubscriptionAndPlan(candidate, planCode) {
+				return true, nil
+			}
+		}
+	}
+	return hasAnyActivePendingCheckoutForCreate(ctx, custCode, custEmail, planCode, deletedTxUserID, eventAt, now)
+}
+
+func hasAnyActivePendingCheckoutForCreate(ctx context.Context, custCode, custEmail, planCode string, deletedTxUserID *int64, eventAt, now time.Time) (bool, error) {
+	pendingTxs, err := model.Query[models.BillingTransaction]().
+		WhereEq("status", enums.BillingTransactionStatusPending.String()).
+		OrderBy("id").
+		Get(ctx)
+	if err != nil || len(pendingTxs) == 0 {
+		return false, err
+	}
+
+	svc := services.From(ctx)
+	trimmedCust := strings.TrimSpace(custCode)
+	trimmedEmail := strings.TrimSpace(custEmail)
+	trimmedPlan := strings.TrimSpace(planCode)
+	effectiveEventAt := eventAt.UTC()
+	if eventAt.IsZero() {
+		effectiveEventAt = now.UTC()
+	}
+
+	for _, tx := range pendingTxs {
+		if !tx.CreatedAt.IsZero() {
+			txCreatedUTC := tx.CreatedAt.UTC()
+			if effectiveEventAt.Before(txCreatedUTC.Add(-5 * time.Second)) {
+				continue
+			}
+			if effectiveEventAt.Sub(txCreatedUTC) > 24*time.Hour {
+				continue
+			}
+		}
+		active, teamErr := isActiveTeamID(ctx, tx.TeamID)
+		if teamErr != nil {
+			return false, teamErr
+		}
+		if !active {
+			continue
+		}
+
+		var txPlanCode, txEmail string
+		if tx.Metadata != nil {
+			txPlanCode = strings.TrimSpace(anyToString(tx.Metadata.V["paystack_plan_code"]))
+			txEmail = strings.TrimSpace(anyToString(tx.Metadata.V["paystack_customer_email"]))
+		}
+		if txPlanCode == "" && svc != nil {
+			txPlanCode = strings.TrimSpace(svc.Billing.PaystackPlanCode(enums.WorkspacePlan(tx.Plan), enums.BillingInterval(tx.BillingInterval)))
+		}
+		if trimmedPlan != "" && txPlanCode != "" && txPlanCode != trimmedPlan {
+			continue
+		}
+
+		var (
+			txCustCode string
+			subEmail   string
+		)
+		sub, subErr := model.Query[models.WorkspaceSubscription]().
+			WhereEq("team_id", tx.TeamID).
+			First(ctx)
+		if subErr == nil {
+			if sub.PaystackCustomerCode != nil {
+				txCustCode = strings.TrimSpace(*sub.PaystackCustomerCode)
+			}
+			if sub.BillingEmail != nil {
+				subEmail = strings.TrimSpace(*sub.BillingEmail)
+			}
+			if txEmail == "" {
+				txEmail = subEmail
+			}
+		} else if !isNotFound(subErr) {
+			return false, subErr
+		}
+
+		// Proof 1: Provider-bound customer code match when the pending checkout still targets
+		// that existing customer (not a replacement checkout switched to a different email).
+		if trimmedCust != "" && txCustCode != "" && txCustCode == trimmedCust {
+			if subEmail == "" || txEmail == "" || strings.EqualFold(subEmail, txEmail) {
+				return true, nil
+			}
+		}
+
+		if trimmedEmail == "" || txEmail == "" || !strings.EqualFold(txEmail, trimmedEmail) {
+			continue
+		}
+
+		// Proof 3: Same authenticated checkout user as the candidate deleted workspace transaction.
+		if tx.UserID != nil && deletedTxUserID != nil && *tx.UserID == *deletedTxUserID {
+			return true, nil
+		}
+
+		// Proof 2: Verified billing-email ownership by the initiator or an owner/admin of the active workspace.
+		verifiedOwner, verifyErr := hasVerifiedBillingEmailOwnership(ctx, tx.TeamID, tx.UserID, trimmedEmail)
+		if verifyErr != nil {
+			return false, verifyErr
+		}
+		if verifiedOwner {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hasVerifiedBillingEmailOwnership(ctx context.Context, teamID int64, actorUserID *int64, email string) (bool, error) {
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" {
+		return false, nil
+	}
+	userIDSet := make(map[int64]struct{})
+	if actorUserID != nil && *actorUserID > 0 {
+		userIDSet[*actorUserID] = struct{}{}
+	}
+	memberships, err := model.Query[models.Membership]().
+		WhereEq("team_id", teamID).
+		WhereIn("role", []string{
+			enums.TeamRoleOwner.String(),
+			enums.TeamRoleAdmin.String(),
+		}).
+		OrderBy("id").
+		Get(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range memberships {
+		userIDSet[m.UserID] = struct{}{}
+	}
+	if len(userIDSet) == 0 {
+		return false, nil
+	}
+	userIDs := make([]int64, 0, len(userIDSet))
+	for id := range userIDSet {
+		userIDs = append(userIDs, id)
+	}
+	users, err := model.Query[models.User]().
+		WhereIn("id", userIDs).
+		OrderBy("id").
+		Get(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, u := range users {
+		if u.HasVerifiedEmail() && u.Email != nil && strings.EqualFold(strings.TrimSpace(*u.Email), trimmed) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func deletedWorkspaceTxMatchesCreate(tx models.BillingTransaction, custCode, custEmail, planCode string) (bool, bool) {
+	if tx.Metadata == nil || !metadataBool(tx.Metadata.V, "deleted_workspace_cleanup_pending") {
+		return false, false
+	}
+	txPlanCode := strings.TrimSpace(anyToString(tx.Metadata.V["paystack_plan_code"]))
+	trimmedPlan := strings.TrimSpace(planCode)
+	if trimmedPlan != "" && txPlanCode != "" && txPlanCode != trimmedPlan {
+		return false, false
+	}
+
+	txCustCode := strings.TrimSpace(anyToString(tx.Metadata.V["paystack_customer_code"]))
+	txCustEmail := strings.TrimSpace(anyToString(tx.Metadata.V["paystack_customer_email"]))
+	trimmedCust := strings.TrimSpace(custCode)
+	trimmedEmail := strings.TrimSpace(custEmail)
+
+	if trimmedCust != "" && txCustCode != "" {
+		if txCustCode == trimmedCust {
+			return true, true
+		}
+		return false, false
+	}
+	if trimmedEmail != "" && txCustEmail != "" && strings.EqualFold(txCustEmail, trimmedEmail) {
+		return true, false
+	}
+	return false, false
+}
+
+func matchDeletedWorkspaceCleanupTx(txCtx context.Context, subCode, emailToken, custCode, custEmail, planCode string, now time.Time) (int64, bool, error) {
+	ownerSub, owned, ownerErr := findWorkspaceSubscriptionByCode(txCtx, subCode)
+	if ownerErr != nil {
+		return 0, false, ownerErr
+	}
+	if owned {
+		ownerActive, activeErr := isActiveTeamID(txCtx, ownerSub.TeamID)
+		if activeErr != nil || ownerActive {
+			return 0, false, activeErr
+		}
+	}
+
+	// Global lock order: billing_webhook_events -> billing_transactions -> teams (read) -> billing_subscription_cleanups.
+	txRows, err := model.Query[models.BillingTransaction]().
+		LockForUpdate().
+		WhereEq("status", enums.BillingTransactionStatusSucceeded.String()).
+		OrderBy("id").
+		Get(txCtx)
+	if err != nil {
+		return 0, false, err
+	}
+
+	var (
+		strongMatch *models.BillingTransaction
+		weakMatch   *models.BillingTransaction
+	)
+	for i := range txRows {
+		matched, strong := deletedWorkspaceTxMatchesCreate(txRows[i], custCode, custEmail, planCode)
+		if !matched {
+			continue
+		}
+		deleted, teamErr := model.Query[models.Team]().
+			WhereNotNull("deleted_at").
+			WhereEq("id", txRows[i].TeamID).
+			Exists(txCtx)
+		if teamErr != nil {
+			return 0, false, teamErr
+		}
+		if !deleted {
+			continue
+		}
+		if strong {
+			strongMatch = &txRows[i]
+			break
+		}
+		if weakMatch == nil {
+			weakMatch = &txRows[i]
+		}
+	}
+
+	matchedTx := strongMatch
+	if matchedTx == nil {
+		matchedTx = weakMatch
+	}
+	if matchedTx == nil {
+		return 0, false, nil
+	}
+
+	hasActive, err := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode, matchedTx.UserID, now, now)
+	if err != nil || hasActive {
+		return 0, false, err
+	}
+
+	if err := enqueueSupersededSubscriptionCleanupTx(txCtx, matchedTx.TeamID, subCode, emailToken, now); err != nil {
+		return 0, false, err
+	}
+	if err := resolveDeletedWorkspaceCleanupTxMetadata(txCtx, matchedTx, subCode); err != nil {
+		return 0, false, err
+	}
+	return matchedTx.TeamID, true, nil
+}
+
+func reconcilePendingDeletedWorkspaceCreates(ctx context.Context, teamIDFilter *int64) (int, error) {
+	now := date.Now(ctx).UTC()
+	queued := 0
+
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		// Global lock order: billing_webhook_events -> billing_transactions -> teams (read) -> billing_subscription_cleanups.
+		pendingEvents, err := model.Query[models.BillingWebhookEvent]().
+			LockForUpdate().
+			WhereEq("event_type", "subscription.create").
+			WhereNull("processed_at").
+			OrderBy("id").
+			Get(txCtx)
+		if err != nil {
+			return err
+		}
+		if len(pendingEvents) == 0 {
+			return nil
+		}
+
+		q := model.Query[models.BillingTransaction]().
+			LockForUpdate().
+			WhereEq("status", enums.BillingTransactionStatusSucceeded.String())
+		if teamIDFilter != nil {
+			q = q.WhereEq("team_id", *teamIDFilter)
+		}
+		txRows, err := q.OrderBy("id").Get(txCtx)
+		if err != nil {
+			return err
+		}
+
+		var pendingTxs []models.BillingTransaction
+		for _, tx := range txRows {
+			if tx.Metadata == nil || !metadataBool(tx.Metadata.V, "deleted_workspace_cleanup_pending") {
+				continue
+			}
+			deleted, teamErr := model.Query[models.Team]().
+				WhereNotNull("deleted_at").
+				WhereEq("id", tx.TeamID).
+				Exists(txCtx)
+			if teamErr != nil {
+				return teamErr
+			}
+			if deleted {
+				pendingTxs = append(pendingTxs, tx)
+			}
+		}
+		if len(pendingTxs) == 0 {
+			return nil
+		}
+
+		consumed := make(map[int64]bool, len(pendingTxs))
+		for i := range pendingEvents {
+			ev := &pendingEvents[i]
+			data := mapField(ev.Payload.V, "data")
+			subCode := stringField(data, "subscription_code")
+			if subCode == "" {
+				continue
+			}
+			emailToken := stringField(data, "email_token")
+			superseded, _, supErr := hydrateSupersededCleanupTokenTx(txCtx, subCode, emailToken, now)
+			if supErr != nil {
+				return supErr
+			}
+			if superseded {
+				if err := model.Update(txCtx, ev, db.Values{
+					"processed_at": now,
+					"updated_at":   now,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+
+			ownerSub, owned, ownerErr := findWorkspaceSubscriptionByCode(txCtx, subCode)
+			if ownerErr != nil {
+				return ownerErr
+			}
+			if owned {
+				ownerActive, activeErr := isActiveTeamID(txCtx, ownerSub.TeamID)
+				if activeErr != nil {
+					return activeErr
+				}
+				if ownerActive {
+					if !subscriptionNeedsPaystackCredentials(ownerSub) {
+						if err := model.Update(txCtx, ev, db.Values{
+							"processed_at": now,
+							"updated_at":   now,
+						}); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+			}
+
+			customer := mapField(data, "customer")
+			custCode := stringField(customer, "customer_code")
+			custEmail := stringField(customer, "email")
+			planObj := mapField(data, "plan")
+			planCode := firstNonEmpty(stringField(planObj, "plan_code"), stringField(data, "plan"))
+
+			var (
+				strongMatch *models.BillingTransaction
+				weakMatch   *models.BillingTransaction
+			)
+			for j := range pendingTxs {
+				tx := &pendingTxs[j]
+				if consumed[tx.ID] {
+					continue
+				}
+				if ev.CreatedAt.UTC().Before(tx.CreatedAt.UTC().Add(-24 * time.Hour)) {
+					continue
+				}
+				matched, strong := deletedWorkspaceTxMatchesCreate(*tx, custCode, custEmail, planCode)
+				if !matched {
+					continue
+				}
+				if strong {
+					strongMatch = tx
+					break
+				}
+				if weakMatch == nil {
+					weakMatch = tx
+				}
+			}
+
+			matchedTx := strongMatch
+			if matchedTx == nil {
+				matchedTx = weakMatch
+			}
+			if matchedTx == nil {
+				continue
+			}
+
+			hasActive, activeErr := hasAnyActiveUnlinkedCreateCandidate(txCtx, custCode, custEmail, planCode, matchedTx.UserID, ev.CreatedAt.UTC(), now)
+			if activeErr != nil {
+				return activeErr
+			}
+			if hasActive {
+				continue
+			}
+
+			if err := enqueueSupersededSubscriptionCleanupTx(txCtx, matchedTx.TeamID, subCode, emailToken, now); err != nil {
+				return err
+			}
+			if err := resolveDeletedWorkspaceCleanupTxMetadata(txCtx, matchedTx, subCode); err != nil {
+				return err
+			}
+			consumed[matchedTx.ID] = true
+			if err := model.Update(txCtx, ev, db.Values{
+				"processed_at": now,
+				"updated_at":   now,
+			}); err != nil {
+				return err
+			}
+			queued++
+		}
+		return nil
+	})
+	return queued, err
+}
+
+func metadataBool(meta map[string]any, key string) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	v, ok := meta[key].(bool)
+	return ok && v
 }
 
 func metadataInt64(meta map[string]any, key string) (int64, bool) {
