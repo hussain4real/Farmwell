@@ -1307,7 +1307,7 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 	if resp.AwaitingApproval() && session.ConversationID != nil && *session.ConversationID != "" {
 		if wantVoice {
 			spoken := approvalVoiceSummary(team.Name, assistant.PresentPendingApprovals(ctx, team, user, resp.PendingApprovals))
-			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, spoken, *session.ConversationID)
+			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, spoken, *session.ConversationID, false)
 			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
 		}
 		heading := "*Approval required*"
@@ -1362,7 +1362,7 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 		}()
 		go func() {
 			defer wg.Done()
-			audio = j.synthesizeVoiceBestEffort(ctx, team, user, session, reply, convIDStr)
+			audio = j.synthesizeVoiceBestEffort(ctx, team, user, session, reply, convIDStr, false)
 		}()
 		wg.Wait()
 	} else {
@@ -1554,12 +1554,14 @@ func (j ProcessWhatsappAssistantMessage) sendAllWorkspacesReply(
 	summary := assistant.QueryAuthorizedWorkspaces(ctx, user, scope, session)
 	rawReply := assistant.FormatAllWorkspacesWhatsApp(summary)
 	if services.ShouldReplyWithVoice(session.EffectiveVoiceReplyMode(), voiceCtx.InboundWasVoice, userText, waVoiceRepliesEnabled(ctx)) {
-		var convIDStr string
-		if session.ConversationID != nil {
-			convIDStr = *session.ConversationID
+		if ent, err := teams.ResolveWorkspaceEntitlement(ctx, team); err == nil && ent.CanUseAssistant {
+			var convIDStr string
+			if session.ConversationID != nil {
+				convIDStr = *session.ConversationID
+			}
+			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr, true)
+			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
 		}
-		audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr)
-		j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
 	}
 	return client.SendText(ctx, session.WaID, prependVoiceTranscriptQuote(rawReply, voiceCtx))
 }
@@ -1571,17 +1573,22 @@ func (j ProcessWhatsappAssistantMessage) synthesizeVoiceBestEffort(
 	session *models.WhatsappAssistantSession,
 	replyText string,
 	convIDStr string,
+	standalone bool,
 ) *services.WhatsAppSynthesizedAudio {
 	voiceCtx := waBuildMediaUsageContext(ctx, team, user, enums.AiUsageFeatureWhatsappVoice, convIDStr)
 	spoken := services.PrepareVoiceScript(voiceCtx, replyText)
 	if strings.TrimSpace(spoken) == "" {
 		return nil
 	}
+	ttsCtx := voiceCtx
+	if standalone {
+		ttsCtx = waBuildMediaUsageContextWithClass(ctx, team, user, enums.AiUsageFeatureWhatsappVoice, enums.WhatsappStandaloneVoiceUsageClass, convIDStr)
+	}
 	voicePref := ""
 	if session.VoicePreference != nil {
 		voicePref = strings.TrimSpace(*session.VoicePreference)
 	}
-	audio, err := services.SynthesizeWhatsAppVoice(voiceCtx, spoken, voicePref)
+	audio, err := services.SynthesizeWhatsAppVoice(ttsCtx, spoken, voicePref)
 	if err != nil {
 		slog.WarnContext(ctx, "failed to synthesize WhatsApp voice reply", "team_id", team.ID, "user_id", user.ID, "error", err)
 		return nil
@@ -1760,6 +1767,10 @@ func waBuildTurnContext(ctx context.Context, team *models.Team, user *models.Use
 }
 
 func waBuildMediaUsageContext(ctx context.Context, team *models.Team, user *models.User, feature enums.AiUsageFeature, conversationID string) context.Context {
+	return waBuildMediaUsageContextWithClass(ctx, team, user, feature, "App\\Jobs\\ProcessWhatsappAssistantMessage", conversationID)
+}
+
+func waBuildMediaUsageContextWithClass(ctx context.Context, team *models.Team, user *models.User, feature enums.AiUsageFeature, agentClass, conversationID string) context.Context {
 	var convIDPtr *string
 	if trimmed := strings.TrimSpace(conversationID); trimmed != "" {
 		convIDPtr = &trimmed
@@ -1773,7 +1784,7 @@ func waBuildMediaUsageContext(ctx context.Context, team *models.Team, user *mode
 		TeamID:          &teamID,
 		UserID:          &userID,
 		Feature:         feature,
-		ClassifierClass: "App\\Jobs\\ProcessWhatsappAssistantMessage",
+		ClassifierClass: agentClass,
 		ConversationID:  convIDPtr,
 		Metadata:        map[string]any{"channel": "whatsapp"},
 	})

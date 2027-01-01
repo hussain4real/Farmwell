@@ -516,15 +516,22 @@ func countMonthlyStarterAssistantPrompts(ctx context.Context, teamID int64, now 
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	return db.Table("ai_usage_events").
 		Where("team_id", "=", teamID).
-		WhereIn("feature", []string{
-			enums.AiUsageFeatureAssistant.String(),
-			enums.AiUsageFeatureWhatsappAssistant.String(),
-		}).
-		WhereIn("agent_class", []string{
-			"App\\Ai\\Agents\\FarmwellAssistant",
-			"farmwell-assistant",
-		}).
 		Where("occurred_at", ">=", monthStart).
+		WhereGroup(func(q *db.Query) *db.Query {
+			return q.WhereGroup(func(sub *db.Query) *db.Query {
+				return sub.WhereIn("feature", []string{
+					enums.AiUsageFeatureAssistant.String(),
+					enums.AiUsageFeatureWhatsappAssistant.String(),
+				}).WhereIn("agent_class", []string{
+					"App\\Ai\\Agents\\FarmwellAssistant",
+					"farmwell-assistant",
+				})
+			}).OrWhereGroup(func(sub *db.Query) *db.Query {
+				return sub.Where("feature", "=", enums.AiUsageFeatureWhatsappVoice.String()).
+					Where("agent_class", "=", enums.WhatsappStandaloneVoiceUsageClass).
+					Where("status", "=", "completed")
+			})
+		}).
 		Count(ctx)
 }
 
