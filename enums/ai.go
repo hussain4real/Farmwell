@@ -1,5 +1,9 @@
 package enums
 
+// WhatsappStandaloneVoiceUsageClass identifies TTS-only WhatsApp turns (e.g., all-workspaces summaries)
+// so they count against the monthly Starter AI prompt quota without double-counting normal agent turns.
+const WhatsappStandaloneVoiceUsageClass = "App\\Jobs\\ProcessWhatsappAssistantMessage\\StandaloneVoice"
+
 type AiUsageFeature string
 
 const (
