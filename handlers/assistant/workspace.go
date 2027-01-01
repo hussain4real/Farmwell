@@ -387,6 +387,16 @@ func ResolveWorkspaceFromCandidates(ctx context.Context, user *models.User, cand
 		byID[t.ID] = t
 	}
 
+	if idx, err := strconv.Atoi(trimmed); err == nil {
+		if idx >= 1 && idx <= len(candidateTeamIDs) {
+			if t, ok := byID[candidateTeamIDs[idx-1]]; ok {
+				chosen := t
+				return &chosen
+			}
+		}
+		return nil
+	}
+
 	candidates := make([]models.Team, 0, len(candidateTeamIDs))
 	for _, id := range candidateTeamIDs {
 		if t, ok := byID[id]; ok {
@@ -395,11 +405,6 @@ func ResolveWorkspaceFromCandidates(ctx context.Context, user *models.User, cand
 	}
 	if len(candidates) == 0 {
 		return nil
-	}
-
-	if idx, err := strconv.Atoi(trimmed); err == nil && idx >= 1 && idx <= len(candidates) {
-		chosen := candidates[idx-1]
-		return &chosen
 	}
 
 	normalized := wsNormalize(trimmed)
