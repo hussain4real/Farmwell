@@ -15,6 +15,7 @@ import {
     RotateCcw,
     Sparkles,
     Sprout,
+    Volume2,
     Wrench,
     X,
     XCircle,
@@ -531,6 +532,40 @@ export function AssistantMessageList({
                                                                         <ZoomIn className="size-3" />
                                                                     </span>
                                                                 </button>
+                                                            );
+                                                        }
+
+                                                        if (
+                                                            att.kind ===
+                                                                'audio' &&
+                                                            att.url
+                                                        ) {
+                                                            return (
+                                                                <div
+                                                                    key={key}
+                                                                    className="flex max-w-full flex-col gap-1.5 rounded-xl border border-border/80 bg-card px-3 py-2 text-xs font-medium text-foreground shadow-xs"
+                                                                    data-testid="assistant-audio-attachment"
+                                                                >
+                                                                    <div className="flex items-center gap-1.5">
+                                                                        <Volume2
+                                                                            className="size-3.5 shrink-0 text-primary"
+                                                                            aria-hidden="true"
+                                                                        />
+                                                                        <span className="truncate">
+                                                                            {
+                                                                                att.name
+                                                                            }
+                                                                        </span>
+                                                                    </div>
+                                                                    <audio
+                                                                        controls
+                                                                        preload="metadata"
+                                                                        src={
+                                                                            att.url
+                                                                        }
+                                                                        className="h-8 w-56 max-w-full"
+                                                                    />
+                                                                </div>
                                                             );
                                                         }
 

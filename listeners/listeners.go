@@ -8,5 +8,9 @@ var All = []laravel.Listener{
 	laravel.ListenAtDispatch(RecordPromptFailedUsage),
 	laravel.ListenAtDispatch(RecordClassifiedUsage),
 	laravel.ListenAtDispatch(RecordClassificationFailedUsage),
+	laravel.ListenAtDispatch(RecordAudioUsage),
+	laravel.ListenAtDispatch(RecordAudioFailedUsage),
+	laravel.ListenAtDispatch(RecordTranscriptionUsage),
+	laravel.ListenAtDispatch(RecordTranscriptionFailedUsage),
 	laravel.ListenAtDispatch(LogFailedAiTool),
 }

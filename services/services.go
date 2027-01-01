@@ -50,6 +50,11 @@ type AIConfig struct {
 	ClassificationTimeout  int
 	ModelsDevURL           string
 	ModelsDevTimeout       int
+	AudioProvider          string
+	AudioModel             string
+	AudioVoice             string
+	TranscriptionProvider  string
+	TranscriptionModel     string
 }
 
 type Services struct {
@@ -104,6 +109,7 @@ func New(env *config.Env, app *laravel.App) Services {
 		APIVersion:                   cmp.Or(env.String("WHATSAPP_CLOUD_API_VERSION"), WhatsAppDefaultAPIVersion),
 		NotificationTemplate:         env.String("WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE"),
 		NotificationTemplateLanguage: cmp.Or(env.String("WHATSAPP_CLOUD_NOTIFICATION_TEMPLATE_LANGUAGE"), "en"),
+		VoiceRepliesEnabled:          env.Bool("WHATSAPP_VOICE_REPLIES_ENABLED", true),
 	}
 
 	cloudflareCfg := CloudflareConfig{
@@ -128,6 +134,11 @@ func New(env *config.Env, app *laravel.App) Services {
 		ClassificationTimeout:  env.Int("AI_CLASSIFICATION_TIMEOUT", 10),
 		ModelsDevURL:           cmp.Or(env.String("AI_MODELS_DEV_URL"), DefaultModelsDevURL),
 		ModelsDevTimeout:       env.Int("AI_MODELS_DEV_TIMEOUT", DefaultModelsDevTimeoutSeconds),
+		AudioProvider:          cmp.Or(env.String("AI_AUDIO_PROVIDER"), "openai"),
+		AudioModel:             env.String("AI_AUDIO_MODEL"),
+		AudioVoice:             cmp.Or(env.String("AI_AUDIO_VOICE"), "female"),
+		TranscriptionProvider:  cmp.Or(env.String("AI_TRANSCRIPTION_PROVIDER"), "openai"),
+		TranscriptionModel:     env.String("AI_TRANSCRIPTION_MODEL"),
 	}
 
 	proUSD := env.Int("BILLING_PRO_USD_DISPLAY", DefaultProUSDDisplay)

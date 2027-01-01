@@ -39,7 +39,7 @@ export type ToolCallSummary = {
 export type AssistantMessageAttachment = {
     index?: number;
     name: string;
-    kind: 'image' | 'document';
+    kind: 'image' | 'audio' | 'document';
     url: string;
 };
 
