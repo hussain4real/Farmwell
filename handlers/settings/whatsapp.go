@@ -120,9 +120,10 @@ func UpdateWhatsappPreferences(r *web.Request) *web.Response {
 		}
 		if !hasSession {
 			active := true
-			pref := services.WhatsAppVoicePrefFemale
+			var prefPtr *string
 			if form.VoicePreference != nil && strings.TrimSpace(*form.VoicePreference) != "" {
-				pref = strings.TrimSpace(*form.VoicePreference)
+				pref := strings.TrimSpace(*form.VoicePreference)
+				prefPtr = &pref
 			}
 			session := models.WhatsappAssistantSession{
 				WaID:            strings.TrimLeft(*user.Phone, "+"),
@@ -130,7 +131,7 @@ func UpdateWhatsappPreferences(r *web.Request) *web.Response {
 				TeamID:          user.CurrentTeamID,
 				IsActive:        &active,
 				VoiceReplyMode:  form.VoiceReplyMode,
-				VoicePreference: &pref,
+				VoicePreference: prefPtr,
 			}
 			if err := model.Create(r, &session); err != nil {
 				return web.Fail(err)

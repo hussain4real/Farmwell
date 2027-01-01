@@ -1482,7 +1482,7 @@ func (j ProcessWhatsappAssistantMessage) handleVoiceCommand(
 	switch arg {
 	case "":
 		mode := session.EffectiveVoiceReplyMode()
-		pref := session.EffectiveVoicePreference()
+		pref := services.ResolveWhatsAppVoicePref(ctx, session.VoicePreference)
 		body := fmt.Sprintf("Current mode: *%s*\nVoice: *%s*\n\nChoose when Farmwell should reply with voice notes:", mode, pref)
 		return client.SendReplyButtons(
 			ctx,

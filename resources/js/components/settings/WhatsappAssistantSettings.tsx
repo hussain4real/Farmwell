@@ -18,7 +18,7 @@ export type WhatsappAssistantStatus = {
     pendingLinkCode: string | null;
     pendingLinkExpiresAt: string | null;
     voiceReplyMode?: WhatsappVoiceReplyMode;
-    voicePreference?: WhatsappVoicePreference;
+    voicePreference?: string;
 };
 
 const VOICE_REPLY_MODE_OPTIONS: Array<{
@@ -94,8 +94,7 @@ export function WhatsappAssistantSettings({
 
     const voiceReplyMode: WhatsappVoiceReplyMode =
         status.voiceReplyMode ?? 'auto';
-    const voicePreference: WhatsappVoicePreference =
-        status.voicePreference ?? 'female';
+    const voicePreference: string = status.voicePreference ?? 'female';
     const activeModeOption =
         VOICE_REPLY_MODE_OPTIONS.find(
             (option) => option.value === voiceReplyMode,
@@ -111,27 +110,32 @@ export function WhatsappAssistantSettings({
 
     const updatePreferences = (
         nextMode: WhatsappVoiceReplyMode,
-        nextVoice: WhatsappVoicePreference,
+        nextVoice?: WhatsappVoicePreference,
     ) => {
         if (
             processing ||
-            (nextMode === voiceReplyMode && nextVoice === voicePreference)
+            (nextMode === voiceReplyMode &&
+                (nextVoice === undefined || nextVoice === voicePreference))
         ) {
             return;
         }
 
+        const payload: {
+            voice_reply_mode: WhatsappVoiceReplyMode;
+            voice_preference?: WhatsappVoicePreference;
+        } = {
+            voice_reply_mode: nextMode,
+        };
+
+        if (nextVoice !== undefined) {
+            payload.voice_preference = nextVoice;
+        }
+
         setProcessing(true);
-        router.patch(
-            routes.settings.whatsappAssistant.preferences(),
-            {
-                voice_reply_mode: nextMode,
-                voice_preference: nextVoice,
-            },
-            {
-                preserveScroll: true,
-                onFinish: () => setProcessing(false),
-            },
-        );
+        router.patch(routes.settings.whatsappAssistant.preferences(), payload, {
+            preserveScroll: true,
+            onFinish: () => setProcessing(false),
+        });
     };
 
     const copyCode = async () => {
@@ -268,7 +272,6 @@ export function WhatsappAssistantSettings({
                                                 onClick={() =>
                                                     updatePreferences(
                                                         option.value,
-                                                        voicePreference,
                                                     )
                                                 }
                                             >
