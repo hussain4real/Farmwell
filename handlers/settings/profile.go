@@ -102,12 +102,13 @@ func EditProfile(r *web.Request) *web.Response {
 		pendingExpiresAt = r.Session().Get("whatsapp_link_expires_at")
 	}
 
-	voiceReplyMode := "auto"
-	voicePreference := "female"
+	voiceReplyMode := services.WhatsAppVoiceModeAuto
+	var sessionVoicePref *string
 	if session != nil {
 		voiceReplyMode = session.EffectiveVoiceReplyMode()
-		voicePreference = session.EffectiveVoicePreference()
+		sessionVoicePref = session.VoicePreference
 	}
+	voicePreference := services.ResolveWhatsAppVoicePref(r, sessionVoicePref)
 
 	return inertia.Render("settings/Profile", inertia.Props{
 		"mustVerifyEmail": true,

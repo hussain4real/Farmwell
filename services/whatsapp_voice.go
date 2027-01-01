@@ -107,6 +107,21 @@ func NormalizeWhatsAppVoicePref(pref string) string {
 	}
 }
 
+// ResolveWhatsAppVoicePref returns the effective WhatsApp voice preference, falling back
+// to the configured AI_AUDIO_VOICE default (and finally "female") when sessionPref is unset.
+func ResolveWhatsAppVoicePref(ctx context.Context, sessionPref *string) string {
+	if sessionPref != nil {
+		if trimmed := strings.TrimSpace(*sessionPref); trimmed != "" {
+			return NormalizeWhatsAppVoicePref(trimmed)
+		}
+	}
+	var defaultVoice string
+	if svc := From(ctx); svc != nil {
+		defaultVoice = strings.TrimSpace(svc.AIConfig.AudioVoice)
+	}
+	return NormalizeWhatsAppVoicePref(cmp.Or(defaultVoice, WhatsAppVoicePrefFemale))
+}
+
 // UserRequestedVoiceReply reports whether the user explicitly asked for a spoken reply.
 func UserRequestedVoiceReply(text string) bool {
 	lower := strings.ToLower(text)
