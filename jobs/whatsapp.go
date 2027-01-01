@@ -205,6 +205,11 @@ func (j ProcessWhatsappAssistantMessage) process(
 		return err
 	}
 	if team == nil {
+		if handled, err := j.tryResolveReservedClarification(ctx, session, preferred, &user, text, interactiveID, media, client); err != nil {
+			return err
+		} else if handled {
+			return j.markEvent(ctx, event, "processed", "")
+		}
 		_ = client.SendText(ctx, waID, "None of your active Farmwell workspaces currently include Farmwell Assistant access.")
 		return j.markEvent(ctx, event, "ignored", "")
 	}
@@ -752,14 +757,17 @@ func (j ProcessWhatsappAssistantMessage) handleClarificationReply(
 	if matchingCached && cached.Media != nil {
 		priorSTTInvID = strings.TrimSpace(cached.Media.TranscriptionInvocationID)
 	}
+	released := false
 	clarifyCharged := false
 	if priorSTTInvID != "" {
-		waReleaseStandaloneTranscription(ctx, priorSTTInvID)
-		defer func() {
-			if !clarifyCharged {
-				waPromoteStandaloneTranscription(ctx, priorSTTInvID)
-			}
-		}()
+		released = waReleaseStandaloneTranscription(ctx, priorSTTInvID)
+		if released {
+			defer func() {
+				if !clarifyCharged {
+					waPromoteStandaloneTranscription(ctx, priorSTTInvID)
+				}
+			}()
+		}
 	}
 
 	targetTeam := findEnabledTeamByID(ctx, user, targetTeamID)
@@ -1088,16 +1096,19 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 		if pendingClarify.Media != nil {
 			priorSTTInvID = strings.TrimSpace(pendingClarify.Media.TranscriptionInvocationID)
 		}
+		released := false
 		if priorSTTInvID != "" {
-			waReleaseStandaloneTranscription(ctx, priorSTTInvID)
+			released = waReleaseStandaloneTranscription(ctx, priorSTTInvID)
 		}
 		if chosen := assistant.ResolveWorkspaceFromCandidates(ctx, user, pendingClarify.CandidateTeamIDs, text); chosen != nil {
 			clarifyCharged := false
-			defer func() {
-				if priorSTTInvID != "" && !clarifyCharged {
-					waPromoteStandaloneTranscription(ctx, priorSTTInvID)
-				}
-			}()
+			if released {
+				defer func() {
+					if !clarifyCharged {
+						waPromoteStandaloneTranscription(ctx, priorSTTInvID)
+					}
+				}()
+			}
 			switched := chosen.ID != team.ID
 			reminder := ""
 			targetMembership := membership
@@ -1123,7 +1134,7 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 			}
 			return turnErr
 		}
-		if priorSTTInvID != "" {
+		if released {
 			waPromoteStandaloneTranscription(ctx, priorSTTInvID)
 		}
 	}
@@ -1878,16 +1889,132 @@ func waPromoteStandaloneTranscription(ctx context.Context, invocationID string) 
 	}
 }
 
-func waReleaseStandaloneTranscription(ctx context.Context, invocationID string) {
+func waReleaseStandaloneTranscription(ctx context.Context, invocationID string) bool {
 	if strings.TrimSpace(invocationID) == "" {
-		return
+		return false
 	}
-	if _, err := db.Table("ai_usage_events").
+	rows, err := db.Table("ai_usage_events").
 		WhereEq("invocation_id", invocationID).
 		WhereEq("agent_class", enums.WhatsappStandaloneVoiceUsageClass).
-		Update(ctx, db.Values{"agent_class": "App\\Jobs\\ProcessWhatsappAssistantMessage"}); err != nil {
+		Update(ctx, db.Values{"agent_class": "App\\Jobs\\ProcessWhatsappAssistantMessage"})
+	if err != nil {
 		slog.WarnContext(ctx, "failed to release standalone WhatsApp transcription reservation", "invocation_id", invocationID, "error", err)
+		return false
 	}
+	return rows > 0
+}
+
+func (j ProcessWhatsappAssistantMessage) tryResolveReservedClarification(
+	ctx context.Context,
+	session *models.WhatsappAssistantSession,
+	preferred *models.Team,
+	user *models.User,
+	text string,
+	interactiveID string,
+	media *waMediaDescriptor,
+	client *services.WhatsappCloudClient,
+) (bool, error) {
+	if media != nil {
+		return false, nil
+	}
+	isClarifyBtn := strings.HasPrefix(interactiveID, "wa_clarify:")
+	trimmedText := strings.TrimSpace(text)
+	if !isClarifyBtn {
+		if trimmedText == "" {
+			return false, nil
+		}
+		cmd := strings.ToLower(trimmedText)
+		if cmd == "/help" || cmd == "/new" || cmd == "/menu" || waSwitchCommandPattern.MatchString(trimmedText) || waVoiceCommandPattern.MatchString(trimmedText) {
+			return false, nil
+		}
+	}
+
+	cached, found, err := cache.Get[waPendingClarification](ctx, clarificationCacheKey(session.ID))
+	if err != nil || !found || cached.Media == nil {
+		return false, nil
+	}
+	priorSTTInvID := strings.TrimSpace(cached.Media.TranscriptionInvocationID)
+	if priorSTTInvID == "" {
+		return false, nil
+	}
+
+	var btnTargetTeamID int64
+	if isClarifyBtn {
+		parts := strings.SplitN(interactiveID, ":", 3)
+		if len(parts) < 3 {
+			return false, nil
+		}
+		token := parts[1]
+		btnTargetTeamID, _ = strconv.ParseInt(parts[2], 10, 64)
+		if cached.Token != token || !containsInt64(cached.CandidateTeamIDs, btnTargetTeamID) {
+			return false, nil
+		}
+	}
+
+	released := waReleaseStandaloneTranscription(ctx, priorSTTInvID)
+	if !released {
+		return false, nil
+	}
+	clarifyCharged := false
+	defer func() {
+		if !clarifyCharged {
+			waPromoteStandaloneTranscription(ctx, priorSTTInvID)
+		}
+	}()
+
+	var targetTeam *models.Team
+	if isClarifyBtn {
+		targetTeam = findEnabledTeamByID(ctx, user, btnTargetTeamID)
+	} else {
+		targetTeam = assistant.ResolveWorkspaceFromCandidates(ctx, user, cached.CandidateTeamIDs, trimmedText)
+	}
+	if targetTeam == nil {
+		return false, nil
+	}
+
+	pulled := j.pullPendingClarification(ctx, session.ID)
+	if pulled == nil {
+		return false, nil
+	}
+
+	now := date.Now(ctx).UTC()
+	if err := model.Update(ctx, session, db.Values{"last_inbound_at": now}); err != nil {
+		return false, err
+	}
+	session.LastInboundAt = &now
+
+	switched := preferred == nil || targetTeam.ID != preferred.ID
+	var reminder string
+	var targetMembership models.Membership
+	if switched {
+		if preferred != nil {
+			pendingOnCurrent := j.pendingForSession(ctx, session, preferred, user)
+			reminder = pendingApprovalReminder(preferred.Name, len(pendingOnCurrent))
+		}
+		targetMembership, _, err = j.switchSessionTeam(ctx, session, targetTeam, user)
+	} else {
+		targetMembership, err = model.Query[models.Membership]().WhereEq("team_id", targetTeam.ID).WhereEq("user_id", user.ID).First(ctx)
+	}
+	if err != nil {
+		return false, err
+	}
+
+	charged, err := j.executeConversationTurn(
+		ctx,
+		session,
+		targetTeam,
+		user,
+		targetMembership,
+		pulled.Prompt,
+		pulled.Media,
+		pulled.Wamid,
+		client,
+		switched,
+		reminder,
+		voiceContextFromMedia(pulled.Media),
+	)
+	clarifyCharged = charged
+	return true, err
 }
 
 func waVoiceRepliesEnabled(ctx context.Context) bool {

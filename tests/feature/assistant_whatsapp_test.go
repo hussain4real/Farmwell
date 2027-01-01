@@ -2799,6 +2799,122 @@ func TestWhatsappAmbiguousVoiceClarificationChargesOnceOnStarter(t *testing.T) {
 	}
 }
 
+func TestWhatsappAmbiguousVoiceClarificationSucceedsWhenAllOtherTeamsExhausted(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 1
+
+	owner := client.Create(factories.User)
+	teamA, _ := assistantWASeedWorkspace(t, client, "Sunrise North Farm", "sunrise-north-farm", enums.WorkspacePlanStarter, owner)
+	teamB, _ := assistantWASeedWorkspace(t, client, "Sunrise South Farm", "sunrise-south-farm", enums.WorkspacePlanStarter, owner)
+	if _, err := db.Table("team_members").WhereEq("user_id", owner.ID).Where("team_id", "!=", teamA.ID).Where("team_id", "!=", teamB.ID).Delete(client.Context()); err != nil {
+		t.Fatalf("remove default personal team membership: %v", err)
+	}
+	const waID = "2348011119077"
+	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
+
+	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-ambig-exhausted"), "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("Check balance on Sunrise Farm")
+	aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("OggS-ambig-reply"), "audio/ogg")
+
+	// 1. Ambiguous voice note reserves teamA's 1/1 monthly Starter prompt.
+	ev1 := assistantWADispatchInbound(t, client, "wamid.starter.exhausted.1", waID, "audio", map[string]any{
+		"id": "wamid.starter.exhausted.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-exhausted-1", "voice": true},
+	})
+	if ev1.Status != "processed" {
+		t.Fatalf("expected ambiguous voice note processed, got %q (err=%v)", ev1.Status, ev1.ErrorMessage)
+	}
+	fakeSTT.AssertGeneratedTimes(1)
+
+	// 2. Exhaust teamB as well so resolveActiveTeam returns nil.
+	exhaustEvent := models.AiUsageEvent{
+		InvocationID:  "exhaust-team-b-1",
+		TeamID:        &teamB.ID,
+		UserID:        &owner.ID,
+		Feature:       enums.AiUsageFeatureWhatsappAssistant.String(),
+		AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
+		Provider:      "openai",
+		ModelName:     "gpt-4o-mini",
+		Status:        "completed",
+		PricingStatus: "priced",
+		OccurredAt:    date.Now(client.Context()).UTC(),
+	}
+	if err := model.Create(client.Context(), &exhaustEvent); err != nil {
+		t.Fatalf("create teamB exhaust usage event: %v", err)
+	}
+
+	entA, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamA)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamA before replies: %v", err)
+	}
+	entB, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamB)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamB before replies: %v", err)
+	}
+	if entA.CanUseAssistant || entB.CanUseAssistant {
+		t.Fatalf("expected both teams exhausted before replies, got teamA.canUse=%v teamB.canUse=%v", entA.CanUseAssistant, entB.CanUseAssistant)
+	}
+
+	// 3. Unrelated text must still be ignored and keep teamA's reservation intact.
+	evUnrelated := assistantWADispatchInbound(t, client, "wamid.starter.exhausted.unrelated", waID, "text", map[string]any{
+		"id": "wamid.starter.exhausted.unrelated", "from": waID, "type": "text",
+		"text": map[string]any{"body": "hello"},
+	})
+	if evUnrelated.Status != "ignored" {
+		t.Fatalf("expected unrelated text ignored while all teams exhausted, got %q", evUnrelated.Status)
+	}
+	entA, err = teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamA)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamA after unrelated: %v", err)
+	}
+	if entA.StarterAIPromptsUsed != 1 || entA.CanUseAssistant {
+		t.Fatalf("expected teamA reservation intact after unrelated text (used=1, canUse=false), got used=%d canUse=%v", entA.StarterAIPromptsUsed, entA.CanUseAssistant)
+	}
+	standaloneSTTCount, err := db.Table("ai_usage_events").
+		WhereEq("team_id", teamA.ID).
+		WhereEq("feature", enums.AiUsageFeatureWhatsappTranscription.String()).
+		WhereEq("agent_class", enums.WhatsappStandaloneVoiceUsageClass).
+		Count(client.Context())
+	if err != nil {
+		t.Fatalf("count standalone STT after unrelated: %v", err)
+	}
+	if standaloneSTTCount != 1 {
+		t.Fatalf("expected teamA standalone STT reservation intact (1), got %d", standaloneSTTCount)
+	}
+
+	// 4. Selecting teamA ("1") releases the held reservation, executes the agent turn, and charges 1 total.
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Balance is ₦50,000."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	ev2 := assistantWADispatchInbound(t, client, "wamid.starter.exhausted.2", waID, "text", map[string]any{
+		"id": "wamid.starter.exhausted.2", "from": waID, "type": "text",
+		"text": map[string]any{"body": "1"},
+	})
+	if ev2.Status != "processed" {
+		t.Fatalf("expected clarification answer processed when all other teams exhausted, got %q (err=%v)", ev2.Status, ev2.ErrorMessage)
+	}
+
+	entA, err = teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamA)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamA after ev2: %v", err)
+	}
+	if entA.StarterAIPromptsUsed != 1 || entA.CanUseAssistant {
+		t.Fatalf("expected teamA charged once total (used=1, canUse=false), got used=%d canUse=%v", entA.StarterAIPromptsUsed, entA.CanUseAssistant)
+	}
+	standaloneSTTCount, err = db.Table("ai_usage_events").
+		WhereEq("team_id", teamA.ID).
+		WhereEq("feature", enums.AiUsageFeatureWhatsappTranscription.String()).
+		WhereEq("agent_class", enums.WhatsappStandaloneVoiceUsageClass).
+		Count(client.Context())
+	if err != nil {
+		t.Fatalf("count standalone STT after ev2: %v", err)
+	}
+	if standaloneSTTCount != 0 {
+		t.Fatalf("expected teamA standalone STT reservation released (0), got %d", standaloneSTTCount)
+	}
+}
+
 func TestPrepareVoiceScriptPreservesFencedTableDataForSummarizer(t *testing.T) {
 	client := assistantWANewClient(t, true)
 	fakeAI := aitest.New(client).PreventStrayPrompts()
