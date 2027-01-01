@@ -5,6 +5,8 @@ type AiUsageFeature string
 const (
 	AiUsageFeatureAssistant               AiUsageFeature = "assistant"
 	AiUsageFeatureWhatsappAssistant       AiUsageFeature = "whatsapp_assistant"
+	AiUsageFeatureWhatsappVoice           AiUsageFeature = "whatsapp_voice"
+	AiUsageFeatureWhatsappTranscription   AiUsageFeature = "whatsapp_transcription"
 	AiUsageFeatureAssistantRouting        AiUsageFeature = "assistant_routing"
 	AiUsageFeatureWhatsappIntakeTriage    AiUsageFeature = "whatsapp_intake_triage"
 	AiUsageFeatureEvidenceVerification    AiUsageFeature = "evidence_verification"
@@ -21,6 +23,8 @@ const (
 var allAiUsageFeatures = []AiUsageFeature{
 	AiUsageFeatureAssistant,
 	AiUsageFeatureWhatsappAssistant,
+	AiUsageFeatureWhatsappVoice,
+	AiUsageFeatureWhatsappTranscription,
 	AiUsageFeatureAssistantRouting,
 	AiUsageFeatureWhatsappIntakeTriage,
 	AiUsageFeatureEvidenceVerification,
@@ -77,6 +81,8 @@ func (f AiUsageFeature) Valid() bool {
 	switch f {
 	case AiUsageFeatureAssistant,
 		AiUsageFeatureWhatsappAssistant,
+		AiUsageFeatureWhatsappVoice,
+		AiUsageFeatureWhatsappTranscription,
 		AiUsageFeatureAssistantRouting,
 		AiUsageFeatureWhatsappIntakeTriage,
 		AiUsageFeatureEvidenceVerification,
@@ -100,6 +106,10 @@ func (f AiUsageFeature) Label() string {
 		return "Farmwell Assistant"
 	case AiUsageFeatureWhatsappAssistant:
 		return "WhatsApp Assistant"
+	case AiUsageFeatureWhatsappVoice:
+		return "WhatsApp Voice Reply"
+	case AiUsageFeatureWhatsappTranscription:
+		return "WhatsApp Voice Transcription"
 	case AiUsageFeatureAssistantRouting:
 		return "Assistant Routing"
 	case AiUsageFeatureWhatsappIntakeTriage:

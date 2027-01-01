@@ -565,6 +565,178 @@ func TestAiToolsSendWhatsappReportPdfTool(t *testing.T) {
 	httpFake.AssertSentCount(4) // 2 media uploads + 2 document sends
 }
 
+func TestAiToolsSendWhatsappReportExcelExportsAndPermissions(t *testing.T) {
+	client := tests.New(t)
+	fake := aitest.New(client).PreventStrayPrompts()
+
+	owner := client.Create(factories.User)
+	operator := client.Create(factories.User)
+	investor := client.Create(factories.User)
+	team := client.Create(factories.ProTeam)
+	aiToolsAttachMember(t, client, team, owner, enums.TeamRoleOwner)
+	aiToolsAttachMember(t, client, team, operator, enums.TeamRoleOperator)
+	aiToolsAttachMember(t, client, team, investor, enums.TeamRoleInvestor)
+
+	farm := client.Create(factories.Farm.For(team), func(f *models.Farm) {
+		f.Name = "Delta Catfish Farm"
+		f.FarmType = "aquaculture"
+	})
+	cat := client.Create(factories.ExpenseCategory.For(team), func(c *models.ExpenseCategory) {
+		c.Name = "Feed"
+		c.Slug = "feed"
+	})
+	today := date.Today(client.Context())
+	periodStart := today.AddDays(-15)
+	budget := client.Create(factories.Budget.For(team).For(farm).For(owner, "created_by"), func(b *models.Budget) {
+		b.Name = "Q4 Catfish Budget"
+		b.Currency = "NGN"
+		b.PeriodStartOn = &periodStart
+		b.PeriodEndOn = &today
+	})
+	client.Create(factories.BudgetLine.For(team).For(farm).For(budget).For(cat), func(bl *models.BudgetLine) {
+		bl.Currency = "NGN"
+		bl.PlannedAmountMinor = 500_000
+	})
+	client.Create(factories.Expense.For(team).For(farm).For(cat).For(owner, "recorded_by"), func(e *models.Expense) {
+		e.BudgetID = &budget.ID
+		e.AmountMinor = 250_000
+		e.Currency = "NGN"
+		e.IncurredOn = today
+		e.Status = "approved"
+		e.Description = "Floating fish feed"
+	})
+	client.Create(factories.FarmActivity.For(team).For(farm), func(a *models.FarmActivity) {
+		a.ActivityDate = today
+		a.ActivityType = "feeding"
+		a.Description = "Morning pond feeding"
+		a.Status = "completed"
+	})
+
+	const xlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	type recordedUpload struct {
+		formType string
+		files    []httpclienttest.File
+	}
+	var uploaded []recordedUpload
+	var sentDocs []map[string]any
+
+	httpFake := httpclienttest.New(client).PreventStrayRequests()
+	httpFake.Respond("graph.facebook.com/v25.0/phone-1/media", httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+		formType, _ := req.Data()["type"].(string)
+		uploaded = append(uploaded, recordedUpload{
+			formType: formType,
+			files:    append([]httpclienttest.File(nil), req.Files...),
+		})
+		return httpclienttest.JSON(map[string]any{"id": fmt.Sprintf("media-xlsx-%d", len(uploaded))})
+	}))
+	httpFake.Respond("graph.facebook.com/v25.0/phone-1/messages", httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+		var payload map[string]any
+		_ = json.Unmarshal(req.Body, &payload)
+		sentDocs = append(sentDocs, payload)
+		return httpclienttest.JSON(map[string]any{"messages": []map[string]any{{"id": "wamid.xlsx"}}})
+	}))
+
+	svcs := services.From(client.Context())
+	svcs.WhatsApp = services.NewWhatsappCloudClient(services.WhatsAppConfig{
+		Enabled:       true,
+		AccessToken:   "test-token",
+		PhoneNumberID: "phone-1",
+		APIVersion:    "v25.0",
+	})
+
+	ownerTC := tools.Context{Team: team, User: owner, RecipientWaID: "2348011112222", Channel: "whatsapp"}
+	opTC := tools.Context{Team: team, User: operator, RecipientWaID: "2348011114444", Channel: "whatsapp"}
+	invTC := tools.Context{Team: team, User: investor, RecipientWaID: "2348011113333", Channel: "whatsapp"}
+
+	// 1. Owner sends budget_variance .xlsx with Excel MIME type.
+	bvOut := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(ownerTC), map[string]any{
+		"report_type": "budget_variance",
+		"budget_id":   budget.ID,
+	})
+	if bvOut["sent"] != true || bvOut["report_type"] != "budget_variance" || !strings.HasSuffix(fmt.Sprint(bvOut["filename"]), ".xlsx") {
+		t.Fatalf("budget_variance XLSX send failed: %#v", bvOut)
+	}
+
+	// 2. Owner sends activity_log .xlsx with Excel MIME type.
+	actOut := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(ownerTC), map[string]any{
+		"report_type": "activity_log",
+		"farm_id":     farm.ID,
+	})
+	if actOut["sent"] != true || actOut["report_type"] != "activity_log" || !strings.HasSuffix(fmt.Sprint(actOut["filename"]), ".xlsx") {
+		t.Fatalf("activity_log XLSX send failed: %#v", actOut)
+	}
+
+	// 3. Operator (has viewFieldWork, lacks viewFinance): allowed activity_log, denied budget_variance.
+	opActOut := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(opTC), map[string]any{
+		"report_type": "activity_log",
+		"farm_id":     farm.ID,
+	})
+	if opActOut["sent"] != true || opActOut["report_type"] != "activity_log" {
+		t.Fatalf("expected operator allowed activity_log XLSX, got: %#v", opActOut)
+	}
+	opDenied := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(opTC), map[string]any{
+		"report_type": "budget_variance",
+		"budget_id":   budget.ID,
+	})
+	if opDenied["error"] == nil {
+		t.Fatalf("expected operator denied budget_variance XLSX, got: %#v", opDenied)
+	}
+
+	// 4. Investor (lacks viewFinance and viewFieldWork): denied both.
+	invDeniedBV := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(invTC), map[string]any{
+		"report_type": "budget_variance",
+		"budget_id":   budget.ID,
+	})
+	if invDeniedBV["error"] == nil {
+		t.Fatalf("expected investor denied budget_variance XLSX, got: %#v", invDeniedBV)
+	}
+	invDeniedAct := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(invTC), map[string]any{
+		"report_type": "activity_log",
+		"farm_id":     farm.ID,
+	})
+	if invDeniedAct["error"] == nil {
+		t.Fatalf("expected investor denied activity_log XLSX, got: %#v", invDeniedAct)
+	}
+
+	// Verify exact HTTP calls: 3 successful exports (owner budget_variance, owner activity_log, operator activity_log) = 3 uploads + 3 messages.
+	httpFake.AssertSentCount(6)
+	if len(uploaded) != 3 || len(sentDocs) != 3 {
+		t.Fatalf("expected 3 uploads and 3 document messages, got %d uploads, %d docs", len(uploaded), len(sentDocs))
+	}
+	for i, up := range uploaded {
+		if up.formType != xlsxMime {
+			t.Fatalf("upload %d form type = %q, want %q", i, up.formType, xlsxMime)
+		}
+		if len(up.files) != 1 || up.files[0].ContentType != xlsxMime || !strings.HasSuffix(up.files[0].Name, ".xlsx") {
+			t.Fatalf("upload %d unexpected file part: %+v", i, up.files)
+		}
+		// XLSX files are ZIP archives starting with PK\x03\x04.
+		if len(up.files[0].Contents) < 4 || string(up.files[0].Contents[:4]) != "PK\x03\x04" {
+			t.Fatalf("upload %d missing XLSX ZIP magic bytes", i)
+		}
+	}
+	for i, docMsg := range sentDocs {
+		doc, _ := docMsg["document"].(map[string]any)
+		fname, _ := doc["filename"].(string)
+		if docMsg["type"] != "document" || !strings.HasSuffix(fname, ".xlsx") {
+			t.Fatalf("doc message %d unexpected payload: %#v", i, docMsg)
+		}
+	}
+
+	// Verify CoreTools registers SendWhatsappReportPdfTool when finance domain is requested on WhatsApp.
+	catalog := tools.NewWorkspaceToolCatalog()
+	finWaTools, err := catalog.ForContext(client.Context(), ownerTC, tools.CatalogOptions{
+		Domains: []string{"finance"},
+		Channel: "whatsapp",
+	})
+	if err != nil {
+		t.Fatalf("catalog.ForContext finance/whatsapp failed: %v", err)
+	}
+	if !aiToolsToolNames(finWaTools)["SendWhatsappReportPdfTool"] {
+		t.Fatalf("expected SendWhatsappReportPdfTool in finance WhatsApp catalog, got %v", aiToolsToolNames(finWaTools))
+	}
+}
+
 func TestAiToolsAskUserInputAndCatalogAndActionTool(t *testing.T) {
 	client := tests.New(t)
 	fake := aitest.New(client).PreventStrayPrompts()

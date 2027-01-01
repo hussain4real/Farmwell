@@ -2,6 +2,7 @@ package models
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"go.laravel.com/db"
@@ -19,6 +20,8 @@ type WhatsappAssistantSession struct {
 	ConversationID         *string                     `json:"conversation_id"`
 	WorkspaceConversations *db.JSON[map[string]string] `json:"workspace_conversations"`
 	IsActive               *bool                       `json:"is_active" db:",default"`
+	VoiceReplyMode         string                      `json:"voice_reply_mode" db:",default"`
+	VoicePreference        *string                     `json:"voice_preference"`
 	LastInboundAt          *time.Time                  `json:"last_inbound_at"`
 	CreatedAt              time.Time                   `json:"created_at"`
 	UpdatedAt              time.Time                   `json:"updated_at"`
@@ -53,4 +56,32 @@ func (s WhatsappAssistantSession) ConversationIDForTeam(teamID int64) string {
 	}
 
 	return ""
+}
+
+// EffectiveVoiceReplyMode returns the normalized voice reply mode ("always", "off", or "auto").
+func (s WhatsappAssistantSession) EffectiveVoiceReplyMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.VoiceReplyMode)) {
+	case "always", "on":
+		return "always"
+	case "off":
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+// EffectiveVoicePreference returns the normalized voice preference, defaulting to "female".
+func (s WhatsappAssistantSession) EffectiveVoicePreference() string {
+	if s.VoicePreference == nil {
+		return "female"
+	}
+	trimmed := strings.TrimSpace(*s.VoicePreference)
+	switch strings.ToLower(trimmed) {
+	case "", "female":
+		return "female"
+	case "male":
+		return "male"
+	default:
+		return trimmed
+	}
 }

@@ -43,6 +43,7 @@ var whatsAppAllowedMimeMap = map[string]whatsAppMimeSpec{
 	"audio/mpeg":      {Ext: "mp3", Kind: "audio"},
 	"audio/mp4":       {Ext: "m4a", Kind: "audio"},
 	"audio/aac":       {Ext: "aac", Kind: "audio"},
+	"audio/amr":       {Ext: "amr", Kind: "audio"},
 }
 
 var (
@@ -65,6 +66,7 @@ type WhatsAppConfig struct {
 	NotificationTemplate         string
 	NotificationTemplateLanguage string
 	GraphBaseURL                 string
+	VoiceRepliesEnabled          bool
 }
 
 type WhatsAppReplyButton struct {
@@ -302,9 +304,39 @@ func (c *WhatsappCloudClient) UploadMedia(ctx context.Context, data []byte, mime
 	return decoded.ID, nil
 }
 
+// SendAudio uploads audio bytes and sends them as a WhatsApp audio message.
+// Voice-note presentation is enabled only for OGG/Opus payloads when voiceNote is true.
+func (c *WhatsappCloudClient) SendAudio(ctx context.Context, toWaID string, data []byte, mimeType, filename string, voiceNote bool) error {
+	mediaID, err := c.UploadMedia(ctx, data, mimeType, filename)
+	if err != nil {
+		return err
+	}
+
+	audio := map[string]any{
+		"id": mediaID,
+	}
+	if voiceNote && strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "audio/ogg") {
+		audio["voice"] = true
+	}
+
+	payload := map[string]any{
+		"messaging_product": "whatsapp",
+		"recipient_type":    "individual",
+		"type":              "audio",
+		"audio":             audio,
+	}
+	applyWhatsAppRecipient(payload, toWaID)
+	return c.postMessage(ctx, payload)
+}
+
 // SendDocument uploads a PDF document and sends it as a WhatsApp document message.
 func (c *WhatsappCloudClient) SendDocument(ctx context.Context, toWaID string, data []byte, filename, caption string) error {
-	mediaID, err := c.UploadMedia(ctx, data, "application/pdf", filename)
+	return c.SendDocumentWithMime(ctx, toWaID, data, "application/pdf", filename, caption)
+}
+
+// SendDocumentWithMime uploads a document with the given MIME type and sends it as a WhatsApp document message.
+func (c *WhatsappCloudClient) SendDocumentWithMime(ctx context.Context, toWaID string, data []byte, mimeType, filename, caption string) error {
+	mediaID, err := c.UploadMedia(ctx, data, mimeType, filename)
 	if err != nil {
 		return err
 	}
@@ -365,12 +397,13 @@ func (c *WhatsappCloudClient) SendTemplate(
 	return c.postMessage(ctx, payload)
 }
 
-// MarkAsRead sends a best-effort read receipt without surfacing errors.
+// MarkAsRead sends a best-effort read receipt with Meta's typing indicator without surfacing errors.
 func (c *WhatsappCloudClient) MarkAsRead(ctx context.Context, wamid string) {
 	_ = c.postMessage(ctx, map[string]any{
 		"messaging_product": "whatsapp",
 		"status":            "read",
 		"message_id":        wamid,
+		"typing_indicator":  map[string]any{"type": "text"},
 	})
 }
 
