@@ -57,6 +57,17 @@ var (
 		"txt":  true,
 	}
 
+	audioExtensionMimeTypes = map[string]string{
+		".ogg":  "audio/ogg",
+		".opus": "audio/ogg",
+		".mp3":  "audio/mpeg",
+		".m4a":  "audio/mp4",
+		".aac":  "audio/aac",
+		".amr":  "audio/amr",
+		".wav":  "audio/wav",
+		".webm": "audio/webm",
+	}
+
 	whitespaceCollapsePattern = regexp.MustCompile(`\s+`)
 	uuidPattern               = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
@@ -283,8 +294,11 @@ func presentAttachments(teamSlug string, teamID int64, messageID string, raw *st
 			continue
 		}
 		kind := "document"
-		if strings.HasPrefix(strings.ToLower(att.MediaType), "image/") {
+		mediaType := strings.ToLower(mimeTypeForAttachment(att))
+		if strings.HasPrefix(mediaType, "image/") {
 			kind = "image"
+		} else if strings.HasPrefix(mediaType, "audio/") {
+			kind = "audio"
 		}
 		name := strings.TrimSpace(att.Filename)
 		if name == "" {
@@ -312,12 +326,22 @@ func sanitizeDownloadFilename(name string) string {
 }
 
 func mimeTypeForAttachment(att ai.Attachment) string {
-	if strings.TrimSpace(att.MediaType) != "" {
-		return att.MediaType
+	mediaType := strings.TrimSpace(att.MediaType)
+	if mediaType != "" && !strings.EqualFold(mediaType, "application/octet-stream") {
+		return mediaType
 	}
 	ext := strings.ToLower(filepath.Ext(att.Path))
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(att.Filename))
+	}
+	if m, ok := audioExtensionMimeTypes[ext]; ok {
+		return m
+	}
 	if m := mime.TypeByExtension(ext); m != "" {
 		return m
+	}
+	if mediaType != "" {
+		return mediaType
 	}
 	return "application/octet-stream"
 }

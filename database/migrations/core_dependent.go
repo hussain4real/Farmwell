@@ -12,6 +12,7 @@ var CoreDependentMigrations = []db.Migration{
 	{Name: "2026_11_01_000001_create_whatsapp_intakes_table", Run: createWhatsappIntakesTable},
 	{Name: "2026_11_01_000002_create_ai_summaries_table", Run: createAiSummariesTable},
 	{Name: "2026_11_01_000003_create_report_artifacts_table", Run: createReportArtifactsTable},
+	{Name: "2026_11_01_000004_add_voice_preferences_to_whatsapp_assistant_sessions_table", Run: addVoicePreferencesToWhatsappAssistantSessionsTable},
 }
 
 func createWhatsappIntakesTable(ctx context.Context) error {
@@ -95,5 +96,12 @@ func createReportArtifactsTable(ctx context.Context) error {
 
 		table.Index("investor_agreement_id", "generated_by_id", "id")
 		table.Index("team_id", "generated_by_id", "type", "id").Name("report_artifacts_generator_index")
+	})
+}
+
+func addVoicePreferencesToWhatsappAssistantSessionsTable(ctx context.Context) error {
+	return schema.Alter(ctx, "whatsapp_assistant_sessions", func(table *schema.Blueprint) {
+		table.String("voice_reply_mode").Length(16).Default("auto")
+		table.String("voice_preference").Length(32).Nullable()
 	})
 }
