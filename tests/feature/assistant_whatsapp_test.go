@@ -2724,6 +2724,81 @@ func TestWhatsappVoiceAllFarmsUnsupportedTTSFormatChargesOnce(t *testing.T) {
 	}
 }
 
+func TestWhatsappAmbiguousVoiceClarificationChargesOnceOnStarter(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 1
+
+	owner := client.Create(factories.User)
+	teamA, _ := assistantWASeedWorkspace(t, client, "Sunrise North Farm", "sunrise-north-farm", enums.WorkspacePlanStarter, owner)
+	teamB, _ := assistantWASeedWorkspace(t, client, "Sunrise South Farm", "sunrise-south-farm", enums.WorkspacePlanStarter, owner)
+	if _, err := db.Table("team_members").WhereEq("user_id", owner.ID).Where("team_id", "!=", teamA.ID).Where("team_id", "!=", teamB.ID).Delete(client.Context()); err != nil {
+		t.Fatalf("remove default personal team membership: %v", err)
+	}
+	const waID = "2348011119066"
+	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
+
+	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-ambig-voice"), "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("Check balance on Sunrise Farm")
+	aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("OggS-ambig-reply"), "audio/ogg")
+
+	// 1. Ambiguous voice note reserves 1 Starter prompt immediately (prevents uncharged abandonment spam).
+	ev1 := assistantWADispatchInbound(t, client, "wamid.starter.ambig.1", waID, "audio", map[string]any{
+		"id": "wamid.starter.ambig.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-ambig-1", "voice": true},
+	})
+	if ev1.Status != "processed" {
+		t.Fatalf("expected ambiguous voice note processed, got %q (err=%v)", ev1.Status, ev1.ErrorMessage)
+	}
+	fakeSTT.AssertGeneratedTimes(1)
+
+	entA, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamA)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamA after ev1: %v", err)
+	}
+	if entA.StarterAIPromptsUsed != 1 || entA.CanUseAssistant {
+		t.Fatalf("expected ambiguous voice note to reserve 1 Starter prompt on teamA (used=1, canUse=false), got used=%d canUse=%v", entA.StarterAIPromptsUsed, entA.CanUseAssistant)
+	}
+
+	// 2. Answering "1" selects teamA and executes the agent turn, releasing the STT reservation so total stays 1.
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Balance is ₦50,000."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	ev2 := assistantWADispatchInbound(t, client, "wamid.starter.ambig.2", waID, "text", map[string]any{
+		"id": "wamid.starter.ambig.2", "from": waID, "type": "text",
+		"text": map[string]any{"body": "1"},
+	})
+	if ev2.Status != "processed" {
+		t.Fatalf("expected clarification answer processed, got %q (err=%v)", ev2.Status, ev2.ErrorMessage)
+	}
+
+	entA, err = teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamA)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamA after ev2: %v", err)
+	}
+	entB, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &teamB)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement teamB after ev2: %v", err)
+	}
+	if entA.StarterAIPromptsUsed != 1 || entA.CanUseAssistant {
+		t.Fatalf("expected answered clarification on teamA to charge once total (used=1, canUse=false), got used=%d canUse=%v", entA.StarterAIPromptsUsed, entA.CanUseAssistant)
+	}
+	if entB.StarterAIPromptsUsed != 0 {
+		t.Fatalf("expected teamB unaffected (used=0), got used=%d", entB.StarterAIPromptsUsed)
+	}
+	standaloneSTTCount, err := db.Table("ai_usage_events").
+		WhereEq("team_id", teamA.ID).
+		WhereEq("feature", enums.AiUsageFeatureWhatsappTranscription.String()).
+		WhereEq("agent_class", enums.WhatsappStandaloneVoiceUsageClass).
+		Count(client.Context())
+	if err != nil {
+		t.Fatalf("count standalone STT usage events: %v", err)
+	}
+	if standaloneSTTCount != 0 {
+		t.Fatalf("expected teamA standalone STT reservation released (0), got %d", standaloneSTTCount)
+	}
+}
+
 func TestPrepareVoiceScriptPreservesFencedTableDataForSummarizer(t *testing.T) {
 	client := assistantWANewClient(t, true)
 	fakeAI := aitest.New(client).PreventStrayPrompts()
@@ -2845,8 +2920,8 @@ func TestWhatsappVoiceClarificationPreservesOriginalVoiceContext(t *testing.T) {
 		}
 	}
 
-	// Only ev1's standalone clarification STT should be tagged as WhatsappStandaloneVoiceUsageClass;
-	// ev4 clarified a text prompt and ran the agent turn, so its STT event must not be double-counted.
+	// ev1's standalone clarification STT reservation was released when ev2 ran the agent turn,
+	// and ev4 clarified a text prompt and ran the agent turn, so no STT events remain standalone.
 	standaloneSTTCount, err := db.Table("ai_usage_events").
 		WhereEq("feature", enums.AiUsageFeatureWhatsappTranscription.String()).
 		WhereEq("agent_class", enums.WhatsappStandaloneVoiceUsageClass).
@@ -2854,7 +2929,7 @@ func TestWhatsappVoiceClarificationPreservesOriginalVoiceContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("count standalone STT usage events: %v", err)
 	}
-	if standaloneSTTCount != 1 {
-		t.Fatalf("expected exactly 1 standalone STT event (from ambiguous ev1, not agent-backed ev4), got %d", standaloneSTTCount)
+	if standaloneSTTCount != 0 {
+		t.Fatalf("expected 0 standalone STT events after both clarifications ran agent turns, got %d", standaloneSTTCount)
 	}
 }
