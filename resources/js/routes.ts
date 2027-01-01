@@ -114,6 +114,7 @@ export const routes = {
         index: () => '/settings',
         whatsappAssistant: {
             linkCode: () => '/settings/whatsapp-assistant/link-code',
+            preferences: () => '/settings/whatsapp-assistant/preferences',
             destroy: () => '/settings/whatsapp-assistant',
         },
         notifications: {

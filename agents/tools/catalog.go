@@ -201,7 +201,7 @@ func CoreTools(ctx context.Context, tc Context, opts CatalogOptions) ([]ai.Tool,
 		}
 	}
 
-	if opts.Channel == "whatsapp" && allowsDomain("reports", "investors", "field_work") && tc.RecipientWaID != "" && (canField || canInvPortal || canInvAgreements) {
+	if opts.Channel == "whatsapp" && allowsDomain("reports", "investors", "field_work", "finance") && tc.RecipientWaID != "" && (canField || canManageFinance || canInvPortal || canInvAgreements) {
 		tools = append(tools, NewSendWhatsappReportPdfTool(tc))
 	}
 

@@ -71,6 +71,8 @@ func TestAll37EnumsValuesLabelsAndValidity(t *testing.T) {
 		expected: []Option{
 			{"assistant", "Farmwell Assistant"},
 			{"whatsapp_assistant", "WhatsApp Assistant"},
+			{"whatsapp_voice", "WhatsApp Voice Reply"},
+			{"whatsapp_transcription", "WhatsApp Voice Transcription"},
 			{"assistant_routing", "Assistant Routing"},
 			{"whatsapp_intake_triage", "WhatsApp Intake Triage"},
 			{"evidence_verification", "Evidence Verification"},
@@ -716,8 +718,8 @@ func TestOptionHelpersReturnDefensiveCopies(t *testing.T) {
 	if ExpenseStatusValues()[0] != ExpenseStatusDraft {
 		t.Errorf("Values() must return a defensive copy")
 	}
-	if len(AiUsageFeatureOptions()) != 13 {
-		t.Errorf("expected 13 AiUsageFeatureOptions")
+	if len(AiUsageFeatureOptions()) != 15 {
+		t.Errorf("expected 15 AiUsageFeatureOptions")
 	}
 	if len(BudgetStatusOptions()) != 3 {
 		t.Errorf("expected 3 BudgetStatusOptions")

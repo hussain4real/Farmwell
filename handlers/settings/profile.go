@@ -48,6 +48,8 @@ type whatsappAssistantProp struct {
 	DisplayPhone         *string `json:"displayPhone"`
 	PendingLinkCode      any     `json:"pendingLinkCode"`
 	PendingLinkExpiresAt any     `json:"pendingLinkExpiresAt"`
+	VoiceReplyMode       string  `json:"voiceReplyMode"`
+	VoicePreference      string  `json:"voicePreference"`
 }
 
 // EditProfile renders the authenticated user's profile settings page.
@@ -100,6 +102,14 @@ func EditProfile(r *web.Request) *web.Response {
 		pendingExpiresAt = r.Session().Get("whatsapp_link_expires_at")
 	}
 
+	voiceReplyMode := services.WhatsAppVoiceModeAuto
+	var sessionVoicePref *string
+	if session != nil {
+		voiceReplyMode = session.EffectiveVoiceReplyMode()
+		sessionVoicePref = session.VoicePreference
+	}
+	voicePreference := services.ResolveWhatsAppVoicePref(r, sessionVoicePref)
+
 	return inertia.Render("settings/Profile", inertia.Props{
 		"mustVerifyEmail": true,
 		"status":          status,
@@ -110,6 +120,8 @@ func EditProfile(r *web.Request) *web.Response {
 			DisplayPhone:         displayPhone,
 			PendingLinkCode:      pendingCode,
 			PendingLinkExpiresAt: pendingExpiresAt,
+			VoiceReplyMode:       voiceReplyMode,
+			VoicePreference:      voicePreference,
 		},
 	})
 }
