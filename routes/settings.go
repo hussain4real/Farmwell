@@ -29,6 +29,8 @@ func RegisterSettings(route *routing.Router, _ *config.Config) {
 		route.Post("/settings/whatsapp-assistant/link-code", settingshandler.StoreWhatsappLinkCode).
 			Middleware(mw.ThrottlePerMinute(5).WithBucket("whatsapp-link-code")).
 			Name("settings.whatsapp-assistant.link-code")
+		route.Patch("/settings/whatsapp-assistant/preferences", settingshandler.UpdateWhatsappPreferences).
+			Name("settings.whatsapp-assistant.preferences")
 		route.Delete("/settings/whatsapp-assistant", settingshandler.DestroyWhatsappLink).
 			Name("settings.whatsapp-assistant.destroy")
 

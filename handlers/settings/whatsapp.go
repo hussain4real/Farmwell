@@ -7,17 +7,33 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strings"
 	"time"
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/model"
+	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
 	"app/models"
 	"app/services"
 	"app/support"
 )
+
+// UpdateWhatsappPreferencesForm validates WhatsApp voice preference updates.
+type UpdateWhatsappPreferencesForm struct {
+	VoiceReplyMode  string  `json:"voice_reply_mode"`
+	VoicePreference *string `json:"voice_preference"`
+}
+
+func (f *UpdateWhatsappPreferencesForm) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.VoiceReplyMode, rule.Required, rule.In("auto", "always", "off")),
+		rule.Field(&f.VoicePreference, rule.In("female", "male")),
+	)
+}
 
 // StoreWhatsappLinkCode generates a hashed 6-digit link code for connecting WhatsApp Assistant.
 func StoreWhatsappLinkCode(r *web.Request) *web.Response {
@@ -59,6 +75,37 @@ func StoreWhatsappLinkCode(r *web.Request) *web.Response {
 	return web.RedirectRoute("profile.edit").
 		With("whatsapp_link_code", code).
 		With("whatsapp_link_expires_at", expiresAt.Format(time.RFC3339))
+}
+
+// UpdateWhatsappPreferences updates voice reply preferences on the user's active WhatsApp sessions.
+func UpdateWhatsappPreferences(r *web.Request) *web.Response {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return web.Abort(http.StatusUnauthorized)
+	}
+
+	form, err := r.Validate[UpdateWhatsappPreferencesForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	voicePreference := "female"
+	if form.VoicePreference != nil && strings.TrimSpace(*form.VoicePreference) != "" {
+		voicePreference = strings.TrimSpace(*form.VoicePreference)
+	}
+
+	if _, err := db.Table("whatsapp_assistant_sessions").
+		Where("user_id", "=", user.ID).
+		Where("is_active", "=", true).
+		Update(r, db.Values{
+			"voice_reply_mode": form.VoiceReplyMode,
+			"voice_preference": voicePreference,
+		}); err != nil {
+		return web.Fail(err)
+	}
+
+	support.SuccessToast("WhatsApp voice preferences updated.").Flash(r)
+	return web.RedirectRoute("profile.edit")
 }
 
 // DestroyWhatsappLink deactivates all active WhatsApp Assistant sessions for the user.
