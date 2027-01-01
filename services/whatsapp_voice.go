@@ -279,7 +279,7 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 	pos := 0
 	for pos+27 <= len(b) {
 		if !bytes.Equal(b[pos:pos+4], []byte("OggS")) || b[pos+4] != 0 {
-			break
+			return 0, false
 		}
 		headerType := b[pos+5]
 		granule := binary.LittleEndian.Uint64(b[pos+6 : pos+14])
@@ -287,7 +287,7 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 		numSegs := int(b[pos+26])
 		segEnd := pos + 27 + numSegs
 		if segEnd > len(b) {
-			break
+			return 0, false
 		}
 		payloadLen := 0
 		for i := 0; i < numSegs; i++ {
@@ -295,7 +295,7 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 		}
 		pageEnd := segEnd + payloadLen
 		if pageEnd > len(b) {
-			break
+			return 0, false
 		}
 		payload := b[segEnd:pageEnd]
 
@@ -329,6 +329,9 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 		}
 
 		pos = pageEnd
+	}
+	if pos != len(b) {
+		return 0, false
 	}
 
 	for _, st := range streams {
@@ -389,12 +392,26 @@ func inspectAMRDuration(b []byte) (time.Duration, bool) {
 
 func inspectMP4Duration(b []byte) (time.Duration, bool) {
 	var (
-		maxDur time.Duration
-		found  bool
+		maxDur  time.Duration
+		found   bool
+		invalid bool
 	)
-	var walk func(start, end, depth int)
-	walk = func(start, end, depth int) {
-		if depth > 6 {
+	type mdiaState struct {
+		timescale   uint32
+		sttsSamples uint64
+		sttsSeen    bool
+		sttsOver    bool
+	}
+	recordDur := func(dur time.Duration) {
+		found = true
+		if dur > maxDur {
+			maxDur = dur
+		}
+	}
+	var walk func(start, end, depth int, mdia *mdiaState)
+	walk = func(start, end, depth int, mdia *mdiaState) {
+		if invalid || depth > 8 {
+			invalid = true
 			return
 		}
 		pos := start
@@ -408,37 +425,76 @@ func inspectMP4Duration(b []byte) (time.Duration, bool) {
 				boxSize = uint64(end - pos)
 			case 1:
 				if pos+16 > end {
+					invalid = true
 					return
 				}
 				headerSize = 16
 				boxSize = binary.BigEndian.Uint64(b[pos+8 : pos+16])
 			}
 			if boxSize < uint64(headerSize) || boxSize > uint64(end-pos) {
+				invalid = true
 				return
 			}
 			bodyStart := pos + headerSize
 			boxEnd := pos + int(boxSize)
 			switch boxType {
-			case "moov", "trak", "mdia":
-				walk(bodyStart, boxEnd, depth+1)
+			case "moof":
+				// Fragmented MP4 can carry additional media duration beyond mvhd/mdhd.
+				invalid = true
+				return
+			case "moov", "trak", "minf", "stbl":
+				walk(bodyStart, boxEnd, depth+1, mdia)
+			case "mdia":
+				st := &mdiaState{}
+				walk(bodyStart, boxEnd, depth+1, st)
+				if !invalid && st.sttsSeen {
+					if st.sttsOver {
+						recordDur(waCappedDurationOverflow())
+					} else if st.timescale > 0 {
+						recordDur(waDurationFromSamples(st.sttsSamples, uint64(st.timescale)))
+					}
+				}
 			case "mvhd", "mdhd":
-				if dur, ok := parseMP4HeaderDuration(b[bodyStart:boxEnd], boxType); ok {
-					found = true
-					if dur > maxDur {
-						maxDur = dur
+				if ts, dur, ok := parseMP4HeaderFields(b[bodyStart:boxEnd], boxType); ok {
+					if boxType == "mdhd" && mdia != nil {
+						mdia.timescale = ts
+					}
+					recordDur(waDurationFromSamples(dur, uint64(ts)))
+				}
+			case "stts":
+				if mdia != nil {
+					samples, over, ok := parseMP4STTSSamples(b[bodyStart:boxEnd])
+					if !ok {
+						invalid = true
+						return
+					}
+					mdia.sttsSeen = true
+					if over || samples > math.MaxUint64-mdia.sttsSamples {
+						mdia.sttsOver = true
+					} else {
+						mdia.sttsSamples += samples
 					}
 				}
 			}
+			if invalid {
+				return
+			}
 			pos = boxEnd
 		}
+		if pos != end {
+			invalid = true
+		}
 	}
-	walk(0, len(b), 0)
-	return maxDur, found
+	walk(0, len(b), 0, nil)
+	if invalid || !found {
+		return 0, false
+	}
+	return maxDur, true
 }
 
-func parseMP4HeaderDuration(body []byte, boxType string) (time.Duration, bool) {
+func parseMP4HeaderFields(body []byte, boxType string) (uint32, uint64, bool) {
 	if len(body) < 16 {
-		return 0, false
+		return 0, 0, false
 	}
 	version := body[0]
 	var (
@@ -446,45 +502,55 @@ func parseMP4HeaderDuration(body []byte, boxType string) (time.Duration, bool) {
 		duration  uint64
 	)
 	switch boxType {
-	case "mvhd":
+	case "mvhd", "mdhd":
 		if version == 0 {
 			if len(body) < 20 {
-				return 0, false
+				return 0, 0, false
 			}
 			timescale = binary.BigEndian.Uint32(body[12:16])
 			duration = uint64(binary.BigEndian.Uint32(body[16:20]))
 		} else if version == 1 {
 			if len(body) < 32 {
-				return 0, false
+				return 0, 0, false
 			}
 			timescale = binary.BigEndian.Uint32(body[20:24])
 			duration = binary.BigEndian.Uint64(body[24:32])
 		} else {
-			return 0, false
-		}
-	case "mdhd":
-		if version == 0 {
-			if len(body) < 20 {
-				return 0, false
-			}
-			timescale = binary.BigEndian.Uint32(body[12:16])
-			duration = uint64(binary.BigEndian.Uint32(body[16:20]))
-		} else if version == 1 {
-			if len(body) < 32 {
-				return 0, false
-			}
-			timescale = binary.BigEndian.Uint32(body[20:24])
-			duration = binary.BigEndian.Uint64(body[24:32])
-		} else {
-			return 0, false
+			return 0, 0, false
 		}
 	default:
-		return 0, false
+		return 0, 0, false
 	}
 	if timescale == 0 {
-		return 0, false
+		return 0, 0, false
 	}
-	return waDurationFromSamples(duration, uint64(timescale)), true
+	return timescale, duration, true
+}
+
+func parseMP4STTSSamples(body []byte) (uint64, bool, bool) {
+	if len(body) < 8 {
+		return 0, false, false
+	}
+	entryCount := binary.BigEndian.Uint32(body[4:8])
+	avail := len(body) - 8
+	if uint64(entryCount) > uint64(avail/8) {
+		return 0, false, false
+	}
+	var total uint64
+	for i := uint32(0); i < entryCount; i++ {
+		off := 8 + int(i)*8
+		count := uint64(binary.BigEndian.Uint32(body[off : off+4]))
+		delta := uint64(binary.BigEndian.Uint32(body[off+4 : off+8]))
+		if count > 0 && delta > math.MaxUint64/count {
+			return 0, true, true
+		}
+		prod := count * delta
+		if prod > math.MaxUint64-total {
+			return 0, true, true
+		}
+		total += prod
+	}
+	return total, false, true
 }
 
 func inspectMP3Duration(b []byte) (time.Duration, bool) {
@@ -585,7 +651,7 @@ func inspectMP3Duration(b []byte) (time.Duration, bool) {
 		}
 		pos += frameLen
 	}
-	if frames == 0 {
+	if frames == 0 || pos != end {
 		return 0, false
 	}
 	return totalDuration, true
@@ -605,23 +671,28 @@ func inspectADTSDuration(b []byte) (time.Duration, bool) {
 		if b[pos] != 0xFF || (b[pos+1]&0xF0) != 0xF0 || ((b[pos+1]>>1)&0x03) != 0 {
 			return 0, false
 		}
+		minHeaderLen := 7
+		if b[pos+1]&0x01 == 0 {
+			minHeaderLen = 9
+		}
 		sfIdx := (b[pos+2] >> 2) & 0x0F
 		sr := sampleRates[sfIdx]
 		if sr == 0 {
 			return 0, false
 		}
 		frameLen := (int(b[pos+3]&0x03) << 11) | (int(b[pos+4]) << 3) | (int(b[pos+5]) >> 5)
-		if frameLen < 7 || pos+frameLen > len(b) {
+		if frameLen < minHeaderLen || pos+frameLen > len(b) {
 			return 0, false
 		}
+		rawBlocks := uint64(b[pos+6]&0x03) + 1
 		frames++
-		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(1024, uint64(sr)))
+		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(rawBlocks*1024, uint64(sr)))
 		if totalDuration >= waCappedDurationOverflow() {
 			return totalDuration, true
 		}
 		pos += frameLen
 	}
-	if frames == 0 {
+	if frames == 0 || pos != len(b) {
 		return 0, false
 	}
 	return totalDuration, true

@@ -1267,3 +1267,104 @@ func TestTruncateWhatsAppTranscript(t *testing.T) {
 		t.Fatalf("expected trimmed short transcript, got %q", short)
 	}
 }
+
+func makeTestADTSFrame(sfIdx byte, rawBlocksMinus1 byte, protectionAbsent bool) []byte {
+	hdrLen := 7
+	if !protectionAbsent {
+		hdrLen = 9
+	}
+	frame := make([]byte, hdrLen)
+	frame[0] = 0xFF
+	frame[1] = 0xF0 // MPEG-4, layer 00
+	if protectionAbsent {
+		frame[1] |= 0x01
+	}
+	frame[2] = (sfIdx & 0x0F) << 2
+	frame[3] = byte((hdrLen >> 11) & 0x03)
+	frame[4] = byte((hdrLen >> 3) & 0xFF)
+	frame[5] = byte((hdrLen & 0x07) << 5)
+	frame[6] = rawBlocksMinus1 & 0x03
+	return frame
+}
+
+func TestInspectWhatsAppAudioADTSAndHardening(t *testing.T) {
+	// 1. Short single-block ADTS AAC (~10s at 48 kHz: 469 frames * 1024 / 48000 ≈ 10.005s) passes.
+	shortADTS := bytes.Repeat(makeTestADTSFrame(3, 0, true), 469)
+	if dur, ok := services.InspectWhatsAppAudioDuration(shortADTS, "audio/aac"); !ok || dur < 9*time.Second || dur > 11*time.Second {
+		t.Fatalf("expected ~10s single-block ADTS, got dur=%v ok=%v", dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(shortADTS, "audio/aac"); err != nil {
+		t.Fatalf("expected short ADTS valid, got %v", err)
+	}
+
+	// 2. Multi-block ADTS AAC (4 raw blocks/frame, b[6]=0x03, ~4 min at 48 kHz: 2813 frames * 4096 / 48000 ≈ 240s)
+	// must NOT be undercounted as ~1 min.
+	longMultiBlockADTS := bytes.Repeat(makeTestADTSFrame(3, 3, true), 2813)
+	if dur, ok := services.InspectWhatsAppAudioDuration(longMultiBlockADTS, "audio/aac"); !ok || dur <= services.WhatsAppMaxVoiceDuration {
+		t.Fatalf("expected multi-block ADTS > %v, got dur=%v ok=%v", services.WhatsAppMaxVoiceDuration, dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(longMultiBlockADTS, "audio/aac"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for multi-block ADTS, got %v", err)
+	}
+
+	// 3. CRC-protected ADTS frame shorter than 9 bytes is rejected as invalid container.
+	badCRCFrame := makeTestADTSFrame(3, 0, false)
+	badCRCFrame[3] = 0
+	badCRCFrame[4] = 0
+	badCRCFrame[5] = 7 << 5
+	if _, ok := services.InspectWhatsAppAudioDuration(badCRCFrame, "audio/aac"); ok {
+		t.Fatalf("expected CRC-protected ADTS frame with frameLen=7 rejected as unparseable")
+	}
+
+	// 4. MP4 with spoofed short mvhd (5s) and short mdhd (5s) but long stts (240s) is rejected.
+	mvhd := make([]byte, 20)
+	binary.BigEndian.PutUint32(mvhd[12:16], 1000)
+	binary.BigEndian.PutUint32(mvhd[16:20], 5000)
+	mdhd := make([]byte, 20)
+	binary.BigEndian.PutUint32(mdhd[12:16], 48000)
+	binary.BigEndian.PutUint32(mdhd[16:20], 5*48000)
+	stts := make([]byte, 16)
+	binary.BigEndian.PutUint32(stts[4:8], 1)
+	binary.BigEndian.PutUint32(stts[8:12], 11250)
+	binary.BigEndian.PutUint32(stts[12:16], 1024) // 11,520,000 samples / 48,000 = 240s
+	sttsMP4 := append(
+		makeTestMP4Box("ftyp", []byte("M4A ")),
+		makeTestMP4Box("moov", append(
+			makeTestMP4Box("mvhd", mvhd),
+			makeTestMP4Box("trak", makeTestMP4Box("mdia", append(
+				makeTestMP4Box("mdhd", mdhd),
+				makeTestMP4Box("minf", makeTestMP4Box("stbl", makeTestMP4Box("stts", stts)))...,
+			)))...,
+		))...,
+	)
+	if dur, ok := services.InspectWhatsAppAudioDuration(sttsMP4, "audio/mp4"); !ok || dur <= services.WhatsAppMaxVoiceDuration {
+		t.Fatalf("expected MP4 with long stts > %v, got dur=%v ok=%v", services.WhatsAppMaxVoiceDuration, dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(sttsMP4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed stts MP4, got %v", err)
+	}
+
+	// 5. Fragmented MP4 (moof box) > 32 KiB is rejected as unverified.
+	fragMP4 := append(
+		append(makeTestMP4Box("ftyp", []byte("M4A ")), makeTestMP4Box("moov", makeTestMP4Box("mvhd", mvhd))...),
+		makeTestMP4Box("moof", bytes.Repeat([]byte{0x00}, services.WhatsAppMaxUnparsedAudioBytes+100))...,
+	)
+	if _, ok := services.InspectWhatsAppAudioDuration(fragMP4, "audio/mp4"); ok {
+		t.Fatalf("expected fragmented MP4 with moof rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(fragMP4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for fragmented MP4 >32 KiB, got %v", err)
+	}
+
+	// 6. Short OGG/Opus with >32 KiB trailing non-OGG bytes is rejected as unverified.
+	trailingOgg := append(
+		makeTestOggOpus(1, 312, 312+10*48000),
+		bytes.Repeat([]byte("Z"), services.WhatsAppMaxUnparsedAudioBytes+100)...,
+	)
+	if _, ok := services.InspectWhatsAppAudioDuration(trailingOgg, "audio/ogg"); ok {
+		t.Fatalf("expected OGG/Opus with trailing garbage rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(trailingOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for OGG/Opus with trailing garbage >32 KiB, got %v", err)
+	}
+}
