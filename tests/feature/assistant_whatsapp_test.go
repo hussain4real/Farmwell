@@ -2660,6 +2660,80 @@ func TestWhatsappVoiceUsesConfiguredDefaultWhenSessionPreferenceUnset(t *testing
 	}
 }
 
+func TestWhatsappProfileVoicePreferenceUsesConfiguredDefault(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).AIConfig.AudioVoice = services.WhatsAppVoicePrefMale
+
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Cedar Default Farm", "cedar-default-farm", enums.WorkspacePlanInvestor, owner)
+	const waID = "2348011119122"
+	session := assistantWACreateLinkedSession(t, client, owner, team, waID)
+	if session.VoicePreference != nil {
+		t.Fatalf("expected initial session VoicePreference nil, got %v", *session.VoicePreference)
+	}
+
+	// 1. Profile Inertia props resolve configured AI_AUDIO_VOICE=male when session preference is unset.
+	assistantWAInertiaGet(client.ActingAs(&owner), "/settings/profile").
+		AssertOK().
+		AssertJSONPath("component", "settings/Profile").
+		AssertJSONMatches(func(j *webtest.JSON) {
+			j.Equals("props.whatsappAssistant.linked", true)
+			j.Equals("props.whatsappAssistant.voicePreference", "male")
+			j.Etc()
+		})
+
+	// 2. WhatsApp /voice command also reports configured AI_AUDIO_VOICE=male.
+	_, rec := assistantWARegisterMockCloud(client, nil, "audio/ogg")
+	ev := assistantWADispatchInbound(t, client, "wamid.voice.cmd.default", waID, "text", map[string]any{
+		"id": "wamid.voice.cmd.default", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice"},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected /voice processed, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+	msgs, _ := rec.snapshot()
+	rawMsgs, _ := json.Marshal(msgs)
+	if !strings.Contains(string(rawMsgs), "Voice: *male*") {
+		t.Fatalf("expected /voice reply to display configured male default, got %s", string(rawMsgs))
+	}
+
+	// 3. First mode-only save for a phone-verified user without a prior session leaves voice_preference NULL.
+	phoneUser := client.Create(factories.User)
+	phone := "+2348011119123"
+	verifiedAt := date.Now(client.Context()).UTC()
+	if err := model.Update(client.Context(), &phoneUser, db.Values{
+		"phone":             phone,
+		"phone_verified_at": verifiedAt,
+	}); err != nil {
+		t.Fatalf("verify phone user: %v", err)
+	}
+	phoneUser.Phone = &phone
+	phoneUser.PhoneVerifiedAt = &verifiedAt
+
+	client.ActingAs(&phoneUser).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "always",
+		}).
+		AssertRedirect("/settings/profile")
+
+	created, err := model.Query[models.WhatsappAssistantSession]().
+		WhereEq("user_id", phoneUser.ID).
+		First(client.Context())
+	if err != nil {
+		t.Fatalf("load created session for phoneUser: %v", err)
+	}
+	if created.VoicePreference != nil {
+		t.Fatalf("expected omitted voice_preference to remain NULL on first save, got %q", *created.VoicePreference)
+	}
+	assistantWAInertiaGet(client.ActingAs(&phoneUser), "/settings/profile").
+		AssertOK().
+		AssertJSONMatches(func(j *webtest.JSON) {
+			j.Equals("props.whatsappAssistant.voiceReplyMode", "always")
+			j.Equals("props.whatsappAssistant.voicePreference", "male")
+			j.Etc()
+		})
+}
+
 func TestWhatsappStandaloneTTSChargesStarterQuota(t *testing.T) {
 	client := assistantWANewClient(t, true)
 	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 1
