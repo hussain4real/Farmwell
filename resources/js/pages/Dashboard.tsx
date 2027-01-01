@@ -2,6 +2,7 @@ import {
     Deferred,
     Head,
     Link,
+    router,
     setLayoutProps,
     usePage,
     WhenVisible,
@@ -12,6 +13,7 @@ import {
     CalendarDays,
     ClipboardList,
     Droplets,
+    FlaskConical,
     HeartPulse,
     Landmark,
     ListTodo,
@@ -21,13 +23,13 @@ import {
     PlusCircle,
     Share2,
     ShieldAlert,
+    Smartphone,
     Sprout,
     Tractor,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
-    EmptyState,
     FarmTypeBadge,
     Heading,
     MetricCard,
@@ -41,6 +43,7 @@ import type {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { formatCurrency } from '@/lib/currency';
 import { routes } from '@/routes';
 import type {
@@ -121,6 +124,7 @@ export default function Dashboard({
 
     const [quickLogOpen, setQuickLogOpen] = useState(false);
     const [quickLogFarmId, setQuickLogFarmId] = useState<number | null>(null);
+    const [seedingSample, setSeedingSample] = useState(false);
 
     useEffect(() => {
         setLayoutProps({
@@ -136,6 +140,22 @@ export default function Dashboard({
     const openQuickLog = (farmId?: number) => {
         setQuickLogFarmId(farmId ?? farmHighlights[0]?.id ?? null);
         setQuickLogOpen(true);
+    };
+
+    const handleLaunchSampleFarm = () => {
+        if (!teamSlug || seedingSample) {
+            return;
+        }
+
+        setSeedingSample(true);
+        router.post(
+            routes.sampleFarm.store(teamSlug),
+            {},
+            {
+                preserveScroll: true,
+                onFinish: () => setSeedingSample(false),
+            },
+        );
     };
 
     const workspaceLinks = useMemo(() => {
@@ -318,22 +338,148 @@ export default function Dashboard({
             />
 
             {stats.farms === 0 && (
-                <EmptyState
-                    title="Welcome to Farmwell — launch your first farm in 2 minutes"
-                    description="Choose Poultry (Broilers/Layers), Crop Farming, or Fish Farming (Catfish/Tilapia) and Farmwell sets up your units, first batch, tasks, stock, and vaccine schedule."
-                    icon={Tractor}
-                    action={
-                        permissions.canManageFarmOperations && teamSlug ? (
-                            <Link
-                                href={routes.onboarding.index(teamSlug)}
-                                className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+                <section
+                    aria-labelledby="activation-launchpad-heading"
+                    data-test="activation-launchpad"
+                    className="space-y-4 rounded-2xl border bg-card p-5 shadow-xs sm:p-6"
+                >
+                    <div className="space-y-1">
+                        <h2
+                            id="activation-launchpad-heading"
+                            className="text-lg font-semibold tracking-tight"
+                        >
+                            Get started with Farmwell
+                        </h2>
+                        <p className="text-sm text-muted-foreground">
+                            Launch your real operation, test-drive a seeded
+                            sandbox, or link WhatsApp for field updates.
+                        </p>
+                    </div>
+
+                    <div className="grid gap-4 md:grid-cols-3">
+                        <article className="flex flex-col justify-between gap-4 rounded-xl border bg-background p-5">
+                            <div className="space-y-2.5">
+                                <span className="flex size-10 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                    <Tractor
+                                        className="size-5"
+                                        aria-hidden="true"
+                                    />
+                                </span>
+                                <div>
+                                    <h3 className="font-semibold">
+                                        Launch your real farm
+                                    </h3>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                                        2-minute guided setup for Poultry, Crop,
+                                        or Fish farms with starter tasks, stock,
+                                        and vaccine schedules.
+                                    </p>
+                                </div>
+                            </div>
+                            {permissions.canManageFarmOperations && teamSlug ? (
+                                <Button
+                                    asChild
+                                    className="min-h-10 w-full sm:min-h-9"
+                                >
+                                    <Link
+                                        href={routes.onboarding.index(teamSlug)}
+                                    >
+                                        <PlusCircle
+                                            className="mr-1.5 size-4"
+                                            aria-hidden="true"
+                                        />
+                                        Start guided setup
+                                    </Link>
+                                </Button>
+                            ) : (
+                                <p className="text-xs text-muted-foreground">
+                                    Ask a workspace admin to onboard a farm.
+                                </p>
+                            )}
+                        </article>
+
+                        <article className="flex flex-col justify-between gap-4 rounded-xl border bg-background p-5">
+                            <div className="space-y-2.5">
+                                <span className="flex size-10 items-center justify-center rounded-xl bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                    <FlaskConical
+                                        className="size-5"
+                                        aria-hidden="true"
+                                    />
+                                </span>
+                                <div>
+                                    <h3 className="font-semibold">
+                                        Explore live Sample Farm
+                                    </h3>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                                        Load realistic cycles, daily logs, and
+                                        feed history to try Farmwell safely.
+                                        Never counts toward your plan limit.
+                                    </p>
+                                </div>
+                            </div>
+                            {permissions.canManageFarmOperations && teamSlug ? (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    disabled={seedingSample}
+                                    className="min-h-10 w-full sm:min-h-9"
+                                    data-test="launch-sample-farm-button"
+                                    onClick={handleLaunchSampleFarm}
+                                >
+                                    {seedingSample ? (
+                                        <Spinner />
+                                    ) : (
+                                        <FlaskConical
+                                            className="mr-1.5 size-4"
+                                            aria-hidden="true"
+                                        />
+                                    )}
+                                    {seedingSample
+                                        ? 'Loading sample farm...'
+                                        : 'Try sample farm'}
+                                </Button>
+                            ) : (
+                                <p className="text-xs text-muted-foreground">
+                                    Ask a workspace admin to load sample data.
+                                </p>
+                            )}
+                        </article>
+
+                        <article className="flex flex-col justify-between gap-4 rounded-xl border bg-background p-5">
+                            <div className="space-y-2.5">
+                                <span className="flex size-10 items-center justify-center rounded-xl bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
+                                    <Smartphone
+                                        className="size-5"
+                                        aria-hidden="true"
+                                    />
+                                </span>
+                                <div>
+                                    <h3 className="font-semibold">
+                                        Connect WhatsApp Assistant
+                                    </h3>
+                                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                                        Log mortality, feed usage, and egg
+                                        counts straight from WhatsApp with AI
+                                        verification.
+                                    </p>
+                                </div>
+                            </div>
+                            <Button
+                                asChild
+                                variant="outline"
+                                className="min-h-10 w-full sm:min-h-9"
                             >
-                                <PlusCircle className="size-4" />
-                                Start guided farm setup
-                            </Link>
-                        ) : undefined
-                    }
-                />
+                                <Link href={routes.profile.edit()}>
+                                    <MessageSquare
+                                        className="mr-1.5 size-4"
+                                        aria-hidden="true"
+                                    />
+                                    Connect WhatsApp
+                                </Link>
+                            </Button>
+                        </article>
+                    </div>
+                </section>
             )}
 
             {farmHighlights.length > 0 && (

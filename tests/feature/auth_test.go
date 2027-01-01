@@ -2,6 +2,13 @@ package feature_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/pquerna/otp/totp"
 	permission "github.com/spatie/laravel-permission-go"
 	"go.laravel.com/auth"
@@ -377,12 +387,45 @@ func TestPasskeyEndpointsMatchLaravelPasskeysProtocol(t *testing.T) {
 		t.Fatalf("unexpected passkey registration options: %s (%v)", regOptsRes.Body, err)
 	}
 
-	// Missing ceremony session rejects store and login cleanly with 422.
-	client.ActingAs(&user).WithSession(confirmedSession).
+	// Empty credential objects fail required check, not "must be a list".
+	emptyRegRes := client.ActingAs(&user).WithSession(confirmedSession).
 		PostJSON("/user/passkeys", map[string]any{"name": "Laptop", "credential": map[string]any{}}).
 		AssertUnprocessable()
-	client.PostJSON("/passkeys/login", map[string]any{"credential": map[string]any{}}).
+	if strings.Contains(emptyRegRes.Body, "must be a list") || !strings.Contains(emptyRegRes.Body, "The passkey credential payload is required.") {
+		t.Fatalf("unexpected empty registration credential error: %s", emptyRegRes.Body)
+	}
+	emptyLoginRes := client.PostJSON("/passkeys/login", map[string]any{"credential": map[string]any{}}).
 		AssertUnprocessable()
+	if strings.Contains(emptyLoginRes.Body, "must be a list") || !strings.Contains(emptyLoginRes.Body, "The passkey credential payload is required.") {
+		t.Fatalf("unexpected empty login credential error: %s", emptyLoginRes.Body)
+	}
+
+	// Realistic non-empty credential JSON objects without a ceremony session reach the session check.
+	sampleCredential := map[string]any{
+		"id":                      "cred-1",
+		"rawId":                   "cred-1",
+		"type":                    "public-key",
+		"authenticatorAttachment": "platform",
+		"clientExtensionResults":  map[string]any{},
+		"response": map[string]any{
+			"clientDataJSON":    "e30",
+			"authenticatorData": "AAAA",
+			"signature":         "AAAA",
+			"userHandle":        nil,
+			"transports":        []string{"internal", "hybrid"},
+		},
+	}
+	expiredRegRes := client.ActingAs(&user).WithSession(confirmedSession).
+		PostJSON("/user/passkeys", map[string]any{"name": "Android PWA", "credential": sampleCredential}).
+		AssertUnprocessable()
+	if !strings.Contains(expiredRegRes.Body, "The passkey registration session has expired.") {
+		t.Fatalf("expected expired registration session error, got %s", expiredRegRes.Body)
+	}
+	expiredLoginRes := client.PostJSON("/passkeys/login", map[string]any{"credential": sampleCredential}).
+		AssertUnprocessable()
+	if !strings.Contains(expiredLoginRes.Body, "The passkey login session has expired.") {
+		t.Fatalf("expected expired login session error, got %s", expiredLoginRes.Body)
+	}
 
 	// List and ownership-scoped delete.
 	pk := models.Passkey{
@@ -410,6 +453,151 @@ func TestPasskeyEndpointsMatchLaravelPasskeysProtocol(t *testing.T) {
 		AssertNoContent()
 
 	client.AssertDatabaseMissing("passkeys", db.Values{"id": pk.ID})
+}
+
+func TestPasskeyLoginVerifiesSignedAssertionObject(t *testing.T) {
+	const testOrigin = "https://app.farmwell.test"
+	const testAppKey = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	client := tests.New(t, laraveltest.Env(map[string]string{
+		"APP_URL": testOrigin,
+		"APP_KEY": testAppKey,
+	}))
+	user := client.Create(factories.User)
+
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	privKey.PublicKey.X.FillBytes(xBytes)
+	privKey.PublicKey.Y.FillBytes(yBytes)
+
+	coseKey := webauthncose.EC2PublicKeyData{
+		PublicKeyData: webauthncose.PublicKeyData{
+			KeyType:   int64(webauthncose.EllipticKey),
+			Algorithm: int64(webauthncose.AlgES256),
+		},
+		Curve:  1, // P-256
+		XCoord: xBytes,
+		YCoord: yBytes,
+	}
+	pubKeyBytes, err := webauthncbor.Marshal(coseKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawCredID := []byte("farmwell-pwa-test-credential-id")
+	encodedCredID := base64.RawURLEncoding.EncodeToString(rawCredID)
+	cred := webauthn.Credential{
+		ID:        rawCredID,
+		PublicKey: pubKeyBytes,
+		Flags: webauthn.CredentialFlags{
+			UserPresent:    true,
+			UserVerified:   true,
+			BackupEligible: true,
+			BackupState:    true,
+		},
+		Authenticator: webauthn.Authenticator{
+			SignCount: 1,
+		},
+	}
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var credMap map[string]any
+	if err := json.Unmarshal(credJSON, &credMap); err != nil {
+		t.Fatal(err)
+	}
+
+	pk := models.Passkey{
+		UserID:       user.ID,
+		Name:         "Chrome on Android",
+		CredentialID: encodedCredID,
+		Credential:   db.NewJSON(credMap),
+	}
+	if err := model.Create(client.Context(), &pk); err != nil {
+		t.Fatal(err)
+	}
+
+	optsRes := client.GetJSON("/passkeys/login/options").AssertOK()
+	var optsPayload struct {
+		Options struct {
+			Challenge string `json:"challenge"`
+			RPID      string `json:"rpId"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal([]byte(optsRes.Body), &optsPayload); err != nil {
+		t.Fatalf("failed to parse login options: %v (%s)", err, optsRes.Body)
+	}
+	if optsPayload.Options.Challenge == "" || optsPayload.Options.RPID != "app.farmwell.test" {
+		t.Fatalf("unexpected login options: %s", optsRes.Body)
+	}
+
+	clientDataJSON, err := json.Marshal(map[string]any{
+		"type":        "webauthn.get",
+		"challenge":   optsPayload.Options.Challenge,
+		"origin":      testOrigin,
+		"crossOrigin": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rpIDHash := sha256.Sum256([]byte(optsPayload.Options.RPID))
+	authData := make([]byte, 37)
+	copy(authData[:32], rpIDHash[:])
+	authData[32] = 0x1d // UP | UV | BE | BS
+	binary.BigEndian.PutUint32(authData[33:37], 2)
+
+	clientDataHash := sha256.Sum256(clientDataJSON)
+	signedData := append(append([]byte{}, authData...), clientDataHash[:]...)
+	digest := sha256.Sum256(signedData)
+	signature, err := ecdsa.SignASN1(rand.Reader, privKey, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mac := hmac.New(sha256.New, []byte(testAppKey))
+	mac.Write([]byte("farmwell-passkey-user:"))
+	mac.Write([]byte(strconv.FormatInt(user.ID, 10)))
+	userHandle := mac.Sum(nil)
+
+	assertion := map[string]any{
+		"id":                      encodedCredID,
+		"rawId":                   encodedCredID,
+		"type":                    "public-key",
+		"authenticatorAttachment": "platform",
+		"clientExtensionResults":  map[string]any{},
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataJSON),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(signature),
+			"userHandle":        base64.RawURLEncoding.EncodeToString(userHandle),
+		},
+	}
+
+	loginRes := client.PostJSON("/passkeys/login", map[string]any{
+		"credential": assertion,
+	}).AssertOK()
+
+	var loginBody struct {
+		Redirect string `json:"redirect"`
+	}
+	if err := json.Unmarshal([]byte(loginRes.Body), &loginBody); err != nil || loginBody.Redirect == "" {
+		t.Fatalf("expected redirect JSON from passkey login, got %s (%v)", loginRes.Body, err)
+	}
+
+	client.Refresh(&pk)
+	if pk.LastUsedAt == nil {
+		t.Fatalf("expected passkey last_used_at to be updated after login")
+	}
+
+	profileRes := client.Get("/settings/profile").AssertOK()
+	if !strings.Contains(profileRes.Body, *user.Email) {
+		t.Fatalf("expected authenticated profile page for %s after passkey login", *user.Email)
+	}
 }
 
 func TestPhoneOTPLoginWithInfobipAndKudiSMS(t *testing.T) {
@@ -884,4 +1072,186 @@ func TestTeamPathRewriteAndRouteCoexistence(t *testing.T) {
 	authInertiaGet(client, "/reset-password/sample-token?email=test%40example.com").AssertOK().AssertJSONPath("component", "auth/ResetPassword")
 	client.ActingAs(&user).Get("/email/verify/1/invalid").AssertForbidden()
 	client.ActingAs(&user).Get("/invitations/missing-code/accept").AssertNotFound()
+}
+
+func TestAuthenticatedRedirectsOnGuestRoutesAndPilotHome(t *testing.T) {
+	t.Run("authenticated owner redirects to team dashboard on guest routes", func(t *testing.T) {
+		client := tests.New(t)
+		configurePhoneServices(client, services.PhoneLoginConfig{
+			Enabled:  true,
+			Provider: "infobip",
+		})
+		owner := client.Create(factories.User)
+		team, err := policies.PersonalTeam(client.Context(), &owner)
+		if err != nil || team == nil {
+			t.Fatalf("expected personal team: team=%v err=%v", team, err)
+		}
+
+		expected := "/" + team.Slug + "/dashboard"
+		for _, path := range []string{"/login", "/register", "/forgot-password", "/login/phone"} {
+			res := client.ActingAs(&owner).WithoutRedirects().Get(path)
+			res.AssertRedirect(expected)
+			if strings.Contains(res.Header.Get("Location"), "/_t/") {
+				t.Fatalf("redirect leaked internal /_t/ prefix: %s", res.Header.Get("Location"))
+			}
+		}
+
+		client.ActingAs(&owner).Get(expected).AssertOK()
+	})
+
+	t.Run("authenticated investor-only user redirects to investor portal", func(t *testing.T) {
+		client := tests.New(t)
+		investor := client.Create(factories.User)
+		team := client.Create(factories.Team)
+		if err := model.Create(client.Context(), &models.Membership{
+			TeamID: team.ID,
+			UserID: investor.ID,
+			Role:   enums.TeamRoleInvestor.String(),
+		}); err != nil {
+			t.Fatalf("create investor membership: %v", err)
+		}
+		if err := model.Update(client.Context(), &investor, db.Values{"current_team_id": team.ID}); err != nil {
+			t.Fatalf("set current team: %v", err)
+		}
+
+		expected := "/" + team.Slug + "/investor-portal"
+		client.ActingAs(&investor).WithoutRedirects().Get("/login").AssertRedirect(expected)
+	})
+
+	t.Run("full-workspace pilot host home redirects authenticated users directly and guests to login", func(t *testing.T) {
+		client := tests.New(t)
+		configurePhoneServices(client, services.PhoneLoginConfig{
+			Enabled:       true,
+			Provider:      "infobip",
+			PilotHost:     "app.farmwell.test",
+			FullWorkspace: true,
+		})
+
+		owner := client.Create(factories.User)
+		ownerTeam, err := policies.PersonalTeam(client.Context(), &owner)
+		if err != nil || ownerTeam == nil {
+			t.Fatalf("expected owner team: team=%v err=%v", ownerTeam, err)
+		}
+
+		investor := client.Create(factories.User)
+		invTeam := client.Create(factories.Team)
+		if err := model.Create(client.Context(), &models.Membership{
+			TeamID: invTeam.ID,
+			UserID: investor.ID,
+			Role:   enums.TeamRoleInvestor.String(),
+		}); err != nil {
+			t.Fatalf("create investor membership: %v", err)
+		}
+		if err := model.Update(client.Context(), &investor, db.Values{"current_team_id": invTeam.ID}); err != nil {
+			t.Fatalf("set investor current team: %v", err)
+		}
+
+		// Authenticated users launch PWA start_url "/" directly to their workspace home.
+		client.ActingAs(&owner).WithoutRedirects().Get("https://app.farmwell.test/").
+			AssertRedirect("/" + ownerTeam.Slug + "/dashboard")
+		client.ActingAs(&investor).WithoutRedirects().Get("https://app.farmwell.test/").
+			AssertRedirect("/" + invTeam.Slug + "/investor-portal")
+
+		// Guest with Infobip enabled -> /login/phone; with Infobip disabled -> /login.
+		client.WithoutRedirects().Get("https://app.farmwell.test/").AssertRedirect("/login/phone")
+		services.From(client.Context()).Infobip = nil
+		client.WithoutRedirects().Get("https://app.farmwell.test/").AssertRedirect("/login")
+	})
+
+	t.Run("authenticated user with no active teams redirects safely without 500", func(t *testing.T) {
+		client := tests.New(t)
+		regular := client.Create(factories.User)
+		if _, err := db.Table("team_members").WhereEq("user_id", regular.ID).Delete(client.Context()); err != nil {
+			t.Fatalf("remove regular memberships: %v", err)
+		}
+		if err := model.Update(client.Context(), &regular, db.Values{"current_team_id": nil}); err != nil {
+			t.Fatalf("clear regular current team: %v", err)
+		}
+		client.ActingAs(&regular).WithoutRedirects().Get("/login").AssertRedirect("/settings/teams")
+
+		superRole := enums.PlatformRoleSuperAdmin.String()
+		admin := client.Create(factories.User)
+		if _, err := db.Table("team_members").WhereEq("user_id", admin.ID).Delete(client.Context()); err != nil {
+			t.Fatalf("remove admin memberships: %v", err)
+		}
+		if err := model.Update(client.Context(), &admin, db.Values{
+			"current_team_id": nil,
+			"platform_role":   superRole,
+		}); err != nil {
+			t.Fatalf("update super admin: %v", err)
+		}
+		client.ActingAs(&admin).WithoutRedirects().Get("/login").AssertRedirect("/platform")
+	})
+
+	t.Run("restricted pilot host redirects verified pilot user to invited team and blocks others", func(t *testing.T) {
+		client := tests.New(t)
+		configurePhoneServices(client, services.PhoneLoginConfig{
+			Enabled:       true,
+			Provider:      "infobip",
+			PilotHost:     "pilot.farmwell.test",
+			FullWorkspace: false,
+		})
+
+		user := client.Create(factories.User)
+		phone := "+97455551111"
+		verifiedAt := time.Now().UTC()
+		if err := model.Update(client.Context(), &user, db.Values{
+			"phone":             phone,
+			"phone_verified_at": verifiedAt,
+		}); err != nil {
+			t.Fatalf("update phone user: %v", err)
+		}
+
+		uninvitedTeam := client.Create(factories.Team)
+		invitedTeam := client.Create(factories.Team)
+		acceptedAt := time.Now().UTC()
+		inv := models.TeamInvitation{
+			TeamID:     invitedTeam.ID,
+			Phone:      &phone,
+			Role:       enums.TeamRoleOperator.String(),
+			InvitedBy:  user.ID,
+			AcceptedAt: &acceptedAt,
+		}
+		if err := model.Create(client.Context(), &inv); err != nil {
+			t.Fatalf("create invitation: %v", err)
+		}
+		for _, tm := range []models.Team{uninvitedTeam, invitedTeam} {
+			if err := model.Create(client.Context(), &models.Membership{
+				TeamID: tm.ID,
+				UserID: user.ID,
+				Role:   enums.TeamRoleOperator.String(),
+			}); err != nil {
+				t.Fatalf("create membership: %v", err)
+			}
+		}
+		// Even if user's current_team_id points to an uninvited team, redirect must stay on invitedTeam.
+		if err := model.Update(client.Context(), &user, db.Values{"current_team_id": uninvitedTeam.ID}); err != nil {
+			t.Fatalf("set current team to uninvited: %v", err)
+		}
+
+		expected := "/" + invitedTeam.Slug + "/dashboard"
+		for _, tc := range []struct {
+			path  string
+			route string
+			mw    web.Middleware
+		}{
+			{path: "https://pilot.farmwell.test/", route: "home", mw: appmw.EnsurePilotPhoneAccess{}},
+			{path: "https://pilot.farmwell.test/login", route: "login", mw: appmw.EnsurePilotPhoneAccess{}},
+			{path: "https://pilot.farmwell.test/login/phone", route: "phone-login.show", mw: appmw.RedirectIfAuthenticated{}},
+		} {
+			reqAllowed := makeRequest(client.Context(), &user, http.MethodGet, tc.path, tc.route, nil, map[string]any{
+				appmw.PilotPhoneUserSessionKey: user.ID,
+			})
+			resAllowed := tc.mw.Handle(reqAllowed, func(*web.Request) *web.Response { return web.Text("next") })
+			if resAllowed.Status != http.StatusFound || resAllowed.Header.Get("Location") != expected {
+				t.Fatalf("%s with pilot session: got status=%d location=%q, want 302 %q", tc.path, resAllowed.Status, resAllowed.Header.Get("Location"), expected)
+			}
+
+			reqNoPilot := makeRequest(client.Context(), &user, http.MethodGet, tc.path, tc.route, nil, nil)
+			resNoPilot := tc.mw.Handle(reqNoPilot, func(*web.Request) *web.Response { return web.Text("next") })
+			if resNoPilot.Status != http.StatusForbidden {
+				t.Fatalf("%s without pilot session: got status=%d, want 403", tc.path, resNoPilot.Status)
+			}
+		}
+	})
 }

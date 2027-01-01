@@ -21,17 +21,23 @@ func BuildCycleCalculators(
 ) (map[string]any, error) {
 	domain := enums.ProductionLogDomainFromFarmType(enums.FarmType(cycle.FarmType))
 
-	var aqua, poultry, crop map[string]any
-	var err error
+	var aqua, poultry, crop any
 	switch domain {
 	case enums.ProductionLogDomainAquaculture:
-		aqua = buildAquacultureCalculator(cycle, telemetry)
+		if v := buildAquacultureCalculator(cycle, telemetry); v != nil {
+			aqua = v
+		}
 	case enums.ProductionLogDomainPoultry:
-		poultry = buildPoultryCalculator(cycle, telemetry)
+		if v := buildPoultryCalculator(cycle, telemetry); v != nil {
+			poultry = v
+		}
 	case enums.ProductionLogDomainCrop:
-		crop, err = buildCropCalculator(ctx, team, cycle, telemetry, profitability)
+		v, err := buildCropCalculator(ctx, team, cycle, telemetry, profitability)
 		if err != nil {
 			return nil, err
+		}
+		if v != nil {
+			crop = v
 		}
 	}
 

@@ -17,6 +17,7 @@ type UsageContext struct {
 	InvocationID    string
 	ConversationID  *string
 	Metadata        map[string]any
+	SkipUsage       bool
 }
 
 // WithUsageContext attaches AI usage attribution metadata to ctx in a goroutine-safe manner.

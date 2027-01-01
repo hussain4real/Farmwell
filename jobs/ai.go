@@ -16,11 +16,11 @@ import (
 	"go.laravel.com/model"
 	"go.laravel.com/queue"
 
+	aiactions "app/actions/ai"
 	"app/agents"
 	"app/classifiers"
 	"app/enums"
 	"app/models"
-	"app/services"
 )
 
 const aiSummaryProviderTimeout = 45 * time.Second
@@ -310,10 +310,9 @@ func (j GenerateAiSummary) generate(ctx context.Context) error {
 		"whatsapp_intakes": intakeIDs,
 	}
 
-	configuredModel := ""
-	if svc := services.From(ctx); svc != nil {
-		configuredModel = strings.TrimSpace(svc.AIConfig.SummaryModel)
-	}
+	aiCfg := aiactions.ResolveAIConfig(ctx)
+	configuredProvider := strings.TrimSpace(aiCfg.DefaultProvider)
+	configuredModel := strings.TrimSpace(aiCfg.SummaryModel)
 
 	teamID := summary.TeamID
 	summaryID := summary.ID
@@ -328,6 +327,9 @@ func (j GenerateAiSummary) generate(ctx context.Context) error {
 		runCtx = agents.WithInternalFarmSummaryContext(ctx, &teamID, summary.RequestedByID, enums.AiUsageFeatureFromSummaryType(summaryType), &summaryID)
 	}
 
+	if configuredProvider != "" {
+		pending = pending.Provider(ai.Provider(configuredProvider))
+	}
 	if configuredModel != "" {
 		pending = pending.Model(ai.ModelID(configuredModel))
 	}

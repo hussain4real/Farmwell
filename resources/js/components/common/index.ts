@@ -1,5 +1,6 @@
 export * from './AlertError';
 export * from './AppearanceTabs';
+export * from './AppErrorBoundary';
 export * from './AppLogo';
 export * from './AppLogoIcon';
 export * from './Breadcrumbs';

@@ -41,5 +41,46 @@ export function useAssistantApprovalDecisions(pending: PendingApprovalItem[]) {
         [state, pending],
     );
 
-    return { choices, select };
+    const clear = useCallback(
+        (id: string): void => {
+            const base =
+                state.pending === pending ? state.choices : EMPTY_CHOICES;
+
+            if (!base.has(id)) {
+                return;
+            }
+
+            const next = new Map(base);
+            next.delete(id);
+            setState({ pending, choices: next });
+        },
+        [state, pending],
+    );
+
+    const approveAll = useCallback((): Record<
+        string,
+        AssistantApprovalDecision
+    > | null => {
+        if (pending.length === 0) {
+            return null;
+        }
+
+        const base =
+            state.pending === pending
+                ? state.choices
+                : new Map<string, AssistantApprovalDecision>();
+        const next = new Map(base);
+
+        for (const approval of pending) {
+            if (!next.has(approval.id)) {
+                next.set(approval.id, { action: 'approve' });
+            }
+        }
+
+        setState({ pending, choices: next });
+
+        return Object.fromEntries(next);
+    }, [state, pending]);
+
+    return { choices, select, clear, approveAll };
 }

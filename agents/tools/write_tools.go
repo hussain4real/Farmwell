@@ -60,6 +60,7 @@ func NewRecordDailyLogTool(tc Context) ai.FunctionTool[RecordDailyLogInput] {
 		func(ctx context.Context, in RecordDailyLogInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFieldWork")
 			if err != nil {
+				tc.logToolError(ctx, "RecordDailyLogTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -73,6 +74,7 @@ func NewRecordDailyLogTool(tc Context) ai.FunctionTool[RecordDailyLogInput] {
 
 			farm, found, err := teamModelByID[models.Farm](ctx, tc.Team.ID, in.FarmID)
 			if err != nil {
+				tc.logToolError(ctx, "RecordDailyLogTool", "find_farm", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !found {
@@ -90,6 +92,7 @@ func NewRecordDailyLogTool(tc Context) ai.FunctionTool[RecordDailyLogInput] {
 					if isNotFound(err) {
 						return errorResult("Production cycle not found on the selected farm.")
 					}
+					tc.logToolError(ctx, "RecordDailyLogTool", "find_cycle", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				cycle = &c
@@ -98,6 +101,7 @@ func NewRecordDailyLogTool(tc Context) ai.FunctionTool[RecordDailyLogInput] {
 			if in.InventoryItemID > 0 {
 				_, exists, err := teamModelByID[models.InventoryItem](ctx, tc.Team.ID, in.InventoryItemID)
 				if err != nil {
+					tc.logToolError(ctx, "RecordDailyLogTool", "find_inventory_item", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				if !exists {
@@ -128,6 +132,7 @@ func NewRecordDailyLogTool(tc Context) ai.FunctionTool[RecordDailyLogInput] {
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error())
 				}
+				tc.logToolError(ctx, "RecordDailyLogTool", "record_production_log", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -184,6 +189,7 @@ func NewRecordFarmActivityTool(tc Context) ai.FunctionTool[RecordFarmActivityInp
 		func(ctx context.Context, in RecordFarmActivityInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFieldWork")
 			if err != nil {
+				tc.logToolError(ctx, "RecordFarmActivityTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -199,6 +205,7 @@ func NewRecordFarmActivityTool(tc Context) ai.FunctionTool[RecordFarmActivityInp
 
 			farm, found, err := teamModelByID[models.Farm](ctx, tc.Team.ID, in.FarmID)
 			if err != nil {
+				tc.logToolError(ctx, "RecordFarmActivityTool", "find_farm", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !found {
@@ -212,6 +219,7 @@ func NewRecordFarmActivityTool(tc Context) ai.FunctionTool[RecordFarmActivityInp
 					WhereEq("id", in.ProductionCycleID).
 					Exists(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "RecordFarmActivityTool", "check_cycle", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				if !exists {
@@ -238,6 +246,7 @@ func NewRecordFarmActivityTool(tc Context) ai.FunctionTool[RecordFarmActivityInp
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error())
 				}
+				tc.logToolError(ctx, "RecordFarmActivityTool", "record_farm_activity", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -301,6 +310,7 @@ func NewRecordExpenseTool(tc Context) ai.FunctionTool[RecordExpenseInput] {
 		func(ctx context.Context, in RecordExpenseInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFinance")
 			if err != nil {
+				tc.logToolError(ctx, "RecordExpenseTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -316,10 +326,12 @@ func NewRecordExpenseTool(tc Context) ai.FunctionTool[RecordExpenseInput] {
 
 			farm, farmFound, err := teamModelByID[models.Farm](ctx, tc.Team.ID, in.FarmID)
 			if err != nil {
+				tc.logToolError(ctx, "RecordExpenseTool", "find_farm", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			category, catFound, err := teamModelByID[models.ExpenseCategory](ctx, tc.Team.ID, in.ExpenseCategoryID)
 			if err != nil {
+				tc.logToolError(ctx, "RecordExpenseTool", "find_category", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !farmFound || !catFound {
@@ -333,6 +345,7 @@ func NewRecordExpenseTool(tc Context) ai.FunctionTool[RecordExpenseInput] {
 					WhereEq("id", in.ProductionCycleID).
 					Exists(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "RecordExpenseTool", "check_cycle", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				if !exists {
@@ -347,6 +360,7 @@ func NewRecordExpenseTool(tc Context) ai.FunctionTool[RecordExpenseInput] {
 					WhereEq("id", in.InvestorAgreementID).
 					Exists(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "RecordExpenseTool", "check_agreement", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				if !exists {
@@ -376,6 +390,7 @@ func NewRecordExpenseTool(tc Context) ai.FunctionTool[RecordExpenseInput] {
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error())
 				}
+				tc.logToolError(ctx, "RecordExpenseTool", "record_expense", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -447,6 +462,7 @@ func NewCorrectExpenseTool(tc Context) ai.FunctionTool[CorrectExpenseInput] {
 		func(ctx context.Context, in CorrectExpenseInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFinance")
 			if err != nil {
+				tc.logToolError(ctx, "CorrectExpenseTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -519,6 +535,7 @@ func NewCorrectExpenseTool(tc Context) ai.FunctionTool[CorrectExpenseInput] {
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error(), map[string]any{"fields": vErr.Fields})
 				}
+				tc.logToolError(ctx, "CorrectExpenseTool", "correct_expense", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -546,6 +563,7 @@ func NewCreateFundingPhaseTool(tc Context) ai.FunctionTool[CreateFundingPhaseInp
 		func(ctx context.Context, in CreateFundingPhaseInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFinance")
 			if err != nil {
+				tc.logToolError(ctx, "CreateFundingPhaseTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -560,10 +578,12 @@ func NewCreateFundingPhaseTool(tc Context) ai.FunctionTool[CreateFundingPhaseInp
 
 			farm, farmFound, err := teamModelByID[models.Farm](ctx, tc.Team.ID, in.FarmID)
 			if err != nil {
+				tc.logToolError(ctx, "CreateFundingPhaseTool", "find_farm", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			agreement, agFound, err := teamModelByID[models.InvestorAgreement](ctx, tc.Team.ID, in.InvestorAgreementID)
 			if err != nil {
+				tc.logToolError(ctx, "CreateFundingPhaseTool", "find_agreement", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !farmFound || !agFound || agreement.FarmID != farm.ID {
@@ -577,6 +597,7 @@ func NewCreateFundingPhaseTool(tc Context) ai.FunctionTool[CreateFundingPhaseInp
 					WhereEq("id", in.ProductionCycleID).
 					Exists(ctx)
 				if err != nil {
+					tc.logToolError(ctx, "CreateFundingPhaseTool", "check_cycle", err)
 					return errorResult("Unable to complete that action right now. Please try again.")
 				}
 				if !exists {
@@ -613,6 +634,7 @@ func NewCreateFundingPhaseTool(tc Context) ai.FunctionTool[CreateFundingPhaseInp
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error())
 				}
+				tc.logToolError(ctx, "CreateFundingPhaseTool", "create_funding_phase", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -647,6 +669,7 @@ func NewRecordFundingReleaseTool(tc Context) ai.FunctionTool[RecordFundingReleas
 		func(ctx context.Context, in RecordFundingReleaseInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFinance")
 			if err != nil {
+				tc.logToolError(ctx, "RecordFundingReleaseTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -661,6 +684,7 @@ func NewRecordFundingReleaseTool(tc Context) ai.FunctionTool[RecordFundingReleas
 
 			phase, found, err := teamModelByID[models.FundingPhase](ctx, tc.Team.ID, in.FundingPhaseID)
 			if err != nil {
+				tc.logToolError(ctx, "RecordFundingReleaseTool", "find_phase", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !found {
@@ -675,6 +699,7 @@ func NewRecordFundingReleaseTool(tc Context) ai.FunctionTool[RecordFundingReleas
 				if errors.Is(err, finance.ErrForbidden) {
 					return errorResult("Not authorized to record funding releases.")
 				}
+				tc.logToolError(ctx, "RecordFundingReleaseTool", "record_funding_release", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -715,6 +740,7 @@ func NewUpdateFundingRequestTool(tc Context) ai.FunctionTool[UpdateFundingReques
 		func(ctx context.Context, in UpdateFundingRequestInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageFinance")
 			if err != nil {
+				tc.logToolError(ctx, "UpdateFundingRequestTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -780,6 +806,7 @@ func NewUpdateFundingRequestTool(tc Context) ai.FunctionTool[UpdateFundingReques
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error(), map[string]any{"fields": vErr.Fields})
 				}
+				tc.logToolError(ctx, "UpdateFundingRequestTool", "update_funding_request", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -801,6 +828,7 @@ func NewUpdateAgreementFundingTool(tc Context) ai.FunctionTool[UpdateAgreementFu
 		func(ctx context.Context, in UpdateAgreementFundingInput) (string, error) {
 			allowed, err := tc.allows(ctx, "manageInvestorAgreements")
 			if err != nil {
+				tc.logToolError(ctx, "UpdateAgreementFundingTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed {
@@ -814,6 +842,7 @@ func NewUpdateAgreementFundingTool(tc Context) ai.FunctionTool[UpdateAgreementFu
 
 			agreement, found, err := teamModelByID[models.InvestorAgreement](ctx, tc.Team.ID, in.InvestorAgreementID)
 			if err != nil {
+				tc.logToolError(ctx, "UpdateAgreementFundingTool", "find_agreement", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !found {
@@ -844,6 +873,7 @@ func NewUpdateAgreementFundingTool(tc Context) ai.FunctionTool[UpdateAgreementFu
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error())
 				}
+				tc.logToolError(ctx, "UpdateAgreementFundingTool", "update_agreement", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -879,10 +909,12 @@ func NewDecideApprovalRequestTool(tc Context) ai.FunctionTool[DecideApprovalRequ
 		func(ctx context.Context, in DecideApprovalRequestInput) (string, error) {
 			allowed, err := tc.allows(ctx, "viewInvestorPortal")
 			if err != nil {
+				tc.logToolError(ctx, "DecideApprovalRequestTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			role, err := teamRole(ctx, &tc.User, tc.Team.ID)
 			if err != nil {
+				tc.logToolError(ctx, "DecideApprovalRequestTool", "team_role", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !allowed || role != enums.TeamRoleInvestor {
@@ -905,6 +937,7 @@ func NewDecideApprovalRequestTool(tc Context) ai.FunctionTool[DecideApprovalRequ
 				if isNotFound(err) {
 					return errorResult("Approval request not found for your investor agreements.")
 				}
+				tc.logToolError(ctx, "DecideApprovalRequestTool", "find_approval_request", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if approvalReq.InvestorAgreement == nil || approvalReq.InvestorAgreement.InvestorID != tc.User.ID {
@@ -935,6 +968,7 @@ func NewDecideApprovalRequestTool(tc Context) ai.FunctionTool[DecideApprovalRequ
 				if errors.Is(err, investors.ErrNotFound) {
 					return errorResult("Approval request not found for your investor agreements.")
 				}
+				tc.logToolError(ctx, "DecideApprovalRequestTool", "decide_approval_request", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 
@@ -973,6 +1007,7 @@ func NewReplyToClarificationTool(tc Context) ai.FunctionTool[ReplyToClarificatio
 		func(ctx context.Context, in ReplyToClarificationInput) (string, error) {
 			canReply, err := investors.CanReplyToClarification(ctx, &tc.User, &tc.Team)
 			if err != nil {
+				tc.logToolError(ctx, "ReplyToClarificationTool", "authorize", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 			if !canReply {
@@ -995,6 +1030,7 @@ func NewReplyToClarificationTool(tc Context) ai.FunctionTool[ReplyToClarificatio
 				if errors.As(err, &vErr) {
 					return errorResult(vErr.Error(), map[string]any{"fields": map[string]string{vErr.Field: vErr.Message}})
 				}
+				tc.logToolError(ctx, "ReplyToClarificationTool", "reply_to_clarification", err)
 				return errorResult("Unable to complete that action right now. Please try again.")
 			}
 

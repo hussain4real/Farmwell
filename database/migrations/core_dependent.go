@@ -12,7 +12,10 @@ var CoreDependentMigrations = []db.Migration{
 	{Name: "2026_11_01_000001_create_whatsapp_intakes_table", Run: createWhatsappIntakesTable},
 	{Name: "2026_11_01_000002_create_ai_summaries_table", Run: createAiSummariesTable},
 	{Name: "2026_11_01_000003_create_report_artifacts_table", Run: createReportArtifactsTable},
-	{Name: "2026_11_01_000004_add_voice_preferences_to_whatsapp_assistant_sessions_table", Run: addVoicePreferencesToWhatsappAssistantSessionsTable},
+	{Name: "2026_12_23_000001_create_platform_ai_settings_table", Run: createPlatformAiSettingsTable},
+	{Name: "2026_12_27_000001_create_billing_tables", Run: createBillingTables},
+	{Name: "2026_12_27_000002_add_is_sample_to_farms_table", Run: addIsSampleToFarmsTable},
+	{Name: "2027_01_01_000001_add_voice_preferences_to_whatsapp_assistant_sessions_table", Run: addVoicePreferencesToWhatsappAssistantSessionsTable},
 }
 
 func createWhatsappIntakesTable(ctx context.Context) error {
@@ -96,6 +99,102 @@ func createReportArtifactsTable(ctx context.Context) error {
 
 		table.Index("investor_agreement_id", "generated_by_id", "id")
 		table.Index("team_id", "generated_by_id", "type", "id").Name("report_artifacts_generator_index")
+	})
+}
+
+func createPlatformAiSettingsTable(ctx context.Context) error {
+	return schema.Create(ctx, "platform_ai_settings", func(table *schema.Blueprint) {
+		table.ID()
+		table.String("setting_key").Length(64).Unique()
+		table.String("default_provider").Length(64).Nullable()
+		table.String("assistant_model").Length(128).Nullable()
+		table.String("assistant_fast_model").Length(128).Nullable()
+		table.String("summary_model").Length(128).Nullable()
+		table.Boolean("classification_enabled").Nullable()
+		table.String("classification_provider").Length(64).Nullable()
+		table.String("classification_model").Length(128).Nullable()
+		table.ForeignID("updated_by_id").Nullable().References("users").NullOnDelete()
+		table.Timestamps()
+	})
+}
+
+func createBillingTables(ctx context.Context) error {
+	if err := schema.Create(ctx, "workspace_subscriptions", func(table *schema.Blueprint) {
+		table.ID()
+		table.ForeignID("team_id").Unique().Constrained().CascadeOnDelete()
+		table.String("plan")
+		table.String("billing_interval").Nullable()
+		table.String("status")
+		table.String("trial_plan").Nullable()
+		table.Timestamp("trial_started_at").Nullable()
+		table.Timestamp("trial_ends_at").Nullable().Index()
+		table.JSON("trial_reminders_sent").Nullable()
+		table.String("paystack_customer_code").Nullable().Index()
+		table.String("paystack_subscription_code").Nullable().Index()
+		table.String("paystack_email_token").Nullable()
+		table.String("paystack_plan_code").Nullable()
+		table.String("paystack_authorization_code").Nullable()
+		table.String("billing_email").Nullable()
+		table.Timestamp("current_period_start").Nullable()
+		table.Timestamp("current_period_end").Nullable()
+		table.Timestamp("canceled_at").Nullable()
+		table.Timestamps()
+	}); err != nil {
+		return err
+	}
+
+	if err := schema.Create(ctx, "billing_transactions", func(table *schema.Blueprint) {
+		table.ID()
+		table.ForeignID("team_id").Constrained().CascadeOnDelete()
+		table.ForeignID("user_id").Nullable().References("users").NullOnDelete()
+		table.String("reference").Unique()
+		table.String("plan")
+		table.String("billing_interval")
+		table.BigInteger("amount_minor")
+		table.String("currency").Length(3).Default("NGN")
+		table.String("status")
+		table.String("paystack_access_code").Nullable()
+		table.String("paystack_transaction_id").Nullable()
+		table.Timestamp("paid_at").Nullable()
+		table.JSON("metadata").Nullable()
+		table.Timestamps()
+
+		table.Index("team_id", "created_at")
+	}); err != nil {
+		return err
+	}
+
+	if err := schema.Create(ctx, "billing_subscription_cleanups", func(table *schema.Blueprint) {
+		table.ID()
+		table.ForeignID("team_id").Constrained().CascadeOnDelete()
+		table.String("paystack_subscription_code").Unique()
+		table.String("paystack_email_token")
+		table.Integer("attempts").Default(0)
+		table.Text("last_error").Nullable()
+		table.Timestamp("last_attempted_at").Nullable()
+		table.Timestamp("completed_at").Nullable().Index()
+		table.Timestamps()
+
+		table.Index("team_id", "completed_at")
+	}); err != nil {
+		return err
+	}
+
+	return schema.Create(ctx, "billing_webhook_events", func(table *schema.Blueprint) {
+		table.ID()
+		table.String("event_key").Unique()
+		table.String("event_type")
+		table.String("reference").Nullable()
+		table.JSON("payload")
+		table.Timestamp("processed_at").Nullable()
+		table.Timestamps()
+	})
+}
+
+func addIsSampleToFarmsTable(ctx context.Context) error {
+	return schema.Alter(ctx, "farms", func(table *schema.Blueprint) {
+		table.Boolean("is_sample").Default(false)
+		table.Index("team_id", "is_sample")
 	})
 }
 

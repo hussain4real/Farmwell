@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -228,6 +229,24 @@ func errorResult(msg string, extra ...map[string]any) (string, error) {
 
 func safeMapError(msg string) map[string]any {
 	return map[string]any{"error": msg}
+}
+
+func (tc Context) logToolError(ctx context.Context, tool, stage string, err error) {
+	if err == nil {
+		return
+	}
+	channel := tc.Channel
+	if channel == "" {
+		channel = "web"
+	}
+	slog.WarnContext(ctx, "assistant tool execution failed",
+		"tool", tool,
+		"stage", stage,
+		"channel", channel,
+		"team_id", tc.Team.ID,
+		"user_id", tc.User.ID,
+		"error", err,
+	)
 }
 
 func isNotFound(err error) bool {

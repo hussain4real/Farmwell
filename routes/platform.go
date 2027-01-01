@@ -30,6 +30,9 @@ func RegisterPlatform(route *routing.Router, _ *config.Config) {
 			route.Middleware(middleware.ThrottlePerMinute(20).WithBucket("platform-admin")).Group(func(route *routing.Router) {
 				route.Post("/ai-usage/sync-pricing", platform.AiUsageSyncPricing).Name("ai-usage.sync-pricing")
 				route.Post("/ai-usage/backfill", platform.AiUsageBackfill).Name("ai-usage.backfill")
+				route.Post("/ai-settings/test", platform.AiSettingsTest).Name("ai-settings.test")
+				route.Put("/ai-settings", platform.AiSettingsUpdate).Name("ai-settings.update")
+				route.Delete("/ai-settings", platform.AiSettingsReset).Name("ai-settings.reset")
 				route.Post("/access", platform.StoreAccess).Name("access.store")
 				route.Post("/impersonate", platform.StoreImpersonation).Name("impersonate.store")
 				route.Post("/farms", platform.StoreFarm).Name("farms.store")

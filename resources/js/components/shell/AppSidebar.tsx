@@ -2,6 +2,7 @@ import { Link, usePage } from '@inertiajs/react';
 import {
     BarChart3,
     ClipboardList,
+    CreditCard,
     FileText,
     Handshake,
     HeartPulse,
@@ -22,11 +23,15 @@ import {
     Sidebar,
     SidebarContent,
     SidebarFooter,
+    SidebarGroup,
     SidebarHeader,
     SidebarMenu,
+    SidebarMenuBadge,
     SidebarMenuButton,
     SidebarMenuItem,
+    useSidebar,
 } from '@/components/ui/sidebar';
+import { useCurrentUrl } from '@/hooks/useCurrentUrl';
 import { routes } from '@/routes';
 import type { NavItem } from '@/types';
 import { NavMain } from './NavMain';
@@ -35,6 +40,8 @@ import { TeamSwitcher } from './TeamSwitcher';
 
 export function AppSidebar() {
     const page = usePage();
+    const { isCurrentUrl } = useCurrentUrl();
+    const { setOpenMobile } = useSidebar();
     const {
         currentTeam,
         currentTeamPermissions,
@@ -46,13 +53,23 @@ export function AppSidebar() {
 
     const slug = currentTeam?.slug ?? '';
     const investorMode = currentTeamFeatures?.investorMode === true;
-    const allowsAssistant = currentTeamFeatures?.plan?.allowsAssistant === true;
+    const billing = currentTeamFeatures?.billing;
+    const allowsAssistant =
+        billing?.effectivePlan === 'starter' ||
+        (billing?.canUseAssistant ??
+            currentTeamFeatures?.plan?.allowsAssistant === true);
 
     const investorOnly =
         currentTeamPermissions?.canViewInvestorPortal === true &&
         currentTeamPermissions.canViewFarmOperations !== true &&
         currentTeamPermissions.canViewFinance !== true &&
         currentTeamPermissions.canViewInvestorAgreements !== true;
+
+    const showBillingNav =
+        Boolean(slug) &&
+        currentTeamPermissions?.canManageSettings === true &&
+        !platformAccess &&
+        !investorOnly;
 
     const homeUrl = investorOnly
         ? routes.myInvestments.index()
@@ -333,6 +350,34 @@ export function AppSidebar() {
                     items={mainNavItems}
                     label={investorOnly ? 'Investments' : 'Platform'}
                 />
+                {showBillingNav && (
+                    <SidebarGroup className="px-2 py-0">
+                        <SidebarMenu>
+                            <SidebarMenuItem>
+                                <SidebarMenuButton
+                                    asChild
+                                    isActive={isCurrentUrl(
+                                        routes.billing.show(slug),
+                                    )}
+                                    tooltip="Plan & Billing"
+                                >
+                                    <Link
+                                        href={routes.billing.show(slug)}
+                                        onClick={() => setOpenMobile(false)}
+                                    >
+                                        <CreditCard />
+                                        <span>Plan &amp; Billing</span>
+                                    </Link>
+                                </SidebarMenuButton>
+                                {billing?.isTrialing && (
+                                    <SidebarMenuBadge className="bg-amber-100 text-amber-950 dark:bg-amber-900/60 dark:text-amber-200">
+                                        {billing.trialDaysRemaining}d
+                                    </SidebarMenuBadge>
+                                )}
+                            </SidebarMenuItem>
+                        </SidebarMenu>
+                    </SidebarGroup>
+                )}
                 {canManagePlatform && (
                     <NavMain items={adminNavItems} label="Administration" />
                 )}

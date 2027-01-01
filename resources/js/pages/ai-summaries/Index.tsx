@@ -8,6 +8,7 @@ import {
 } from '@inertiajs/react';
 import { FileText } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { UpgradePromptCard } from '@/components/billing/UpgradePromptCard';
 import { Heading } from '@/components/common/Heading';
 import { InputError } from '@/components/common/InputError';
 import { SummaryText } from '@/components/common/SummaryText';
@@ -425,16 +426,13 @@ export default function AiSummariesIndex({
                         )}
                 </section>
             ) : canManage && currentTeamSlug ? (
-                <section
-                    data-test="ai-summaries-upgrade-notice"
-                    className="space-y-2 rounded-xl border border-dashed p-5"
-                >
-                    <Heading
-                        variant="small"
-                        title="AI Summaries are available on the Investor / Pilot plan"
-                        description="Upgrade your workspace plan to generate reviewed investor progress updates, weekly summaries, and intake cleanups."
-                    />
-                </section>
+                <UpgradePromptCard
+                    dataTest="ai-summaries-upgrade-notice"
+                    title="AI Summaries are available on the Investor / Pilot plan"
+                    description="Upgrade to Investor / Pilot to generate reviewed investor progress updates, weekly summaries, and intake cleanups."
+                    requiredPlan="investor"
+                    teamSlug={currentTeamSlug}
+                />
             ) : null}
 
             <section className="space-y-4">

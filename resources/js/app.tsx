@@ -1,11 +1,13 @@
 import '../css/app.css';
 import { createInertiaApp, router } from '@inertiajs/react';
 import type { ReactNode } from 'react';
+import { AppErrorBoundary } from '@/components/common/AppErrorBoundary';
 import { Toaster } from '@/components/ui/sonner';
 import { initializeTheme } from '@/hooks/useAppearance';
 import { AppLayout } from '@/layouts/AppLayout';
 import { AuthLayout } from '@/layouts/AuthLayout';
 import { SettingsLayout } from '@/layouts/SettingsLayout';
+import { initializeAnalytics } from '@/lib/analytics';
 import { initializeInstallPrompt } from '@/lib/installApp';
 
 const configuredAppName = import.meta.env.VITE_APP_NAME;
@@ -45,6 +47,8 @@ scheduleIdleWork(() => {
     });
 });
 
+initializeAnalytics(router);
+
 router.on('flash', (event) => {
     const flash = (event as CustomEvent).detail?.flash;
 
@@ -60,9 +64,11 @@ router.on('flash', (event) => {
 void createInertiaApp({
     serverHead: true,
     title: (title) => (title ? `${title} - ${appName}` : appName),
+    withApp: (app) => <AppErrorBoundary>{app}</AppErrorBoundary>,
     layout: (name) => {
         switch (true) {
             case name === 'Welcome':
+            case name === 'Pricing':
             case name === 'Error':
                 return MinimalLayout;
             case name.startsWith('auth/'):

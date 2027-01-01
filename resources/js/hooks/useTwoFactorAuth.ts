@@ -1,4 +1,3 @@
-import { useHttp } from '@inertiajs/react';
 import { useCallback, useState } from 'react';
 
 export type UseTwoFactorAuthReturn = {
@@ -20,8 +19,23 @@ const TWO_FACTOR_QR_CODE_URL = '/user/two-factor-qr-code';
 const TWO_FACTOR_SECRET_KEY_URL = '/user/two-factor-secret-key';
 const TWO_FACTOR_RECOVERY_CODES_URL = '/user/two-factor-recovery-codes';
 
+async function fetchJson<T>(url: string): Promise<T> {
+    const response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: {
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        },
+    });
+
+    if (!response.ok) {
+        throw new Error(`Request failed with status ${response.status}`);
+    }
+
+    return (await response.json()) as T;
+}
+
 export const useTwoFactorAuth = (): UseTwoFactorAuthReturn => {
-    const http = useHttp();
     const [errors, setErrors] = useState<string[]>([]);
     const [manualSetupKey, setManualSetupKey] = useState<string | null>(null);
     const [qrCodeSvg, setQrCodeSvg] = useState<string | null>(null);
@@ -33,32 +47,38 @@ export const useTwoFactorAuth = (): UseTwoFactorAuthReturn => {
 
     const fetchQrCode = useCallback(async (): Promise<void> => {
         try {
-            const { svg } = (await http.get(TWO_FACTOR_QR_CODE_URL)) as {
-                svg: string;
-                url: string;
-            };
+            const data = await fetchJson<{
+                svg?: string;
+                url?: string;
+            }>(TWO_FACTOR_QR_CODE_URL);
 
-            setQrCodeSvg(svg);
+            if (typeof data?.svg !== 'string') {
+                throw new Error('QR code unavailable');
+            }
+
+            setQrCodeSvg(data.svg);
         } catch {
             setErrors((prev) => [...prev, 'Failed to fetch QR code']);
             setQrCodeSvg(null);
         }
-    }, [http]);
+    }, []);
 
     const fetchSetupKey = useCallback(async (): Promise<void> => {
         try {
-            const { secretKey: key } = (await http.get(
-                TWO_FACTOR_SECRET_KEY_URL,
-            )) as {
-                secretKey: string;
-            };
+            const data = await fetchJson<{
+                secretKey?: string;
+            }>(TWO_FACTOR_SECRET_KEY_URL);
 
-            setManualSetupKey(key);
+            if (typeof data?.secretKey !== 'string') {
+                throw new Error('Setup key unavailable');
+            }
+
+            setManualSetupKey(data.secretKey);
         } catch {
             setErrors((prev) => [...prev, 'Failed to fetch a setup key']);
             setManualSetupKey(null);
         }
-    }, [http]);
+    }, []);
 
     const clearSetupData = useCallback((): void => {
         setManualSetupKey(null);
@@ -75,16 +95,22 @@ export const useTwoFactorAuth = (): UseTwoFactorAuthReturn => {
     const fetchRecoveryCodes = useCallback(async (): Promise<void> => {
         try {
             clearErrors();
-            const codes = (await http.get(
+            const codes = await fetchJson<unknown>(
                 TWO_FACTOR_RECOVERY_CODES_URL,
-            )) as string[];
+            );
 
-            setRecoveryCodesList(codes);
+            setRecoveryCodesList(
+                Array.isArray(codes)
+                    ? codes.filter(
+                          (code): code is string => typeof code === 'string',
+                      )
+                    : [],
+            );
         } catch {
             setErrors((prev) => [...prev, 'Failed to fetch recovery codes']);
             setRecoveryCodesList([]);
         }
-    }, [clearErrors, http]);
+    }, [clearErrors]);
 
     const fetchSetupData = useCallback(async (): Promise<void> => {
         try {

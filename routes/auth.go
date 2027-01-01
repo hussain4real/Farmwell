@@ -13,7 +13,7 @@ import (
 // RegisterAuth registers Fortify-compatible session, verification, password reset,
 // TOTP 2FA, WebAuthn passkey, and phone OTP routes.
 func RegisterAuth(route *routing.Router, _ *config.Config) {
-	route.Middleware(auth.RedirectIfAuthenticated{}).Group(func(route *routing.Router) {
+	route.Middleware(appmw.RedirectIfAuthenticated{}).Group(func(route *routing.Router) {
 		route.Get("/login", authhandlers.ShowLogin).Name("login")
 		route.Post("/login", authhandlers.Login).Name("login.store")
 

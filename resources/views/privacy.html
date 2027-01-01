@@ -132,6 +132,37 @@
                 }
             }
         </style>
+        {{if .GAMeasurementID}}
+        <script async src="https://www.googletagmanager.com/gtag/js?id={{.GAMeasurementID}}"></script>
+        <script>
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            window.gtag = gtag;
+            gtag('js', new Date());
+            var safePath = '/';
+            var safeLocation = window.location.origin + '/';
+            var safeReferrer = '';
+            try {
+                var parsedUrl = new URL(window.location.href);
+                var allowedParams = { utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1, utm_id: 1, plan: 1, billing: 1, tab: 1, period: 1, range: 1 };
+                var safeParams = new URLSearchParams();
+                parsedUrl.searchParams.forEach(function(value, key) {
+                    if (allowedParams[key]) safeParams.append(key, value);
+                });
+                var safeQuery = safeParams.toString();
+                safePath = safeQuery ? (parsedUrl.pathname || '/') + '?' + safeQuery : (parsedUrl.pathname || '/');
+                safeLocation = parsedUrl.origin + safePath;
+                if (document.referrer) {
+                    var parsedReferrer = new URL(document.referrer);
+                    if (parsedReferrer.protocol === 'http:' || parsedReferrer.protocol === 'https:') {
+                        safeReferrer = parsedReferrer.origin + '/';
+                    }
+                }
+            } catch (e) {}
+            gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer });
+            gtag('config', '{{.GAMeasurementID}}');
+        </script>
+        {{end}}
     </head>
     <body>
         <header>
@@ -147,7 +178,7 @@
         <main>
             <div class="container">
                 <article>
-                    <span class="badge">Effective Date: December 3, 2026</span>
+                    <span class="badge">Effective Date: December 27, 2026</span>
 
                     <h2>1. Overview</h2>
                     <p>
@@ -197,8 +228,9 @@
                             web drawer or WhatsApp.
                         </li>
                         <li>
-                            Verify accounts, authenticate logins, verify webhook
-                            signatures, and prevent duplicate or abusive requests.
+                            Verify accounts, authenticate logins, process
+                            subscription billing, verify webhook signatures, and
+                            prevent duplicate or abusive requests.
                         </li>
                     </ul>
 
@@ -213,6 +245,14 @@
                             <strong>Meta Platforms (WhatsApp Business Cloud API):</strong>
                             Delivers inbound and outbound WhatsApp messages for users
                             who connect WhatsApp Assistant.
+                        </li>
+                        <li>
+                            <strong>Paystack:</strong> Processes subscription
+                            checkouts, recurring billing, payment verification, and
+                            subscription management links for paid Farmwell plans.
+                            Payment card and bank details are entered directly with
+                            Paystack; Farmwell stores only billing status, customer
+                            and subscription identifiers, and transaction references.
                         </li>
                         <li>
                             <strong>Cloudflare:</strong> Application edge hosting and
@@ -260,7 +300,8 @@
 
                     <footer>
                         Contribution Tracker Technologies &middot;
-                        <a href="/">farmwell.app</a>
+                        <a href="/">farmwell.app</a> &middot;
+                        <a href="/terms">Terms of Service</a>
                     </footer>
                 </article>
             </div>

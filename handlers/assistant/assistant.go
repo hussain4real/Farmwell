@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	permission "github.com/spatie/laravel-permission-go"
 	"go.laravel.com/ai"
@@ -24,6 +25,7 @@ import (
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
+	"app/actions/teams"
 	"app/agents"
 	"app/classifiers"
 	"app/middleware"
@@ -37,7 +39,7 @@ func Index(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -54,7 +56,7 @@ func Index(r *web.Request) *web.Response {
 	}
 
 	owner := OwnerForMembership(membership)
-	conversations, err := ai.Conversations().ListFor(r, owner, 15)
+	conversations, hasMoreConversations, err := listConversationsPage(r, owner, 0, DefaultConversationsPerPage, "")
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -87,12 +89,8 @@ func Index(r *web.Request) *web.Response {
 			return web.Fail(err)
 		}
 
-		var latestInputForm map[string]any
-		var latestMeta map[string]any
-		var latestRole string
-
+		resultsByCall := map[string]ai.ToolResult{}
 		for _, msg := range records {
-			resultsByCall := map[string]ai.ToolResult{}
 			if msg.ToolResults != nil && strings.TrimSpace(*msg.ToolResults) != "" {
 				var results []ai.ToolResult
 				if json.Unmarshal([]byte(*msg.ToolResults), &results) == nil {
@@ -101,8 +99,24 @@ func Index(r *web.Request) *web.Response {
 					}
 				}
 			}
+		}
 
-			var inputForm map[string]any
+		var latestInputForm any
+		var latestMeta map[string]any
+		var latestRole string
+		var sawToolSincePrevAssistant bool
+
+		for _, msg := range records {
+			if msg.Role == ai.RoleTool {
+				sawToolSincePrevAssistant = true
+				continue
+			}
+
+			hasEmbeddedResults := msg.ToolResults != nil &&
+				strings.TrimSpace(*msg.ToolResults) != "" &&
+				strings.TrimSpace(*msg.ToolResults) != "[]"
+
+			var inputForm any
 			visibleCalls := []map[string]any{}
 			if msg.ToolCalls != nil && strings.TrimSpace(*msg.ToolCalls) != "" {
 				var calls []ai.ToolCall
@@ -138,6 +152,13 @@ func Index(r *web.Request) *web.Response {
 				}
 			}
 
+			attachments := presentAttachments(team.Slug, team.ID, msg.ID, msg.Attachments)
+			if msg.Role == ai.RoleAssistant {
+				if strings.TrimSpace(msg.Content) == "" && len(visibleCalls) == 0 && inputForm == nil && len(attachments) == 0 {
+					continue
+				}
+			}
+
 			meta := decodeMeta(msg.Meta)
 			var reaction *string
 			if msg.Role == ai.RoleUser {
@@ -146,19 +167,63 @@ func Index(r *web.Request) *web.Response {
 				}
 			}
 
+			var createdAt *string
+			if !msg.CreatedAt.IsZero() {
+				ts := msg.CreatedAt.UTC().Format(time.RFC3339)
+				createdAt = &ts
+			}
+
+			if msg.Role == ai.RoleAssistant && !hasEmbeddedResults && len(messagesPayload) > 0 && messagesPayload[len(messagesPayload)-1]["role"] == string(ai.RoleAssistant) {
+				prev := messagesPayload[len(messagesPayload)-1]
+				prevContent, _ := prev["content"].(string)
+				if sawToolSincePrevAssistant || strings.TrimSpace(prevContent) == "" {
+					prev["id"] = msg.ID
+					if strings.TrimSpace(msg.Content) != "" {
+						if strings.TrimSpace(prevContent) != "" {
+							prev["content"] = prevContent + "\n\n" + msg.Content
+						} else {
+							prev["content"] = msg.Content
+						}
+					}
+					if prevCalls, ok := prev["tool_calls"].([]map[string]any); ok {
+						prev["tool_calls"] = append(prevCalls, visibleCalls...)
+					} else {
+						prev["tool_calls"] = visibleCalls
+					}
+					if prevAtts, ok := prev["attachments"].([]map[string]any); ok {
+						prev["attachments"] = append(prevAtts, attachments...)
+					} else {
+						prev["attachments"] = attachments
+					}
+					if inputForm != nil {
+						prev["input_form"] = inputForm
+					}
+					if createdAt != nil {
+						prev["created_at"] = createdAt
+					}
+					latestInputForm = prev["input_form"]
+					latestMeta = meta
+					latestRole = string(ai.RoleAssistant)
+					sawToolSincePrevAssistant = false
+					continue
+				}
+			}
+
 			messagesPayload = append(messagesPayload, map[string]any{
 				"id":          msg.ID,
 				"role":        string(msg.Role),
 				"content":     msg.Content,
-				"attachments": presentAttachments(team.Slug, team.ID, msg.ID, msg.Attachments),
+				"attachments": attachments,
 				"tool_calls":  visibleCalls,
 				"input_form":  inputForm,
 				"reaction":    reaction,
+				"created_at":  createdAt,
 			})
 
 			latestInputForm = inputForm
 			latestMeta = meta
 			latestRole = string(msg.Role)
+			sawToolSincePrevAssistant = false
 		}
 
 		rawPending, err := PendingApprovalsFor(r, activeID, owner)
@@ -180,19 +245,7 @@ func Index(r *web.Request) *web.Response {
 		}
 	}
 
-	convsPayload := make([]map[string]any, 0, len(conversations))
-	for _, conv := range conversations {
-		var updatedAt *string
-		if !conv.UpdatedAt.IsZero() {
-			ts := conv.UpdatedAt.UTC().Format(time.RFC3339)
-			updatedAt = &ts
-		}
-		convsPayload = append(convsPayload, map[string]any{
-			"id":         string(conv.ID),
-			"title":      conv.Title,
-			"updated_at": updatedAt,
-		})
-	}
+	convsPayload := presentConversations(conversations)
 
 	var activeOut any
 	if activeID != "" {
@@ -201,6 +254,7 @@ func Index(r *web.Request) *web.Response {
 
 	return web.JSON(map[string]any{
 		"conversations":        convsPayload,
+		"hasMoreConversations": hasMoreConversations,
 		"activeConversationId": activeOut,
 		"messages":             messagesPayload,
 		"pendingApprovals":     pendingApprovals,
@@ -208,6 +262,155 @@ func Index(r *web.Request) *web.Response {
 		"starterPrompts":       starterPromptsFor(r, team, user),
 		"availableWorkspaces":  AvailableWorkspacesFor(r, user),
 	})
+}
+
+// Conversations serves GET /{current_team}/assistant/conversations for paginated sidebar history and search.
+func Conversations(r *web.Request) *web.Response {
+	user, team, errResp := resolveTeamContext(r)
+	if errResp != nil {
+		return errResp
+	}
+	membership, errResp := teamMembershipFor(r, user, team)
+	if errResp != nil {
+		return errResp
+	}
+
+	type conversationsFilter struct {
+		Offset int    `json:"offset"`
+		Limit  int    `json:"limit"`
+		Query  string `json:"q"`
+	}
+
+	filters := conversationsFilter{Limit: DefaultConversationsPerPage}
+	if err := r.QueryInto(&filters); err != nil {
+		return web.Fail(err)
+	}
+
+	owner := OwnerForMembership(membership)
+	conversations, hasMore, err := listConversationsPage(r, owner, filters.Offset, filters.Limit, filters.Query)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(map[string]any{
+		"conversations": presentConversations(conversations),
+		"hasMore":       hasMore,
+	})
+}
+
+// Update serves PATCH /{current_team}/assistant/conversations/{conversation} to rename a conversation.
+func Update(r *web.Request) *web.Response {
+	user, team, errResp := resolveTeamContext(r)
+	if errResp != nil {
+		return errResp
+	}
+	membership, errResp := teamMembershipFor(r, user, team)
+	if errResp != nil {
+		return errResp
+	}
+
+	conversationID := strings.TrimSpace(r.PathValue("conversation"))
+	if conversationID == "" {
+		return web.Abort(http.StatusNotFound)
+	}
+
+	owner := OwnerForMembership(membership)
+	conv, err := verifyConversationOwnership(r, conversationID, owner)
+	if err != nil {
+		if isNotFound(err) {
+			return web.Abort(http.StatusNotFound)
+		}
+		return web.Fail(err)
+	}
+
+	var body struct {
+		Title string `json:"title"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		return web.Invalid("title", "The title field is required.")
+	}
+
+	title := strings.TrimSpace(whitespaceCollapsePattern.ReplaceAllString(body.Title, " "))
+	if title == "" {
+		return web.Invalid("title", "The title field is required.")
+	}
+	if utf8.RuneCountInString(title) > MaxConversationTitleLength {
+		return web.Invalid("title", fmt.Sprintf("The title must not be greater than %d characters.", MaxConversationTitleLength))
+	}
+
+	if title != conv.Title {
+		affected, err := db.Table("agent_conversations").
+			WhereEq("id", string(conv.ID)).
+			WhereEq("user_id", owner.UserID).
+			Update(r, db.Values{"title": title})
+		if err != nil {
+			return web.Fail(err)
+		}
+		if affected == 0 {
+			return web.Abort(http.StatusNotFound)
+		}
+		conv.Title = title
+	}
+
+	return web.JSON(map[string]any{
+		"conversation": presentConversation(conv),
+	})
+}
+
+func listConversationsPage(ctx context.Context, owner ai.Owner, offset, limit int, search string) ([]ai.Conversation, bool, error) {
+	if limit <= 0 {
+		limit = DefaultConversationsPerPage
+	} else if limit > MaxConversationsPerPage {
+		limit = MaxConversationsPerPage
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	q := db.Table("agent_conversations").
+		WhereEq("user_id", owner.UserID)
+
+	if trimmed := limitRunes(strings.TrimSpace(search), 200); trimmed != "" {
+		q = q.WhereContains("title", trimmed)
+	}
+
+	rows, err := q.
+		OrderByDesc("updated_at").
+		OrderByDesc("id").
+		Limit(limit + 1).
+		Offset(offset).
+		Get[ai.Conversation](ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	return rows, hasMore, nil
+}
+
+func presentConversation(conv ai.Conversation) map[string]any {
+	var updatedAt *string
+	if !conv.UpdatedAt.IsZero() {
+		ts := conv.UpdatedAt.UTC().Format(time.RFC3339)
+		updatedAt = &ts
+	}
+	return map[string]any{
+		"id":         string(conv.ID),
+		"title":      conv.Title,
+		"updated_at": updatedAt,
+	}
+}
+
+func presentConversations(conversations []ai.Conversation) []map[string]any {
+	out := make([]map[string]any, 0, len(conversations))
+	for _, conv := range conversations {
+		out = append(out, presentConversation(conv))
+	}
+	return out
 }
 
 // Send serves POST /{current_team}/assistant/messages and streams SSE events.
@@ -386,6 +589,7 @@ func Send(r *web.Request) *web.Response {
 	}
 
 	pending := def.Prompt(messageText).
+		Provider(AssistantProvider(turnCtx)).
 		Model(selectedModel).
 		Conversation(ai.ConversationID(conversationID), owner)
 	if len(attachments) > 0 {
@@ -401,7 +605,7 @@ func Attachment(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -475,7 +679,7 @@ func Suggestions(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -510,9 +714,24 @@ func Suggestions(r *web.Request) *web.Response {
 		return web.JSON(map[string]any{"suggestions": []string{}})
 	}
 
-	latest := recent[0]
-	if latest.Role != ai.RoleAssistant || strings.TrimSpace(latest.Content) == "" || hasActiveInputForm(latest.ToolResults) {
+	latestIdx := -1
+	for i := range recent {
+		if recent[i].Role != ai.RoleTool {
+			latestIdx = i
+			break
+		}
+	}
+	if latestIdx == -1 {
 		return web.JSON(map[string]any{"suggestions": []string{}})
+	}
+	latest := recent[latestIdx]
+	if latest.Role != ai.RoleAssistant || strings.TrimSpace(latest.Content) == "" {
+		return web.JSON(map[string]any{"suggestions": []string{}})
+	}
+	for i := 0; i < len(recent) && recent[i].Role != ai.RoleUser; i++ {
+		if hasActiveInputForm(recent[i].ToolResults) {
+			return web.JSON(map[string]any{"suggestions": []string{}})
+		}
 	}
 
 	meta := decodeMeta(latest.Meta)
@@ -523,12 +742,25 @@ func Suggestions(r *web.Request) *web.Response {
 				items = append(items, s)
 			}
 		}
-		return web.JSON(map[string]any{"suggestions": normalizeSuggestions(items)})
+		if normalized := normalizeSuggestions(items); len(normalized) > 0 {
+			return web.JSON(map[string]any{"suggestions": normalized})
+		}
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		return web.JSON(map[string]any{"suggestions": []string{}})
 	}
 
 	var lines []string
 	for i := len(recent) - 1; i >= 0; i-- {
 		item := recent[i]
+		if item.Role == ai.RoleTool || strings.TrimSpace(item.Content) == "" {
+			continue
+		}
 		roleLabel := "Assistant"
 		if item.Role == ai.RoleUser {
 			roleLabel = "User"
@@ -558,14 +790,16 @@ func Suggestions(r *web.Request) *web.Response {
 	}
 
 	suggestions := normalizeSuggestions(res.Output.Suggestions)
-	meta["suggestions"] = suggestions
-	if encoded, err := json.Marshal(meta); err == nil {
-		_, _ = db.Table("agent_conversation_messages").
-			WhereEq("id", latest.ID).
-			Update(r, db.Values{
-				"meta":       string(encoded),
-				"updated_at": date.Now(r).UTC(),
-			})
+	if len(suggestions) > 0 {
+		meta["suggestions"] = suggestions
+		if encoded, err := json.Marshal(meta); err == nil {
+			_, _ = db.Table("agent_conversation_messages").
+				WhereEq("id", latest.ID).
+				Update(r, db.Values{
+					"meta":       string(encoded),
+					"updated_at": date.Now(r).UTC(),
+				})
+		}
 	}
 
 	return web.JSON(map[string]any{"suggestions": suggestions})
@@ -577,7 +811,7 @@ func ResolveApprovals(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -589,6 +823,20 @@ func ResolveApprovals(r *web.Request) *web.Response {
 			return web.Abort(http.StatusNotFound)
 		}
 		return web.Fail(err)
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		pending, err := PendingApprovalsFor(r, conversationID, owner)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if len(pending) == 0 {
+			return web.Abort(http.StatusForbidden)
+		}
 	}
 
 	var body struct {
@@ -644,6 +892,7 @@ func ResolveApprovals(r *web.Request) *web.Response {
 	}
 
 	stream := def.Resume(ai.ConversationID(conversationID), decisions, owner).
+		Provider(AssistantProvider(turnCtx)).
 		Model(AssistantModel(turnCtx)).
 		Stream(turnCtx)
 
@@ -656,7 +905,7 @@ func Destroy(r *web.Request) *web.Response {
 	if errResp != nil {
 		return errResp
 	}
-	membership, errResp := membershipFor(r, user, team)
+	membership, errResp := teamMembershipFor(r, user, team)
 	if errResp != nil {
 		return errResp
 	}
@@ -740,7 +989,12 @@ func streamAgent(
 			}
 
 			hasVisibleOutput := false
+			conversationEmitted := false
+			reactionPersisted := false
 			var convID ai.ConversationID
+			var finishReason string
+			var lastModel string
+			var stepCount int
 
 			for ev, err := range stream.Events() {
 				if err != nil {
@@ -772,6 +1026,21 @@ func streamAgent(
 
 				if ev.ConversationID != "" {
 					convID = ev.ConversationID
+					if !conversationEmitted {
+						if userReaction != nil && *userReaction != "" && !reactionPersisted {
+							persistUserReaction(ctx, string(convID), *userReaction)
+							reactionPersisted = true
+						}
+						if err := emit(map[string]any{
+							"type":            "conversation",
+							"conversation_id": string(convID),
+							"team_slug":       team.Slug,
+							"team_name":       team.Name,
+						}); err != nil {
+							return err
+						}
+						conversationEmitted = true
+					}
 				}
 
 				switch ev.Kind {
@@ -828,14 +1097,42 @@ func streamAgent(
 						"approvals": PresentPendingApprovals(ctx, team, user, ev.PendingApprovals),
 					})
 
+				case ai.StreamEventStepFinish:
+					stepCount++
+					if ev.Step != nil {
+						finishReason = string(ev.Step.FinishReason)
+						if ev.Step.Model != "" {
+							lastModel = ev.Step.Model
+						}
+					}
+
 				case ai.StreamEventFinish:
-					if ev.Response != nil && ev.Response.ConversationID != "" {
-						convID = ev.Response.ConversationID
+					if ev.Response != nil {
+						if ev.Response.ConversationID != "" {
+							convID = ev.Response.ConversationID
+						}
+						if ev.Response.Model != "" {
+							lastModel = ev.Response.Model
+						}
+						if ev.Response.FinishReason != "" {
+							finishReason = string(ev.Response.FinishReason)
+						}
+						if len(ev.Response.Steps) > stepCount {
+							stepCount = len(ev.Response.Steps)
+						}
 					}
 				}
 			}
 
 			if !hasVisibleOutput {
+				slog.WarnContext(ctx, "assistant stream completed without visible output",
+					"conversation_id", string(convID),
+					"team_id", team.ID,
+					"user_id", user.ID,
+					"finish_reason", finishReason,
+					"steps", stepCount,
+					"model", lastModel,
+				)
 				_ = emit(map[string]any{
 					"type":    "error",
 					"message": "The assistant did not return a response. Please try again.",
@@ -843,15 +1140,17 @@ func streamAgent(
 			}
 
 			if convID != "" {
-				if userReaction != nil && *userReaction != "" {
+				if userReaction != nil && *userReaction != "" && !reactionPersisted {
 					persistUserReaction(ctx, string(convID), *userReaction)
 				}
-				_ = emit(map[string]any{
-					"type":            "conversation",
-					"conversation_id": string(convID),
-					"team_slug":       team.Slug,
-					"team_name":       team.Name,
-				})
+				if !conversationEmitted {
+					_ = emit(map[string]any{
+						"type":            "conversation",
+						"conversation_id": string(convID),
+						"team_slug":       team.Slug,
+						"team_name":       team.Name,
+					})
+				}
 			}
 
 			return send(web.Event{OmitName: true, Data: "[DONE]"})

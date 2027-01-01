@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"go.laravel.com/date"
 	"go.laravel.com/model"
 
+	aiactions "app/actions/ai"
 	"app/actions/finance"
 	"app/actions/teams"
 	"app/agents/tools"
@@ -18,6 +20,7 @@ import (
 	"app/enums"
 	"app/models"
 	"app/policies"
+	"app/services"
 )
 
 // FarmwellAssistantName is the registered agent name for the main Farmwell copilot.
@@ -84,20 +87,55 @@ func FarmwellAssistant(
 		}
 	}
 
+	reasoning := ai.ReasoningMedium
+	if opts.Routing != nil && opts.Routing.Tier == "fast" {
+		reasoning = ai.ReasoningLow
+	}
+
 	def := ai.Agent(FarmwellAssistantName).
 		Instructions(instructions).
 		Tools(resolvedTools...).
 		MaxSteps(6).
 		Timeout(45 * time.Second).
+		Reasoning(reasoning).
 		CacheInstructions(true).
 		CacheToolDefinitions(true).
-		RepairUnknownTools(true)
+		RepairUnknownTools(true).
+		RepairToolCall(repairAssistantToolCall)
+
+	if p := strings.TrimSpace(aiactions.ResolveAIConfig(ctx).DefaultProvider); p != "" {
+		def = def.Provider(ai.Provider(p))
+	}
 
 	if opts.Routing != nil && opts.Routing.Model != nil && strings.TrimSpace(*opts.Routing.Model) != "" {
 		def = def.Model(ai.ModelID(strings.TrimSpace(*opts.Routing.Model)))
 	}
 
 	return def, nil
+}
+
+func repairAssistantToolCall(ctx context.Context, rc ai.ToolRepairContext) (*ai.ToolCall, error) {
+	for _, spec := range rc.AvailableTools {
+		if spec.Name != rc.Call.Name {
+			continue
+		}
+		if cleaned, changed := services.SanitizeOptionalNullJSON(rc.Call.Arguments, spec.Schema); changed {
+			return &ai.ToolCall{
+				ID:        rc.Call.ID,
+				Name:      rc.Call.Name,
+				Arguments: cleaned,
+			}, nil
+		}
+		break
+	}
+
+	slog.WarnContext(ctx, "assistant tool call validation failed",
+		"agent", FarmwellAssistantName,
+		"tool", rc.Call.Name,
+		"step", rc.StepNumber,
+		"error", rc.Err,
+	)
+	return nil, nil
 }
 
 // WithFarmwellAssistantContext attaches usage attribution metadata for FarmwellAssistant runs.

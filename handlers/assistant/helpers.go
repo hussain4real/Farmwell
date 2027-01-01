@@ -22,13 +22,13 @@ import (
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
 
+	aiactions "app/actions/ai"
 	"app/actions/teams"
 	"app/agents/tools"
 	"app/enums"
 	"app/middleware"
 	"app/models"
 	"app/policies"
-	"app/services"
 )
 
 const (
@@ -43,6 +43,15 @@ const (
 
 	// MaxMessageLength caps prompt message length matching SendAssistantMessageRequest.
 	MaxMessageLength = 2000
+
+	// DefaultConversationsPerPage is the default page size for assistant conversation history.
+	DefaultConversationsPerPage = 20
+
+	// MaxConversationsPerPage caps client-requested conversation page sizes.
+	MaxConversationsPerPage = 50
+
+	// MaxConversationTitleLength caps custom conversation titles in runes.
+	MaxConversationTitleLength = 120
 )
 
 var (
@@ -77,12 +86,18 @@ func OwnerForMembership(membership models.Membership) ai.Owner {
 	return tools.ConversationOwnerForMembership(membership.ID)
 }
 
+// AssistantProvider returns the configured default AI provider target, or zero when unset.
+func AssistantProvider(ctx context.Context) ai.ProviderTarget {
+	if p := strings.TrimSpace(aiactions.ResolveAIConfig(ctx).DefaultProvider); p != "" {
+		return ai.Provider(p)
+	}
+	return ai.ProviderTarget{}
+}
+
 // AssistantModel returns the configured primary assistant model ID or ai.Balanced.
 func AssistantModel(ctx context.Context) ai.Model {
-	if svc := services.From(ctx); svc != nil {
-		if m := strings.TrimSpace(svc.AIConfig.AssistantModel); m != "" {
-			return ai.ModelID(m)
-		}
+	if m := strings.TrimSpace(aiactions.ResolveAIConfig(ctx).AssistantModel); m != "" {
+		return ai.ModelID(m)
 	}
 	return ai.Balanced
 }
@@ -107,16 +122,8 @@ func resolveTeamContext(r *web.Request) (*models.User, *models.Team, *web.Respon
 	return user, team, nil
 }
 
-func membershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
+func teamMembershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
 	if middleware.PlatformAccessTeam(r) != nil {
-		return models.Membership{}, web.Abort(http.StatusForbidden)
-	}
-
-	plan, err := teams.ResolveWorkspacePlan(r, team)
-	if err != nil {
-		return models.Membership{}, web.Fail(err)
-	}
-	if !plan.AllowsAssistant() {
 		return models.Membership{}, web.Abort(http.StatusForbidden)
 	}
 
@@ -132,6 +139,29 @@ func membershipFor(r *web.Request, user *models.User, team *models.Team) (models
 	}
 
 	return membership, nil
+}
+
+func membershipFor(r *web.Request, user *models.User, team *models.Team) (models.Membership, *web.Response) {
+	if middleware.PlatformAccessTeam(r) != nil {
+		return models.Membership{}, web.Abort(http.StatusForbidden)
+	}
+
+	ent, err := teams.ResolveWorkspaceEntitlement(r, team)
+	if err != nil {
+		return models.Membership{}, web.Fail(err)
+	}
+	if !ent.CanUseAssistant {
+		if r.ExpectsJSON() {
+			res := web.JSON(map[string]any{
+				"message": "You have reached your monthly Starter AI prompt limit. Upgrade in Billing for unlimited AI assistance.",
+			})
+			res.Status = http.StatusForbidden
+			return models.Membership{}, res
+		}
+		return models.Membership{}, web.Abort(http.StatusForbidden)
+	}
+
+	return teamMembershipFor(r, user, team)
 }
 
 func verifyConversationOwnership(ctx context.Context, conversationID string, owner ai.Owner) (ai.Conversation, error) {

@@ -16,6 +16,7 @@ func RegisterAI(route *routing.Router, _ *config.Config) {
 	aiAssistant := middleware.ThrottlePerMinute(20).WithBucket("ai-assistant")
 	aiGeneration := middleware.ThrottlePerMinute(10).WithBucket("ai-generation")
 	attachmentThrottle := middleware.ThrottlePerMinute(120).WithBucket("assistant-attachments")
+	conversationsThrottle := middleware.ThrottlePerMinute(60).WithBucket("assistant-conversations")
 
 	route.Prefix(appmiddleware.TeamRoutePrefix).
 		Middleware(
@@ -28,6 +29,14 @@ func RegisterAI(route *routing.Router, _ *config.Config) {
 				Where("index", routing.Number).
 				Middleware(attachmentThrottle).
 				Name("assistant.attachments.show")
+
+			route.Prefix("/assistant/conversations").
+				Name("assistant.conversations.").
+				Middleware(conversationsThrottle).
+				Group(func(route *routing.Router) {
+					route.Get("/", assistant.Conversations).Name("index")
+					route.Patch("/{conversation}", assistant.Update).Name("update")
+				})
 
 			route.Prefix("/assistant").
 				Name("assistant.").

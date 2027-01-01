@@ -18,6 +18,7 @@ declare module '@inertiajs/core' {
     export interface InertiaConfig {
         sharedPageProps: {
             name: string;
+            gaMeasurementId?: string;
             status?: string | null;
             auth: Auth;
             sidebarOpen: boolean;

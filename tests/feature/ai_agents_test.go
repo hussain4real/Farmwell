@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +32,7 @@ import (
 	"app/actions/media"
 	"app/agents"
 	"app/agents/tools"
+	"app/bootstrap"
 	"app/classifiers"
 	"app/database/factories"
 	"app/enums"
@@ -697,4 +702,335 @@ func TestAiHooksDispatchWhenEnabledAndSkipWhenDisabled(t *testing.T) {
 	}
 	_ = health.OnHealthEventCreated(disabledClient.Context(), 99)
 	disabledQueue.AssertNothingPushed()
+}
+
+func TestRouteAssistantTurnUsesPlainBooleanAndAssistantReasoningLevels(t *testing.T) {
+	client := tests.New(t, laraveltest.FakeDisk("farmwell_private"))
+	ctx := client.Context()
+	owner := client.Create(factories.User)
+	team := client.Create(factories.Team)
+	aiAgentsSeedMember(t, client, team, owner, enums.TeamRoleOwner)
+
+	clsFake := aitest.FakeClassification(client).PreventStray()
+	clsFake.Respond(
+		aitest.NewClassificationReply().
+			Choice("primary_domain", "general", 0.90).
+			Boolean("is_write_request", 0.05).
+			Choice("complexity", "simple", 0.92).
+			Boolean("is_prompt_injection", 0.01).
+			Boolean("is_out_of_scope", 0.01).
+			Choice("reaction", "wave", 0.85),
+	)
+
+	decision := classifiers.RouteAssistantTurn(ctx, team, owner, "Hi", "web", false)
+	if decision.Tier != "fast" {
+		t.Fatalf("expected fast tier, got %q", decision.Tier)
+	}
+	recordedCls := clsFake.Recorded()
+	if len(recordedCls) != 1 {
+		t.Fatalf("expected 1 recorded classification, got %d", len(recordedCls))
+	}
+	var foundWriteQuestion bool
+	for _, q := range recordedCls[0].Questions {
+		if q.Key == "is_write_request" {
+			foundWriteQuestion = true
+			if q.Kind != ai.QuestionBoolean {
+				t.Fatalf("expected is_write_request kind boolean, got %v", q.Kind)
+			}
+			if q.TrueDescription != "" || q.FalseDescription != "" {
+				t.Fatalf("expected plain boolean without criteria descriptions, got true=%q false=%q", q.TrueDescription, q.FalseDescription)
+			}
+		}
+	}
+	if !foundWriteQuestion {
+		t.Fatalf("expected is_write_request question in recorded classification: %#v", recordedCls[0].Questions)
+	}
+
+	aiFake := aitest.New(client).PreventStrayPrompts()
+
+	fastRouting := classifiers.AssistantRoutingDecision{Tier: "fast"}
+	fastDef, err := agents.FarmwellAssistant(ctx, team, owner, agents.FarmwellAssistantOptions{
+		Channel: "web",
+		Routing: &fastRouting,
+	})
+	if err != nil {
+		t.Fatalf("FarmwellAssistant fast: %v", err)
+	}
+	aitest.ForAgent(aiFake, fastDef, aitest.Text("Hi!"))
+	if _, err := fastDef.Prompt("Hi").Run(ctx); err != nil {
+		t.Fatalf("fast run: %v", err)
+	}
+
+	flagshipRouting := classifiers.AssistantRoutingDecision{Tier: "flagship"}
+	flagshipDef, err := agents.FarmwellAssistant(ctx, team, owner, agents.FarmwellAssistantOptions{
+		Channel: "web",
+		Routing: &flagshipRouting,
+	})
+	if err != nil {
+		t.Fatalf("FarmwellAssistant flagship: %v", err)
+	}
+	aitest.ForAgent(aiFake, flagshipDef, aitest.Text("Detailed answer."))
+	if _, err := flagshipDef.Prompt("Reconcile expenses").Run(ctx); err != nil {
+		t.Fatalf("flagship run: %v", err)
+	}
+
+	reqs := aiFake.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 AI requests, got %d", len(reqs))
+	}
+	if reqs[0].Request.Reasoning != ai.ReasoningLow {
+		t.Fatalf("expected fast tier reasoning=low, got %q", reqs[0].Request.Reasoning)
+	}
+	if reqs[1].Request.Reasoning != ai.ReasoningMedium {
+		t.Fatalf("expected flagship tier reasoning=medium, got %q", reqs[1].Request.Reasoning)
+	}
+}
+
+func TestFarmwellAssistantInvestorPendingApprovalsStrictNullArgs(t *testing.T) {
+	seedInvestorFixture := func(t *testing.T, client *laraveltest.Client) (models.Team, models.User, models.InvestorAgreement, models.ApprovalRequest) {
+		t.Helper()
+		investor := client.Create(factories.User)
+		owner := client.Create(factories.User)
+		team := client.Create(factories.Team)
+		aiAgentsSeedMember(t, client, team, owner, enums.TeamRoleOwner)
+		aiAgentsSeedMember(t, client, team, investor, enums.TeamRoleInvestor)
+		farm := client.Create(factories.Farm.For(team))
+		agreement := client.Create(factories.InvestorAgreement.For(team).For(farm).For(investor, "investor").For(owner, "created_by"))
+		req := client.Create(factories.ApprovalRequest.For(team).For(agreement))
+		return team, investor, agreement, req
+	}
+
+	decodeToolOutput := func(raw []byte) string {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return string(raw)
+	}
+
+	t.Run("RepairToolCall strips optional nulls for ListPendingApprovalsTool and QueryWorkspaceTool", func(t *testing.T) {
+		client := tests.New(t, laraveltest.FakeDisk("farmwell_private"))
+		ctx := client.Context()
+		team, investor, agreement, approvalReq := seedInvestorFixture(t, client)
+
+		fake := aitest.New(client).PreventStrayPrompts()
+		routing := classifiers.AssistantRoutingDecision{
+			Tier:     "fast",
+			Domains:  []string{"approvals"},
+			ReadOnly: true,
+		}
+		def, err := agents.FarmwellAssistant(ctx, team, investor, agents.FarmwellAssistantOptions{
+			Channel: "whatsapp",
+			Routing: &routing,
+		})
+		if err != nil {
+			t.Fatalf("FarmwellAssistant: %v", err)
+		}
+
+		aitest.ForAgent(fake, def,
+			aitest.Reply{}.
+				CallWithID("c1", "ListPendingApprovalsTool", `{"agreement_id":null,"approval_request_id":null}`).
+				CallWithID("c2", "QueryWorkspaceTool", `{"resource":"investor_portal","section":"agreements","farm_id":null,"production_cycle_id":null,"budget_id":null,"investor_agreement_id":null,"task":null,"filter":null,"search":null,"page":null,"limit":null}`),
+			aitest.Text("You have 1 pending approval request."),
+		)
+
+		res, err := def.Prompt("Pending approvals").Run(ctx)
+		if err != nil {
+			t.Fatalf("FarmwellAssistant.Run failed: %v", err)
+		}
+		if len(res.Steps) != 2 {
+			t.Fatalf("expected 2 steps, got %d", len(res.Steps))
+		}
+		if len(res.ToolResults) != 2 {
+			t.Fatalf("expected 2 tool results, got %d", len(res.ToolResults))
+		}
+
+		var foundList, foundQuery bool
+		for _, tr := range res.ToolResults {
+			if tr.IsError {
+				t.Fatalf("tool %s returned error: %s", tr.Name, string(tr.Output))
+			}
+			out := decodeToolOutput(tr.Output)
+			if strings.Contains(out, `"error"`) {
+				t.Fatalf("tool %s returned error payload: %s", tr.Name, out)
+			}
+			switch tr.Name {
+			case "ListPendingApprovalsTool":
+				foundList = true
+				wantID := fmt.Sprintf(`"id":%d`, approvalReq.ID)
+				if !strings.Contains(out, wantID) {
+					t.Fatalf("expected %s in ListPendingApprovalsTool output, got %s", wantID, out)
+				}
+			case "QueryWorkspaceTool":
+				foundQuery = true
+				if !strings.Contains(out, agreement.Title) {
+					t.Fatalf("expected agreement title %q in QueryWorkspaceTool output, got %s", agreement.Title, out)
+				}
+			}
+		}
+		if !foundList || !foundQuery {
+			t.Fatalf("expected both tool results, got %#v", res.ToolResults)
+		}
+	})
+
+	t.Run("required null argument still fails validation", func(t *testing.T) {
+		client := tests.New(t, laraveltest.FakeDisk("farmwell_private"))
+		ctx := client.Context()
+		team, investor, _, _ := seedInvestorFixture(t, client)
+
+		fake := aitest.New(client).PreventStrayPrompts()
+		routing := classifiers.AssistantRoutingDecision{
+			Tier:     "fast",
+			Domains:  []string{"approvals"},
+			ReadOnly: true,
+		}
+		def, err := agents.FarmwellAssistant(ctx, team, investor, agents.FarmwellAssistantOptions{
+			Channel: "whatsapp",
+			Routing: &routing,
+		})
+		if err != nil {
+			t.Fatalf("FarmwellAssistant: %v", err)
+		}
+
+		aitest.ForAgent(fake, def,
+			aitest.Reply{}.CallWithID("c1", "QueryWorkspaceTool", `{"resource":null}`),
+			aitest.Text("Could not validate request."),
+		)
+
+		res, err := def.Prompt("Check approvals").Run(ctx)
+		if err != nil {
+			t.Fatalf("FarmwellAssistant.Run failed: %v", err)
+		}
+		if len(res.ToolResults) != 1 || !res.ToolResults[0].IsError {
+			t.Fatalf("expected 1 validation error tool result, got %#v", res.ToolResults)
+		}
+		if !strings.Contains(string(res.ToolResults[0].Output), "expected non-null value") {
+			t.Fatalf("expected 'expected non-null value' error, got %s", string(res.ToolResults[0].Output))
+		}
+	})
+
+	t.Run("end-to-end via OpenAIProvider against mock Responses API server", func(t *testing.T) {
+		var reqNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/responses" {
+				http.NotFound(w, r)
+				return
+			}
+			n := reqNum.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = fmt.Fprint(w, `{
+					"id": "resp_1",
+					"model": "gpt-6.2-sol",
+					"status": "completed",
+					"output": [
+						{
+							"type": "function_call",
+							"call_id": "call_list",
+							"name": "ListPendingApprovalsTool",
+							"arguments": "{\"agreement_id\":null,\"approval_request_id\":null}"
+						},
+						{
+							"type": "function_call",
+							"call_id": "call_query",
+							"name": "QueryWorkspaceTool",
+							"arguments": "{\"resource\":\"investor_portal\",\"section\":\"agreements\",\"farm_id\":null,\"production_cycle_id\":null,\"budget_id\":null,\"investor_agreement_id\":null,\"task\":null,\"filter\":null,\"search\":null,\"page\":null,\"limit\":null}"
+						}
+					],
+					"usage": {"input_tokens": 50, "output_tokens": 20}
+				}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{
+				"id": "resp_2",
+				"model": "gpt-6.2-sol",
+				"status": "completed",
+				"output": [
+					{
+						"type": "message",
+						"role": "assistant",
+						"content": [
+							{"type": "output_text", "text": "You have 1 pending approval request."}
+						]
+					}
+				],
+				"usage": {"input_tokens": 80, "output_tokens": 12}
+			}`)
+		}))
+		defer srv.Close()
+
+		client := laraveltest.New(t, bootstrap.Options(),
+			laraveltest.Env(map[string]string{
+				"APP_ENV":              "testing",
+				"APP_DEBUG":            "true",
+				"BCRYPT_ROUNDS":        "4",
+				"BROADCAST_CONNECTION": "discard",
+				"CACHE_STORE":          "memory",
+				"DATABASE_URL":         "sqlite::memory:",
+				"FEATURE_STORE":        "memory",
+				"INERTIA_SSR":          "false",
+				"MAIL_MAILER":          "log",
+				"OTEL_SDK_DISABLED":    "true",
+				"QUEUE_CONNECTION":     "sync",
+				"SEARCH_ENGINE":        "database",
+				"SESSION_DRIVER":       "memory",
+				"SMS_SENDER":           "log",
+				"WORKFLOW_STORE":       "memory",
+				"AI_PROVIDER":          "openai",
+				"OPENAI_API_KEY":       "test-key",
+				"OPENAI_URL":           srv.URL + "/v1",
+			}),
+			laraveltest.RefreshDatabase,
+			laraveltest.FakeDisk("farmwell_private"),
+		)
+		ctx := client.Context()
+		team, investor, agreement, approvalReq := seedInvestorFixture(t, client)
+
+		routing := classifiers.AssistantRoutingDecision{
+			Tier:     "flagship",
+			Domains:  []string{"approvals"},
+			ReadOnly: true,
+		}
+		def, err := agents.FarmwellAssistant(ctx, team, investor, agents.FarmwellAssistantOptions{
+			Channel: "whatsapp",
+			Routing: &routing,
+		})
+		if err != nil {
+			t.Fatalf("FarmwellAssistant: %v", err)
+		}
+
+		res, err := def.Provider(ai.Provider("openai")).Model(ai.ModelID("gpt-6.2-sol")).Prompt("any pending approvals?").Run(ctx)
+		if err != nil {
+			t.Fatalf("FarmwellAssistant.Run via openai provider failed: %v", err)
+		}
+		if len(res.Steps) != 2 {
+			t.Fatalf("expected 2 steps, got %d", len(res.Steps))
+		}
+		if len(res.ToolCalls) != 2 {
+			t.Fatalf("expected 2 tool calls, got %d", len(res.ToolCalls))
+		}
+		for _, tc := range res.ToolCalls {
+			if tc.Name == "ListPendingApprovalsTool" && string(tc.Arguments) != `{}` {
+				t.Fatalf("expected OpenAIProvider to sanitize ListPendingApprovalsTool args to {}, got %s", string(tc.Arguments))
+			}
+			if tc.Name == "QueryWorkspaceTool" && string(tc.Arguments) != `{"resource":"investor_portal","section":"agreements"}` {
+				t.Fatalf("expected OpenAIProvider to sanitize QueryWorkspaceTool args, got %s", string(tc.Arguments))
+			}
+		}
+		for _, tr := range res.ToolResults {
+			out := decodeToolOutput(tr.Output)
+			if tr.IsError || strings.Contains(out, `"error"`) {
+				t.Fatalf("tool %s failed: %s", tr.Name, out)
+			}
+			if tr.Name == "ListPendingApprovalsTool" && !strings.Contains(out, fmt.Sprintf(`"id":%d`, approvalReq.ID)) {
+				t.Fatalf("expected approval ID %d in %s", approvalReq.ID, out)
+			}
+			if tr.Name == "QueryWorkspaceTool" && !strings.Contains(out, agreement.Title) {
+				t.Fatalf("expected agreement title %q in %s", agreement.Title, out)
+			}
+		}
+		if !strings.Contains(res.Text, "1 pending approval") {
+			t.Fatalf("unexpected final assistant reply: %q", res.Text)
+		}
+	})
 }

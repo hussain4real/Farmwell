@@ -352,12 +352,18 @@ func TestPR211RegistrationInitializesStarterPlan(t *testing.T) {
 	}
 	res.AssertRedirect("/" + team.Slug + "/dashboard")
 
-	plan, err := teamactions.ResolveWorkspacePlan(ctx, &team)
+	ent, err := teamactions.ResolveWorkspaceEntitlement(ctx, &team)
 	if err != nil {
-		t.Fatalf("ResolveWorkspacePlan: %v", err)
+		t.Fatalf("ResolveWorkspaceEntitlement: %v", err)
 	}
-	if plan != enums.WorkspacePlanStarter {
-		t.Fatalf("expected Starter plan on registration, got %q", plan)
+	if ent.BasePlan != enums.WorkspacePlanStarter {
+		t.Fatalf("expected base Starter plan on registration, got %q", ent.BasePlan)
+	}
+	if ent.Status != enums.SubscriptionStatusTrialing.String() || !ent.IsTrialing {
+		t.Fatalf("expected active trialing status on registration, got status=%q isTrialing=%v", ent.Status, ent.IsTrialing)
+	}
+	if ent.EffectivePlan != enums.WorkspacePlanInvestor {
+		t.Fatalf("expected effective Investor plan during 60-day trial, got %q", ent.EffectivePlan)
 	}
 
 	client.AssertDatabaseHas("team_settings", db.Values{
@@ -371,8 +377,72 @@ func TestPR211RegistrationInitializesStarterPlan(t *testing.T) {
 		t.Fatalf("ResolveInvestorMode: %v", err)
 	}
 	if investorMode {
-		t.Fatal("expected investor mode to be false for newly registered Starter workspace")
+		t.Fatal("expected investor mode to be false for newly registered workspace without plan=investor")
 	}
+
+	// After 61 days, the 60-day trial expires and falls back to base Starter.
+	client.Travel(61 * 24 * time.Hour)
+	expiredEnt, err := teamactions.ResolveWorkspaceEntitlement(ctx, &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement after travel: %v", err)
+	}
+	if expiredEnt.EffectivePlan != enums.WorkspacePlanStarter || expiredEnt.IsTrialing {
+		t.Fatalf("expected fallback to Starter after 61 days, got effective=%q status=%q isTrialing=%v", expiredEnt.EffectivePlan, expiredEnt.Status, expiredEnt.IsTrialing)
+	}
+}
+
+func TestPR211RegistrationWithWorkspaceNameAndInvestorPlan(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+
+	// Valid plan query param is passed through; invalid plan is omitted.
+	authInertiaGet(client, "/register?plan=pro").
+		AssertOK().
+		AssertInertia("auth/Register").
+		AssertProp("selectedPlan", "pro").
+		AssertProp("trialDays", 60)
+	authInertiaGet(client, "/register?plan=enterprise").
+		AssertOK().
+		AssertInertia("auth/Register").
+		AssertProp("selectedPlan", nil)
+
+	// Register with custom workspace name and plan=investor enables investor mode.
+	res := client.Post("/register", url.Values{
+		"name":                  {"Investor Trial User"},
+		"email":                 {"investor-trial@example.test"},
+		"password":              {"strong-password-123"},
+		"password_confirmation": {"strong-password-123"},
+		"workspace_name":        {"Ogun Agro Partners"},
+		"plan":                  {"investor"},
+	})
+	user, err := model.Query[models.User]().WhereEq("email", "investor-trial@example.test").First(ctx)
+	if err != nil {
+		t.Fatalf("expected registered user: %v", err)
+	}
+	team, err := model.Find[models.Team](ctx, *user.CurrentTeamID)
+	if err != nil {
+		t.Fatalf("expected personal team: %v", err)
+	}
+	if team.Name != "Ogun Agro Partners" {
+		t.Fatalf("expected workspace name Ogun Agro Partners, got %q", team.Name)
+	}
+	res.AssertRedirect("/" + team.Slug + "/dashboard")
+
+	investorMode, err := teamactions.ResolveInvestorMode(ctx, &team)
+	if err != nil || !investorMode {
+		t.Fatalf("expected investor_mode true when registering with plan=investor, got %v err=%v", investorMode, err)
+	}
+
+	// Log out so guest middleware lets the invalid registration request hit validation.
+	client.Post("/logout", url.Values{})
+	// Workspace name > 120 chars is rejected.
+	client.WithoutRedirects().Post("/register", url.Values{
+		"name":                  {"Long Workspace User"},
+		"email":                 {"long-ws@example.test"},
+		"password":              {"strong-password-123"},
+		"password_confirmation": {"strong-password-123"},
+		"workspace_name":        {strings.Repeat("A", 121)},
+	}).AssertInvalid("workspace_name")
 }
 
 func TestPR211ReservedTeamSlugsRejectedAndSafe(t *testing.T) {
@@ -380,7 +450,7 @@ func TestPR211ReservedTeamSlugsRejectedAndSafe(t *testing.T) {
 	ctx := client.Context()
 	owner := client.Create(factories.User)
 
-	for _, name := range []string{"Settings!", "Confirm Password", "Two Factor!", "_t", "API!!"} {
+	for _, name := range []string{"Settings!", "Confirm Password", "Two Factor!", "_t", "API!!", "Billing!", "Pricing", "Terms"} {
 		client.ActingAs(&owner).WithoutRedirects().
 			Post("/settings/teams", url.Values{"name": {name}}).
 			AssertInvalid("name")

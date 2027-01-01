@@ -1,11 +1,17 @@
+import { Link } from '@inertiajs/react';
 import { Fragment } from 'react';
-import { parseInlineMarkdown } from '@/lib/assistantMarkdown';
+import type { MouseEvent } from 'react';
+import {
+    isInternalAppHref,
+    parseInlineMarkdown,
+} from '@/lib/assistantMarkdown';
 
 export type AssistantInlineTokensProps = {
     text: string;
     allowLinks?: boolean;
     codeClass?: string;
     strongClass?: string;
+    onNavigate?: () => void;
 };
 
 export function AssistantInlineTokens({
@@ -13,6 +19,7 @@ export function AssistantInlineTokens({
     allowLinks = true,
     codeClass = 'rounded bg-muted px-1 py-0.5 font-mono text-[12px]',
     strongClass = 'font-semibold',
+    onNavigate,
 }: AssistantInlineTokensProps) {
     const tokens = parseInlineMarkdown(text);
 
@@ -44,6 +51,29 @@ export function AssistantInlineTokens({
                 }
 
                 if (token.type === 'link' && allowLinks) {
+                    if (isInternalAppHref(token.href)) {
+                        return (
+                            <Link
+                                key={index}
+                                href={token.href}
+                                className="text-primary underline underline-offset-2 hover:text-primary/80"
+                                onClick={(event: MouseEvent<Element>) => {
+                                    if (
+                                        !event.metaKey &&
+                                        !event.ctrlKey &&
+                                        !event.shiftKey &&
+                                        !event.altKey &&
+                                        event.button === 0
+                                    ) {
+                                        onNavigate?.();
+                                    }
+                                }}
+                            >
+                                {token.label}
+                            </Link>
+                        );
+                    }
+
                     return (
                         <a
                             key={index}

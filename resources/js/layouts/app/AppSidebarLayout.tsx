@@ -9,6 +9,8 @@ import { OfflineStatusBar } from '@/components/shell/OfflineStatusBar';
 import { PlatformAccessBanner } from '@/components/shell/PlatformAccessBanner';
 import { PlatformImpersonationBanner } from '@/components/shell/PlatformImpersonationBanner';
 import { PwaPullToRefresh } from '@/components/shell/PwaPullToRefresh';
+import { SampleFarmBanner } from '@/components/shell/SampleFarmBanner';
+import { TrialBanner } from '@/components/shell/TrialBanner';
 import { Toaster } from '@/components/ui/sonner';
 import type { BreadcrumbItem } from '@/types';
 
@@ -36,6 +38,8 @@ export function AppSidebarLayout({
                 />
                 <PlatformImpersonationBanner />
                 <PlatformAccessBanner />
+                <TrialBanner />
+                <SampleFarmBanner />
                 <OfflineStatusBar />
                 {children}
             </AppContent>

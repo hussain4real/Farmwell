@@ -3,10 +3,26 @@ package services
 import (
 	"cmp"
 	"context"
+	"regexp"
+	"strings"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 )
+
+var gaMeasurementIDPattern = regexp.MustCompile(`^G-[A-Z0-9]{4,32}$`)
+
+type AnalyticsConfig struct {
+	GAMeasurementID string
+}
+
+func NormalizeGAMeasurementID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !gaMeasurementIDPattern.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 type PhoneLoginConfig struct {
 	Enabled               bool
@@ -47,12 +63,15 @@ type Services struct {
 	WebPushConfig  WebPushConfig
 	WhatsAppConfig WhatsAppConfig
 	AIConfig       AIConfig
+	Billing        BillingConfig
+	Analytics      AnalyticsConfig
 
 	Infobip   *InfobipClient
 	KudiSMS   *KudiSMSClient
 	WhatsApp  *WhatsappCloudClient
 	WebPush   *WebPushClient
 	AIPricing *AIPricingClient
+	Paystack  *PaystackClient
 }
 
 func New(env *config.Env, app *laravel.App) Services {
@@ -122,17 +141,50 @@ func New(env *config.Env, app *laravel.App) Services {
 		TranscriptionModel:     env.String("AI_TRANSCRIPTION_MODEL"),
 	}
 
+	proUSD := env.Int("BILLING_PRO_USD_DISPLAY", DefaultProUSDDisplay)
+	investorUSD := env.Int("BILLING_INVESTOR_USD_DISPLAY", DefaultInvestorUSDDisplay)
+	billingCfg := BillingConfig{
+		TrialDays:                   env.Int("BILLING_TRIAL_DAYS", DefaultBillingTrialDays),
+		StarterAIMonthlyLimit:       env.Int("BILLING_STARTER_AI_MONTHLY_LIMIT", DefaultStarterAIMonthlyLimit),
+		ProMonthlyNGNMinor:          int64(env.Int("BILLING_PRO_MONTHLY_NGN", int(DefaultProMonthlyNGNMinor))),
+		ProAnnualNGNMinor:           int64(env.Int("BILLING_PRO_ANNUAL_NGN", int(DefaultProAnnualNGNMinor))),
+		ProUSDDisplay:               proUSD,
+		ProAnnualUSDDisplay:         proUSD * 10,
+		InvestorMonthlyNGNMinor:     int64(env.Int("BILLING_INVESTOR_MONTHLY_NGN", int(DefaultInvestorMonthlyNGNMinor))),
+		InvestorAnnualNGNMinor:      int64(env.Int("BILLING_INVESTOR_ANNUAL_NGN", int(DefaultInvestorAnnualNGNMinor))),
+		InvestorUSDDisplay:          investorUSD,
+		InvestorAnnualUSDDisplay:    investorUSD * 10,
+		PaystackSecretKey:           env.String("PAYSTACK_SECRET_KEY"),
+		PaystackPublicKey:           env.String("PAYSTACK_PUBLIC_KEY"),
+		PaystackWebhookSecret:       env.String("PAYSTACK_WEBHOOK_SECRET"),
+		PaystackPlanProMonthly:      env.String("PAYSTACK_PLAN_PRO_MONTHLY"),
+		PaystackPlanProAnnual:       env.String("PAYSTACK_PLAN_PRO_ANNUAL"),
+		PaystackPlanInvestorMonthly: env.String("PAYSTACK_PLAN_INVESTOR_MONTHLY"),
+		PaystackPlanInvestorAnnual:  env.String("PAYSTACK_PLAN_INVESTOR_ANNUAL"),
+		PaystackBaseURL:             cmp.Or(env.String("PAYSTACK_BASE_URL"), DefaultPaystackBaseURL),
+		SupportEmail:                cmp.Or(env.String("MARKETING_SUPPORT_EMAIL"), DefaultMarketingSupportEmail),
+		WhatsAppSalesURL:            env.String("MARKETING_WHATSAPP_URL"),
+	}
+
+	gaMeasurementID := ""
+	if !env.Bool("REHEARSAL_MODE", false) {
+		gaMeasurementID = NormalizeGAMeasurementID(env.String("GA_MEASUREMENT_ID"))
+	}
+
 	return Services{
 		PhoneLogin:     phoneLogin,
 		Cloudflare:     cloudflareCfg,
 		WebPushConfig:  webPushCfg,
 		WhatsAppConfig: whatsappCfg,
 		AIConfig:       aiCfg,
+		Billing:        billingCfg,
+		Analytics:      AnalyticsConfig{GAMeasurementID: gaMeasurementID},
 		Infobip:        NewInfobipClient(infobipCfg, phoneLogin),
 		KudiSMS:        NewKudiSMSClient(kudiCfg),
 		WhatsApp:       NewWhatsappCloudClient(whatsappCfg),
 		WebPush:        NewWebPushClient(webPushCfg),
 		AIPricing:      NewAIPricingClient(aiCfg.ModelsDevURL, aiCfg.ModelsDevTimeout),
+		Paystack:       NewPaystackClient(billingCfg),
 	}
 }
 

@@ -172,6 +172,13 @@ func subjectGroups(ctx context.Context, team models.Team, user models.User) ([]s
 		}
 	}
 
+	if role == enums.TeamRoleOwner || role == enums.TeamRoleAdmin {
+		groups = append(groups, subjectGroup{
+			kinds:      []string{"billing.trial_reminder", "billing.trial_expired", "billing.past_due"},
+			subjectIDs: []int64{team.ID},
+		})
+	}
+
 	return groups, nil
 }
 
@@ -293,6 +300,10 @@ func Destination(ctx context.Context, team models.Team, notice models.WorkspaceN
 	if slices.Contains(taskEvents, notice.Kind) {
 		q := url.Values{"task": {strconv.FormatInt(notice.SubjectID, 10)}}
 		return urls.To(ctx, middleware.TeamPath(team.Slug, "farm-tasks")+"?"+q.Encode()), nil
+	}
+
+	if notice.Kind == "billing.trial_reminder" || notice.Kind == "billing.trial_expired" || notice.Kind == "billing.past_due" {
+		return urls.To(ctx, middleware.TeamPath(team.Slug, "billing")), nil
 	}
 
 	return urls.To(ctx, middleware.TeamPath(team.Slug, "dashboard")), nil

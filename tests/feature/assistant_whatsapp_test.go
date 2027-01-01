@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"go.laravel.com/vite"
 	"go.laravel.com/webtest"
 
+	aiactions "app/actions/ai"
 	teamactions "app/actions/teams"
 	"app/agents"
 	"app/bootstrap"
@@ -116,6 +118,28 @@ func assistantWASeedWorkspace(t *testing.T, client *laraveltest.Client, name, sl
 	return team, membership
 }
 
+func assistantWASeedStarterQuotaExhausted(t *testing.T, client *laraveltest.Client, team models.Team, user models.User) {
+	t.Helper()
+	now := date.Now(client.Context()).UTC()
+	for i := range 5 {
+		evt := models.AiUsageEvent{
+			InvocationID:  fmt.Sprintf("starter-quota-%d-%d", team.ID, i+1),
+			TeamID:        &team.ID,
+			UserID:        &user.ID,
+			Feature:       enums.AiUsageFeatureAssistant.String(),
+			AgentClass:    "App\\Ai\\Agents\\FarmwellAssistant",
+			Provider:      "gemini",
+			ModelName:     "gemini-4-hydrogen",
+			Status:        "completed",
+			PricingStatus: "unpriced",
+			OccurredAt:    now,
+		}
+		if err := model.Create(client.Context(), &evt); err != nil {
+			t.Fatalf("seed starter quota usage event %d: %v", i+1, err)
+		}
+	}
+}
+
 func assistantWASignBody(body []byte, secret string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
@@ -194,10 +218,16 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 	}
 
 	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
+	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
 
-	// Starter plan is rejected with 403.
+	// Starter plan keeps history readable after monthly quota exhaustion, while new prompts return 403.
 	client.ActingAs(&owner).
 		GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant")).
+		AssertOK()
+	client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(starterTeam.Slug, "assistant/messages"), map[string]any{
+			"message": "Should be blocked after quota exhaustion",
+		}).
 		AssertForbidden()
 
 	// Inertia shell renders assistant/Index.
@@ -237,15 +267,25 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 
 	events := assistantWAExtractSSEEvents(sendRes.Body)
 	var convID string
+	var convCount int
+	firstConvIdx := -1
+	firstTextIdx := -1
 	var gotReaction bool
 	var fullText strings.Builder
-	for _, ev := range events {
+	for i, ev := range events {
 		switch ev["type"] {
 		case "conversation":
+			convCount++
+			if firstConvIdx == -1 {
+				firstConvIdx = i
+			}
 			convID, _ = ev["conversation_id"].(string)
 		case "user_reaction":
 			gotReaction = ev["emoji"] == "👀"
 		case "text_delta":
+			if firstTextIdx == -1 {
+				firstTextIdx = i
+			}
 			if s, _ := ev["delta"].(string); s != "" {
 				fullText.WriteString(s)
 			}
@@ -253,6 +293,9 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 	}
 	if convID == "" || !strings.Contains(fullText.String(), "healthy today") || !gotReaction {
 		t.Fatalf("expected conversation, reaction, and text_delta events; got text=%q events=%+v", fullText.String(), events)
+	}
+	if convCount != 1 || firstConvIdx == -1 || firstTextIdx == -1 || firstConvIdx > firstTextIdx {
+		t.Fatalf("expected single conversation event before first text_delta; convCount=%d firstConvIdx=%d firstTextIdx=%d events=%+v", convCount, firstConvIdx, firstTextIdx, events)
 	}
 
 	// Follow-up suggestions are generated and cached.
@@ -267,6 +310,32 @@ func TestAssistantIndexSendSuggestionsDeleteAndIsolation(t *testing.T) {
 	}
 	if len(sugBody.Suggestions) != 2 {
 		t.Fatalf("expected 2 deduplicated suggestions, got %+v", sugBody.Suggestions)
+	}
+
+	// History index includes RFC3339 created_at timestamps on messages.
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).
+		AssertOK()
+	var histBody struct {
+		Messages []struct {
+			ID        string `json:"id"`
+			Role      string `json:"role"`
+			CreatedAt string `json:"created_at"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &histBody); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(histBody.Messages) < 2 {
+		t.Fatalf("expected at least 2 messages in history, got %+v", histBody.Messages)
+	}
+	for _, msg := range histBody.Messages {
+		if msg.CreatedAt == "" {
+			t.Fatalf("expected created_at on message %+v", msg)
+		}
+		if _, err := time.Parse(time.RFC3339, msg.CreatedAt); err != nil {
+			t.Fatalf("expected RFC3339 created_at on message %+v: %v", msg, err)
+		}
 	}
 
 	// Cross-user access is isolated with 404.
@@ -836,6 +905,729 @@ func TestProcessWhatsappAssistantMessageLinkSwitchAgentAndInteractive(t *testing
 
 	_ = services.WhatsAppDefaultAPIVersion
 	_ = time.Second
+}
+
+func TestAssistantHistoryMergesMultiStepToolRowsAndSuggestionsRespectInputForms(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Echo Farm", "echo-farm", enums.WorkspacePlanInvestor, owner)
+
+	convOwner := assistant.OwnerForMembership(ownerMembership)
+	convID := "01950000-0000-7000-8000-000000000101"
+	now := time.Now().UTC().Add(-time.Minute)
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         convID,
+		"user_id":    convOwner.UserID,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Multi-step test",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	insertMsg := func(offset time.Duration, id, role, content string, toolCalls, toolResults any) {
+		t.Helper()
+		ts := now.Add(offset)
+		if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+			"id":              id,
+			"conversation_id": convID,
+			"user_id":         convOwner.UserID,
+			"agent":           agents.FarmwellAssistantName,
+			"role":            role,
+			"status":          "completed",
+			"content":         content,
+			"parts":           "[]",
+			"tool_calls":      toolCalls,
+			"tool_results":    toolResults,
+			"created_at":      ts,
+			"updated_at":      ts,
+		}); err != nil {
+			t.Fatalf("insert message %s: %v", id, err)
+		}
+	}
+
+	// Turn 1: user -> assistant(tool_call) -> tool(tool_result) -> assistant(empty failed) -> assistant(final text).
+	insertMsg(1*time.Second, "01950000-0000-7000-8000-000000000201", "user", "Any pending approvals?", nil, nil)
+	insertMsg(2*time.Second, "01950000-0000-7000-8000-000000000202", "assistant", "", `[{"id":"call_approvals","name":"ListPendingApprovalsTool","arguments":{}}]`, nil)
+	insertMsg(3*time.Second, "01950000-0000-7000-8000-000000000203", "tool", "", nil, `[{"call_id":"call_approvals","name":"ListPendingApprovalsTool","output":{"items":[]},"is_error":false}]`)
+	insertMsg(4*time.Second, "01950000-0000-7000-8000-000000000204", "assistant", "   ", nil, nil)
+	insertMsg(5*time.Second, "01950000-0000-7000-8000-000000000205", "assistant", "There are no pending approvals.", nil, nil)
+
+	// Turn 2: user -> assistant(AskUserInputTool) -> tool(input_form) -> assistant(intro text).
+	insertMsg(6*time.Second, "01950000-0000-7000-8000-000000000206", "user", "Record an expense", nil, nil)
+	insertMsg(7*time.Second, "01950000-0000-7000-8000-000000000207", "assistant", "", `[{"id":"call_form","name":"AskUserInputTool","arguments":{}}]`, nil)
+	insertMsg(8*time.Second, "01950000-0000-7000-8000-000000000208", "tool", "", nil, `[{"call_id":"call_form","name":"AskUserInputTool","output":{"ui_type":"input_form","title":"Expense details","fields":[{"name":"amount","label":"Amount","type":"currency","required":true}]},"is_error":false}]`)
+	insertMsg(9*time.Second, "01950000-0000-7000-8000-000000000209", "assistant", "Please complete the form below.", nil, nil)
+
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).
+		AssertOK()
+
+	var hist struct {
+		Messages []struct {
+			ID        string `json:"id"`
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				ID         string `json:"id"`
+				Name       string `json:"name"`
+				Successful bool   `json:"successful"`
+				Answered   bool   `json:"answered"`
+			} `json:"tool_calls"`
+			InputForm map[string]any `json:"input_form"`
+		} `json:"messages"`
+		FollowUpSuggestions []string `json:"followUpSuggestions"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &hist); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(hist.Messages) != 4 {
+		t.Fatalf("expected 4 merged messages (user, assistant, user, assistant), got %d: %s", len(hist.Messages), histRes.Body)
+	}
+
+	turn1Reply := hist.Messages[1]
+	if turn1Reply.Role != "assistant" || turn1Reply.Content != "There are no pending approvals." {
+		t.Fatalf("unexpected turn1 reply: %#v", turn1Reply)
+	}
+	if len(turn1Reply.ToolCalls) != 1 || turn1Reply.ToolCalls[0].ID != "call_approvals" || !turn1Reply.ToolCalls[0].Answered || !turn1Reply.ToolCalls[0].Successful {
+		t.Fatalf("expected answered successful ListPendingApprovalsTool badge, got %#v", turn1Reply.ToolCalls)
+	}
+
+	turn2Reply := hist.Messages[3]
+	if turn2Reply.Role != "assistant" || turn2Reply.Content != "Please complete the form below." {
+		t.Fatalf("unexpected turn2 reply: %#v", turn2Reply)
+	}
+	if len(turn2Reply.ToolCalls) != 0 {
+		t.Fatalf("expected AskUserInputTool hidden from visible tool_calls, got %#v", turn2Reply.ToolCalls)
+	}
+	if turn2Reply.InputForm == nil || turn2Reply.InputForm["ui_type"] != "input_form" {
+		t.Fatalf("expected hydrated input_form from separate tool row, got %#v", turn2Reply.InputForm)
+	}
+	if len(hist.FollowUpSuggestions) != 0 {
+		t.Fatalf("expected empty followUpSuggestions when input form is active, got %#v", hist.FollowUpSuggestions)
+	}
+
+	// Suggestions endpoint must also return [] when trailing RoleTool row holds an active input form.
+	sugRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	var sugBody struct {
+		Suggestions []string `json:"suggestions"`
+	}
+	if err := json.Unmarshal([]byte(sugRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 0 {
+		t.Fatalf("expected 0 suggestions when AskUserInputTool form is active in RoleTool row, got %#v", sugBody.Suggestions)
+	}
+}
+
+func TestAssistantSuggestionsRegeneratesEmptyCacheAndUsesOverriddenFastModel(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Foxtrot Farm", "foxtrot-farm", enums.WorkspacePlanInvestor, owner)
+
+	convOwner := assistant.OwnerForMembership(ownerMembership)
+	convID := "01950000-0000-7000-8000-000000000301"
+	now := time.Now().UTC().Add(-time.Minute)
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         convID,
+		"user_id":    convOwner.UserID,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Follow-up suggestions regression",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	userMsgID := "01950000-0000-7000-8000-000000000302"
+	assistantMsgID := "01950000-0000-7000-8000-000000000303"
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              userMsgID,
+		"conversation_id": convID,
+		"user_id":         convOwner.UserID,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            "user",
+		"status":          "completed",
+		"content":         "Any pending approvals?",
+		"parts":           "[]",
+		"created_at":      now.Add(1 * time.Second),
+		"updated_at":      now.Add(1 * time.Second),
+	}); err != nil {
+		t.Fatalf("insert user message: %v", err)
+	}
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              assistantMsgID,
+		"conversation_id": convID,
+		"user_id":         convOwner.UserID,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            "assistant",
+		"status":          "completed",
+		"content":         "No pending approvals right now.",
+		"parts":           "[]",
+		"meta":            "{}",
+		"created_at":      now.Add(2 * time.Second),
+		"updated_at":      now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("insert assistant message: %v", err)
+	}
+
+	// Empty generated suggestions must NOT be cached in message meta.
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	returnEmpty := true
+	var calls int
+	var seenProvider, seenModel string
+	fakeAI.RespondFunc(func(req aitest.RecordedRequest) (aitest.Reply, error) {
+		calls++
+		seenProvider = req.Provider
+		seenModel = string(req.Request.Model)
+		if returnEmpty {
+			return aitest.Structured(agents.FollowUpSuggestions{Suggestions: []string{}}), nil
+		}
+		return aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Review open tasks", "Log an expense"},
+		}), nil
+	})
+	emptyRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	var sugBody struct {
+		Suggestions []string `json:"suggestions"`
+	}
+	if err := json.Unmarshal([]byte(emptyRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode empty suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 0 || calls != 1 {
+		t.Fatalf("expected 0 suggestions and 1 call, got calls=%d suggestions=%#v", calls, sugBody.Suggestions)
+	}
+	msgRow, err := db.Table("agent_conversation_messages").WhereEq("id", assistantMsgID).First[ai.ConversationMessage](client.Context())
+	if err != nil {
+		t.Fatalf("load assistant message: %v", err)
+	}
+	if msgRow.Meta != nil && strings.Contains(*msgRow.Meta, "suggestions") {
+		t.Fatalf("expected empty suggestions not to be cached in meta, got %q", *msgRow.Meta)
+	}
+
+	// Seed an empty cached suggestions list and an active platform AI override.
+	if _, err := db.Table("agent_conversation_messages").WhereEq("id", assistantMsgID).Update(client.Context(), db.Values{
+		"meta": `{"suggestions":[]}`,
+	}); err != nil {
+		t.Fatalf("seed empty cached suggestions: %v", err)
+	}
+	if _, err := aiactions.SavePlatformAISettings(client.Context(), aiactions.SavePlatformAISettingsInput{
+		DefaultProvider:        "gemini",
+		AssistantModel:         "gemini-4-helium",
+		AssistantFastModel:     "gemini-3.1-flash-lite",
+		SummaryModel:           "gemini-4-helium",
+		ClassificationEnabled:  true,
+		ClassificationProvider: "gemini",
+		ClassificationModel:    "gemini-decision-1",
+	}, &owner.ID); err != nil {
+		t.Fatalf("save platform_ai_settings: %v", err)
+	}
+
+	returnEmpty = false
+	regenRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	if err := json.Unmarshal([]byte(regenRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode regenerated suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 2 || sugBody.Suggestions[0] != "Review open tasks" {
+		t.Fatalf("expected regenerated suggestions, got %#v", sugBody.Suggestions)
+	}
+	if calls != 2 {
+		t.Fatalf("expected empty cached suggestions to trigger regeneration (calls=2), got %d", calls)
+	}
+	if seenProvider != "gemini" || seenModel != "gemini-3.1-flash-lite" {
+		t.Fatalf("expected SuggestAssistantFollowUps to use gemini/gemini-3.1-flash-lite override, got %s/%s", seenProvider, seenModel)
+	}
+
+	// Non-empty suggestions are now cached and returned without another model call.
+	cachedRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/conversations/%s/suggestions", convID))).
+		AssertOK()
+	if err := json.Unmarshal([]byte(cachedRes.Body), &sugBody); err != nil {
+		t.Fatalf("decode cached suggestions: %v", err)
+	}
+	if len(sugBody.Suggestions) != 2 || calls != 2 {
+		t.Fatalf("expected cached suggestions without extra call (calls=%d), got %#v", calls, sugBody.Suggestions)
+	}
+}
+
+func TestAssistantConversationsPaginationSearchAndRename(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	other := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Alpha Farm", "alpha-farm", enums.WorkspacePlanInvestor, owner)
+
+	otherMembership := models.Membership{
+		TeamID: team.ID,
+		UserID: other.ID,
+		Role:   enums.TeamRoleMember.String(),
+	}
+	if err := model.Create(client.Context(), &otherMembership); err != nil {
+		t.Fatalf("create other membership: %v", err)
+	}
+
+	starterTeam, _ := assistantWASeedWorkspace(t, client, "Starter Farm", "starter-farm", enums.WorkspacePlanStarter, owner)
+	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
+
+	// Unauthenticated requests are rejected; starter plan keeps history readable at quota limit while blocking new prompts.
+	client.GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations")).AssertUnauthorized()
+	client.ActingAs(&owner).GetJSON(middleware.TeamPath(starterTeam.Slug, "assistant/conversations")).AssertOK()
+	client.ActingAs(&owner).PostJSON(middleware.TeamPath(starterTeam.Slug, "assistant/messages"), map[string]any{
+		"message": "Blocked after monthly quota",
+	}).AssertForbidden()
+
+	ownerUserID := assistant.OwnerForMembership(ownerMembership).UserID
+	otherUserID := assistant.OwnerForMembership(otherMembership).UserID
+	baseTime := date.Now(client.Context()).UTC().Truncate(time.Second)
+
+	seedConversation := func(id, userID, title string, updatedAt time.Time) {
+		t.Helper()
+		if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+			"id":         id,
+			"user_id":    userID,
+			"agent":      agents.FarmwellAssistantName,
+			"title":      title,
+			"created_at": updatedAt,
+			"updated_at": updatedAt,
+		}); err != nil {
+			t.Fatalf("insert conversation %s: %v", id, err)
+		}
+	}
+
+	var firstID string
+	var oldestID string
+	var percentID string
+	for i := range 25 {
+		id := string(ai.NewConversationID())
+		updatedAt := baseTime.Add(-time.Duration(i) * time.Minute)
+		title := fmt.Sprintf("Farm update #%02d", i+1)
+		if i == 0 {
+			firstID = id
+		}
+		if i == 22 {
+			title = "Feed discount 50% review"
+			percentID = id
+		}
+		if i == 24 {
+			oldestID = id
+		}
+		seedConversation(id, ownerUserID, title, updatedAt)
+	}
+
+	otherConvID := string(ai.NewConversationID())
+	seedConversation(otherConvID, otherUserID, "Feed discount 50% secret", baseTime.Add(time.Minute))
+
+	// GET /{slug}/assistant returns first 20 conversations and hasMoreConversations=true.
+	var indexPayload struct {
+		Conversations []struct {
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			UpdatedAt *string `json:"updated_at"`
+		} `json:"conversations"`
+		HasMoreConversations bool `json:"hasMoreConversations"`
+	}
+	indexRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant")).
+		AssertOK()
+	if err := json.Unmarshal([]byte(indexRes.Body), &indexPayload); err != nil {
+		t.Fatalf("decode index payload: %v", err)
+	}
+	if len(indexPayload.Conversations) != assistant.DefaultConversationsPerPage || !indexPayload.HasMoreConversations {
+		t.Fatalf("expected %d conversations with hasMoreConversations=true, got %d (hasMore=%v)", assistant.DefaultConversationsPerPage, len(indexPayload.Conversations), indexPayload.HasMoreConversations)
+	}
+	if indexPayload.Conversations[0].ID != firstID {
+		t.Fatalf("expected newest conversation %s first, got %s", firstID, indexPayload.Conversations[0].ID)
+	}
+
+	seen := map[string]bool{}
+	for _, conv := range indexPayload.Conversations {
+		if conv.ID == otherConvID {
+			t.Fatalf("leaked other member's conversation %s", otherConvID)
+		}
+		seen[conv.ID] = true
+	}
+
+	// Second page returns remaining 5 conversations with hasMore=false and no overlap.
+	var pagePayload struct {
+		Conversations []struct {
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			UpdatedAt *string `json:"updated_at"`
+		} `json:"conversations"`
+		HasMore bool `json:"hasMore"`
+	}
+	page2Res := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations?offset=20&limit=20")).
+		AssertOK()
+	if err := json.Unmarshal([]byte(page2Res.Body), &pagePayload); err != nil {
+		t.Fatalf("decode page 2 payload: %v", err)
+	}
+	if len(pagePayload.Conversations) != 5 || pagePayload.HasMore {
+		t.Fatalf("expected 5 conversations with hasMore=false on page 2, got %d (hasMore=%v)", len(pagePayload.Conversations), pagePayload.HasMore)
+	}
+	for _, conv := range pagePayload.Conversations {
+		if seen[conv.ID] {
+			t.Fatalf("duplicate conversation %s across pages", conv.ID)
+		}
+		if conv.ID == otherConvID {
+			t.Fatalf("leaked other member's conversation %s on page 2", otherConvID)
+		}
+	}
+	if pagePayload.Conversations[len(pagePayload.Conversations)-1].ID != oldestID {
+		t.Fatalf("expected oldest conversation %s last, got %s", oldestID, pagePayload.Conversations[len(pagePayload.Conversations)-1].ID)
+	}
+
+	// Negative offset and oversized limit clamp safely.
+	clampRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations?offset=-5&limit=999")).
+		AssertOK()
+	if err := json.Unmarshal([]byte(clampRes.Body), &pagePayload); err != nil {
+		t.Fatalf("decode clamped payload: %v", err)
+	}
+	if len(pagePayload.Conversations) != 25 || pagePayload.HasMore {
+		t.Fatalf("expected clamped limit to return all 25 conversations with hasMore=false, got %d (hasMore=%v)", len(pagePayload.Conversations), pagePayload.HasMore)
+	}
+
+	// Search escapes literal '%' and enforces owner isolation.
+	searchRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant/conversations?q="+url.QueryEscape("50%"))).
+		AssertOK()
+	if err := json.Unmarshal([]byte(searchRes.Body), &pagePayload); err != nil {
+		t.Fatalf("decode search payload: %v", err)
+	}
+	if len(pagePayload.Conversations) != 1 || pagePayload.Conversations[0].ID != percentID {
+		t.Fatalf("expected only %s for literal 50%% search, got %#v", percentID, pagePayload.Conversations)
+	}
+
+	// Rename validation: blank/whitespace title and >120 rune title fail with 422.
+	client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "   \t\n  ",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": strings.Repeat("a", assistant.MaxConversationTitleLength+1),
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	// Cross-user rename returns 404.
+	client.ActingAs(&other).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "Stolen title",
+		}).
+		AssertNotFound()
+
+	beforeRename, err := ai.Conversations().Find(client.Context(), ai.ConversationID(percentID), assistant.OwnerForMembership(ownerMembership))
+	if err != nil {
+		t.Fatalf("load conversation before rename: %v", err)
+	}
+
+	// Valid rename collapses whitespace and preserves updated_at unchanged.
+	var renamePayload struct {
+		Conversation struct {
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			UpdatedAt *string `json:"updated_at"`
+		} `json:"conversation"`
+	}
+	renameRes := client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "  Renamed   feed\n\treview  ",
+		}).
+		AssertOK()
+	if err := json.Unmarshal([]byte(renameRes.Body), &renamePayload); err != nil {
+		t.Fatalf("decode rename payload: %v", err)
+	}
+	if renamePayload.Conversation.Title != "Renamed feed review" {
+		t.Fatalf("expected collapsed title, got %q", renamePayload.Conversation.Title)
+	}
+
+	afterRename, err := ai.Conversations().Find(client.Context(), ai.ConversationID(percentID), assistant.OwnerForMembership(ownerMembership))
+	if err != nil {
+		t.Fatalf("load conversation after rename: %v", err)
+	}
+	if afterRename.Title != "Renamed feed review" {
+		t.Fatalf("expected persisted title, got %q", afterRename.Title)
+	}
+	if !afterRename.UpdatedAt.Equal(beforeRename.UpdatedAt) {
+		t.Fatalf("expected updated_at preserved (%s), got %s", beforeRename.UpdatedAt, afterRename.UpdatedAt)
+	}
+
+	// Repeating the same title is idempotent.
+	client.ActingAs(&owner).
+		PatchJSON(middleware.TeamPath(team.Slug, "assistant/conversations/"+percentID), map[string]any{
+			"title": "Renamed feed review",
+		}).
+		AssertOK()
+}
+
+func TestAssistantWorkspaceReferenceParsing(t *testing.T) {
+	client := assistantWANewClient(t, false)
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Alpha Farm", "alpha-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Organic Acres Farm", "organic-acres-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Limits Holdings", "limits-holdings", enums.WorkspacePlanInvestor, owner)
+
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("OK"),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Show open tasks"},
+		}),
+	)
+
+	// Generic farm phrase must NOT be intercepted as an unmatched workspace notice.
+	genericRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "For a UI display check only (do not record or modify any farm data), reply with OK.",
+		}).
+		AssertOK()
+	if strings.Contains(genericRes.Body, `"workspace_notice"`) || strings.Contains(genericRes.Body, `"unmatched"`) {
+		t.Fatalf("expected generic farm phrase to reach assistant, got: %s", genericRes.Body)
+	}
+	if !strings.Contains(genericRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] sentinel for generic farm phrase, got: %s", genericRes.Body)
+	}
+
+	// Generic organic farm phrase must NOT route via partial match to Organic Acres Farm.
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Rotate crops and compost regularly."),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{
+			Suggestions: []string{"Show open tasks"},
+		}),
+	)
+	organicGenericRes := client.ActingAs(&owner).
+		PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+			"message": "How do I improve my organic farm practices?",
+		}).
+		AssertOK()
+	if strings.Contains(organicGenericRes.Body, `"workspace_notice"`) ||
+		strings.Contains(organicGenericRes.Body, `"unmatched"`) ||
+		strings.Contains(organicGenericRes.Body, `"switched"`) {
+		t.Fatalf("expected generic organic farm phrase to stay in current workspace, got: %s", organicGenericRes.Body)
+	}
+	if !strings.Contains(organicGenericRes.Body, "[DONE]") {
+		t.Fatalf("expected SSE [DONE] sentinel for generic organic farm phrase, got: %s", organicGenericRes.Body)
+	}
+
+	commercialFarm := models.Farm{TeamID: team.ID, Name: "Acme Commercial Farm", FarmType: "crop", Status: "active"}
+	if err := model.Create(client.Context(), &commercialFarm); err != nil {
+		t.Fatalf("create commercial farm: %v", err)
+	}
+
+	// Explicit references to inaccessible/unknown farms must still return workspace_notice (unmatched).
+	for _, tc := range []struct {
+		message   string
+		reference string
+	}{
+		{message: "How are expenses on Nonexistent Farm?", reference: "Nonexistent Farm"},
+		{message: "Check Will's Farm", reference: "Will's Farm"},
+		{message: "Show expenses on May Farm", reference: "May Farm"},
+		{message: "Show expenses on Acme Organic Farm", reference: "Acme Organic Farm"},
+		{message: "Show expenses on Small Organic Farm", reference: "Small Organic Farm"},
+		{message: "Check No Limits Farm", reference: "No Limits Farm"},
+	} {
+		unmatchedRes := client.ActingAs(&owner).
+			PostJSON(middleware.TeamPath(team.Slug, "assistant/messages"), map[string]any{
+				"message": tc.message,
+			}).
+			AssertOK()
+
+		var notice struct {
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Reference string `json:"reference"`
+		}
+		if err := json.Unmarshal([]byte(unmatchedRes.Body), &notice); err != nil {
+			t.Fatalf("decode unmatched notice for %q (%s): %v", tc.message, unmatchedRes.Body, err)
+		}
+		if notice.Type != "workspace_notice" || notice.Status != "unmatched" || notice.Reference != tc.reference {
+			t.Fatalf("unexpected unmatched notice for %q: %+v (body=%s)", tc.message, notice, unmatchedRes.Body)
+		}
+	}
+}
+
+func TestWhatsappPendingApprovalResolvesAtStarterQuotaWithOtherEnabledWorkspace(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	starterTeam, starterMembership := assistantWASeedWorkspace(t, client, "Starter Approval Farm", "starter-approval-farm", enums.WorkspacePlanStarter, owner)
+	proTeam, _ := assistantWASeedWorkspace(t, client, "Pro Fallback Farm", "pro-fallback-farm", enums.WorkspacePlanPro, owner)
+	assistantWASeedStarterQuotaExhausted(t, client, starterTeam, owner)
+
+	var (
+		mu           sync.Mutex
+		sentPayloads []map[string]any
+	)
+	httpclienttest.New(client).Respond(
+		"https://graph.facebook.com/*",
+		httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+			if strings.HasSuffix(req.URL, "/messages") {
+				var body map[string]any
+				if json.Unmarshal(req.Body, &body) == nil {
+					mu.Lock()
+					sentPayloads = append(sentPayloads, body)
+					mu.Unlock()
+				}
+			}
+			return httpclienttest.JSON(map[string]any{"messages": []map[string]string{{"id": "wamid.out"}}})
+		}),
+	)
+
+	now := date.Now(client.Context()).UTC()
+	ownerUserID := assistant.OwnerForMembership(starterMembership).UserID
+
+	seedPendingConv := func(convID, callID string) {
+		t.Helper()
+		pendingState := fmt.Sprintf(`{"agent":"farmwell-assistant","conversation_id":"%s","messages":[],"pending":[{"call_id":"%s","tool_name":"RecordExpenseTool","arguments":{"amount":"100.00"},"message":"Record expense?"}],"step_number":1}`, convID, callID)
+		if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+			"id":            convID,
+			"user_id":       ownerUserID,
+			"agent":         agents.FarmwellAssistantName,
+			"title":         "Pending WhatsApp Approval",
+			"pending_state": pendingState,
+			"created_at":    now,
+			"updated_at":    now,
+		}); err != nil {
+			t.Fatalf("insert pending conversation %s: %v", convID, err)
+		}
+	}
+
+	// Expect ONLY FarmwellAssistantName resumes — zero follow-up suggestion LLM calls at exhausted Starter quota.
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+
+	// Sub-case A: session is currently on starterTeam with exhausted quota while proTeam is also enabled.
+	convA := "aaaaaaaa-1111-2222-3333-444444444401"
+	seedPendingConv(convA, "call_wa_5th")
+	isActive := true
+	session := models.WhatsappAssistantSession{
+		WaID:           "2348099990001",
+		UserID:         owner.ID,
+		TeamID:         &starterTeam.ID,
+		ConversationID: &convA,
+		IsActive:       &isActive,
+		LastInboundAt:  &now,
+	}
+	if err := model.Create(client.Context(), &session); err != nil {
+		t.Fatalf("create whatsapp session: %v", err)
+	}
+
+	eventA := models.WhatsappInboundEvent{
+		Wamid:       "wamid.appr.a",
+		WaID:        session.WaID,
+		MessageType: "interactive",
+		Status:      "queued",
+	}
+	if err := model.Create(client.Context(), &eventA); err != nil {
+		t.Fatalf("create event A: %v", err)
+	}
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Cancelled Starter approval A."),
+	)
+
+	client.Attempt(jobs.ProcessWhatsappAssistantMessage{
+		EventID: eventA.ID,
+		Payload: map[string]any{
+			"id":   eventA.Wamid,
+			"from": session.WaID,
+			"type": "interactive",
+			"interactive": map[string]any{
+				"button_reply": map[string]any{"id": "wa_appr:reject:call_wa_5th", "title": "Decline"},
+			},
+		},
+	}).AssertSucceeded()
+
+	client.Refresh(&session)
+	if session.TeamID == nil || *session.TeamID != starterTeam.ID || session.ConversationID == nil || *session.ConversationID != convA {
+		t.Fatalf("expected session to stay on starterTeam (%d) conv %s, got team=%v conv=%v", starterTeam.ID, convA, session.TeamID, session.ConversationID)
+	}
+	mu.Lock()
+	var sawReplyA bool
+	for _, p := range sentPayloads {
+		textObj, _ := p["text"].(map[string]any)
+		body, _ := textObj["body"].(string)
+		if strings.Contains(body, "Cancelled Starter approval A.") {
+			sawReplyA = true
+		}
+		if strings.Contains(body, "no longer awaiting approval") {
+			mu.Unlock()
+			t.Fatalf("unexpected expired approval notice in sub-case A: %+v", sentPayloads)
+		}
+	}
+	sentPayloads = nil
+	mu.Unlock()
+	if !sawReplyA {
+		t.Fatalf("expected resumed reply for sub-case A")
+	}
+
+	// Sub-case B: session switched to proTeam, while starterTeam's pending approval is stored in workspace_conversations.
+	convB := "bbbbbbbb-1111-2222-3333-444444444402"
+	seedPendingConv(convB, "call_wa_saved")
+	savedMap := db.NewJSON(map[string]string{
+		strconv.FormatInt(starterTeam.ID, 10): convB,
+	})
+	if err := model.Update(client.Context(), &session, db.Values{
+		"team_id":                 proTeam.ID,
+		"conversation_id":         nil,
+		"workspace_conversations": &savedMap,
+	}); err != nil {
+		t.Fatalf("update session for sub-case B: %v", err)
+	}
+
+	eventB := models.WhatsappInboundEvent{
+		Wamid:       "wamid.appr.b",
+		WaID:        session.WaID,
+		MessageType: "interactive",
+		Status:      "queued",
+	}
+	if err := model.Create(client.Context(), &eventB); err != nil {
+		t.Fatalf("create event B: %v", err)
+	}
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Cancelled Starter approval B."),
+	)
+
+	client.Attempt(jobs.ProcessWhatsappAssistantMessage{
+		EventID: eventB.ID,
+		Payload: map[string]any{
+			"id":   eventB.Wamid,
+			"from": session.WaID,
+			"type": "interactive",
+			"interactive": map[string]any{
+				"button_reply": map[string]any{"id": "wa_appr:reject:call_wa_saved", "title": "Decline"},
+			},
+		},
+	}).AssertSucceeded()
+
+	mu.Lock()
+	var sawReplyB bool
+	for _, p := range sentPayloads {
+		textObj, _ := p["text"].(map[string]any)
+		body, _ := textObj["body"].(string)
+		if strings.Contains(body, "Cancelled Starter approval B.") {
+			sawReplyB = true
+		}
+		if strings.Contains(body, "no longer awaiting approval") {
+			mu.Unlock()
+			t.Fatalf("unexpected expired approval notice in sub-case B: %+v", sentPayloads)
+		}
+	}
+	mu.Unlock()
+	if !sawReplyB {
+		t.Fatalf("expected resumed reply for sub-case B")
+	}
 }
 
 type waRecordedMediaUpload struct {

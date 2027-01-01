@@ -25,6 +25,9 @@ import (
 func RecordPromptedUsage(ctx context.Context, ev ai.Prompted) error {
 	safelyRecordAI(ctx, func() error {
 		uc, _ := classifiers.UsageContextFrom(ctx)
+		if uc.SkipUsage {
+			return nil
+		}
 		feature := uc.Feature
 		if !feature.Valid() {
 			feature = enums.AiUsageFeatureOther
@@ -114,6 +117,9 @@ func RecordPromptedUsage(ctx context.Context, ev ai.Prompted) error {
 func RecordPromptFailedUsage(ctx context.Context, ev ai.PromptFailed) error {
 	safelyRecordAI(ctx, func() error {
 		uc, _ := classifiers.UsageContextFrom(ctx)
+		if uc.SkipUsage {
+			return nil
+		}
 		feature := uc.Feature
 		if !feature.Valid() {
 			feature = enums.AiUsageFeatureOther
@@ -175,6 +181,9 @@ func RecordPromptFailedUsage(ctx context.Context, ev ai.PromptFailed) error {
 func RecordClassifiedUsage(ctx context.Context, ev ai.Classified) error {
 	safelyRecordAI(ctx, func() error {
 		uc, _ := classifiers.UsageContextFrom(ctx)
+		if uc.SkipUsage {
+			return nil
+		}
 		feature := uc.Feature
 		if !feature.Valid() {
 			feature = enums.AiUsageFeatureOther
@@ -260,6 +269,9 @@ func RecordClassifiedUsage(ctx context.Context, ev ai.Classified) error {
 func RecordClassificationFailedUsage(ctx context.Context, ev ai.ClassificationFailed) error {
 	safelyRecordAI(ctx, func() error {
 		uc, _ := classifiers.UsageContextFrom(ctx)
+		if uc.SkipUsage {
+			return nil
+		}
 		feature := uc.Feature
 		if !feature.Valid() {
 			feature = enums.AiUsageFeatureOther
@@ -356,6 +368,9 @@ func recordMediaUsage(
 ) error {
 	safelyRecordAI(ctx, func() error {
 		uc, _ := classifiers.UsageContextFrom(ctx)
+		if uc.SkipUsage {
+			return nil
+		}
 		feature := uc.Feature
 		if !feature.Valid() {
 			feature = enums.AiUsageFeatureOther
@@ -451,6 +466,9 @@ func recordMediaFailedUsage(
 ) error {
 	safelyRecordAI(ctx, func() error {
 		uc, _ := classifiers.UsageContextFrom(ctx)
+		if uc.SkipUsage {
+			return nil
+		}
 		feature := uc.Feature
 		if !feature.Valid() {
 			feature = enums.AiUsageFeatureOther

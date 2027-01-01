@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -184,6 +185,19 @@ func (j ProcessWhatsappAssistantMessage) process(
 			preferred = &t
 		}
 	}
+	if strings.HasPrefix(interactiveID, "wa_appr:") {
+		if targetCtx := j.resolvePendingApprovalContext(ctx, session, preferred, &user, interactiveID); targetCtx != nil {
+			now := date.Now(ctx).UTC()
+			if err := model.Update(ctx, session, db.Values{"last_inbound_at": now}); err != nil {
+				return err
+			}
+			session.LastInboundAt = &now
+			if err := j.executeApprovalReply(ctx, session, preferred, targetCtx, &user, client); err != nil {
+				return err
+			}
+			return j.markEvent(ctx, event, "processed", "")
+		}
+	}
 	team, err := j.resolveActiveTeam(ctx, &user, preferred)
 	if err != nil {
 		return err
@@ -195,15 +209,31 @@ func (j ProcessWhatsappAssistantMessage) process(
 
 	now := date.Now(ctx).UTC()
 	updates := db.Values{"last_inbound_at": now}
-	if session.TeamID == nil || *session.TeamID != team.ID {
+	switchingTeam := session.TeamID == nil || *session.TeamID != team.ID
+	var updatedConvMapPtr *db.JSON[map[string]string]
+	if switchingTeam {
+		convMap := session.WorkspaceConversationMap()
+		if session.TeamID != nil && session.ConversationID != nil && strings.TrimSpace(*session.ConversationID) != "" {
+			convMap[strconv.FormatInt(*session.TeamID, 10)] = *session.ConversationID
+		}
+		if len(convMap) > 0 {
+			jMap := db.NewJSON(convMap)
+			updates["workspace_conversations"] = &jMap
+			updatedConvMapPtr = &jMap
+		}
 		updates["team_id"] = team.ID
 		updates["conversation_id"] = nil
-		session.TeamID = &team.ID
-		session.ConversationID = nil
 	}
-	session.LastInboundAt = &now
 	if err := model.Update(ctx, session, updates); err != nil {
 		return err
+	}
+	session.LastInboundAt = &now
+	if switchingTeam {
+		session.TeamID = &team.ID
+		session.ConversationID = nil
+		if updatedConvMapPtr != nil {
+			session.WorkspaceConversations = updatedConvMapPtr
+		}
 	}
 
 	membership, err := model.Query[models.Membership]().
@@ -519,8 +549,8 @@ func (j ProcessWhatsappAssistantMessage) resolveActiveTeam(ctx context.Context, 
 	if preferred != nil && preferred.DeletedAt == nil {
 		belongs, err := teams.BelongsToTeam(ctx, user, preferred)
 		if err == nil && belongs {
-			plan, pErr := teams.ResolveWorkspacePlan(ctx, preferred)
-			if pErr == nil && plan.AllowsAssistant() {
+			ent, pErr := teams.ResolveWorkspaceEntitlement(ctx, preferred)
+			if pErr == nil && ent.CanUseAssistant {
 				return preferred, nil
 			}
 		}
@@ -845,22 +875,22 @@ func (j ProcessWhatsappAssistantMessage) handleApprovalReply(
 	interactiveID string,
 	client *services.WhatsappCloudClient,
 ) error {
-	parts := strings.SplitN(interactiveID, ":", 3)
-	action := ""
-	target := ""
-	if len(parts) >= 2 {
-		action = parts[1]
-	}
-	if len(parts) >= 3 {
-		target = parts[2]
-	}
+	_ = team
+	_ = user
+	_ = membership
+	_ = interactiveID
+	return client.SendText(ctx, session.WaID, "That pending action is no longer awaiting approval.")
+}
 
-	targetCtx := j.resolveApprovalContext(ctx, session, team, user, membership, action, target)
-	if targetCtx == nil {
-		return client.SendText(ctx, session.WaID, "That pending action is no longer awaiting approval.")
-	}
-
-	switched := targetCtx.team.ID != team.ID
+func (j ProcessWhatsappAssistantMessage) executeApprovalReply(
+	ctx context.Context,
+	session *models.WhatsappAssistantSession,
+	currentTeam *models.Team,
+	targetCtx *waApprovalContext,
+	user *models.User,
+	client *services.WhatsappCloudClient,
+) error {
+	switched := currentTeam == nil || targetCtx.team.ID != currentTeam.ID
 	if switched {
 		if _, _, err := j.switchSessionTeam(ctx, session, targetCtx.team, user); err != nil {
 			return err
@@ -878,6 +908,7 @@ func (j ProcessWhatsappAssistantMessage) handleApprovalReply(
 	}
 
 	resp, err := def.Resume(ai.ConversationID(targetCtx.conversationID), targetCtx.decisions, assistant.OwnerForMembership(targetCtx.membership)).
+		Provider(assistant.AssistantProvider(turnCtx)).
 		Model(assistant.AssistantModel(turnCtx)).
 		Timeout(65 * time.Second).
 		Run(turnCtx)
@@ -888,24 +919,38 @@ func (j ProcessWhatsappAssistantMessage) handleApprovalReply(
 	return j.deliverAgentResponse(ctx, session, targetCtx.team, user, "Approval decision", resp, client, switched, "", waTurnVoiceContext{})
 }
 
-func (j ProcessWhatsappAssistantMessage) resolveApprovalContext(
+func (j ProcessWhatsappAssistantMessage) resolvePendingApprovalContext(
 	ctx context.Context,
 	session *models.WhatsappAssistantSession,
-	activeTeam *models.Team,
+	preferred *models.Team,
 	user *models.User,
-	activeMembership models.Membership,
-	action string,
-	target string,
+	interactiveID string,
 ) *waApprovalContext {
-	if session.ConversationID != nil && *session.ConversationID != "" {
-		owner := assistant.OwnerForMembership(activeMembership)
-		if pending, err := assistant.PendingApprovalsFor(ctx, *session.ConversationID, owner); err == nil {
-			if dec, ok := matchApprovalDecisions(pending, *session.ConversationID, action, target); ok {
-				return &waApprovalContext{
-					team:           activeTeam,
-					membership:     activeMembership,
-					conversationID: *session.ConversationID,
-					decisions:      dec,
+	parts := strings.SplitN(interactiveID, ":", 3)
+	action := ""
+	target := ""
+	if len(parts) >= 2 {
+		action = parts[1]
+	}
+	if len(parts) >= 3 {
+		target = parts[2]
+	}
+
+	if preferred != nil && preferred.DeletedAt == nil &&
+		session.ConversationID != nil && strings.TrimSpace(*session.ConversationID) != "" {
+		if m, err := model.Query[models.Membership]().
+			WhereEq("team_id", preferred.ID).
+			WhereEq("user_id", user.ID).
+			First(ctx); err == nil {
+			owner := assistant.OwnerForMembership(m)
+			if pending, err := assistant.PendingApprovalsFor(ctx, *session.ConversationID, owner); err == nil {
+				if dec, ok := matchApprovalDecisions(pending, *session.ConversationID, action, target); ok {
+					return &waApprovalContext{
+						team:           preferred,
+						membership:     m,
+						conversationID: *session.ConversationID,
+						decisions:      dec,
+					}
 				}
 			}
 		}
@@ -916,25 +961,31 @@ func (j ProcessWhatsappAssistantMessage) resolveApprovalContext(
 		return nil
 	}
 
-	enabled, err := assistant.AssistantEnabledTeams(ctx, user)
-	if err != nil {
-		return nil
+	teamIDs := make([]int64, 0, len(savedMap))
+	for teamIDKey := range savedMap {
+		if id, err := strconv.ParseInt(teamIDKey, 10, 64); err == nil && id > 0 {
+			teamIDs = append(teamIDs, id)
+		}
 	}
-	byID := make(map[int64]models.Team, len(enabled))
-	for _, t := range enabled {
-		byID[t.ID] = t
-	}
+	sort.Slice(teamIDs, func(i, j int) bool { return teamIDs[i] < teamIDs[j] })
 
-	for teamIDKey, convID := range savedMap {
-		teamID, _ := strconv.ParseInt(teamIDKey, 10, 64)
-		if teamID == activeTeam.ID && session.ConversationID != nil && convID == *session.ConversationID {
+	for _, teamID := range teamIDs {
+		convID := strings.TrimSpace(savedMap[strconv.FormatInt(teamID, 10)])
+		if convID == "" {
 			continue
 		}
-		candTeam, ok := byID[teamID]
-		if !ok {
+		if preferred != nil && teamID == preferred.ID &&
+			session.ConversationID != nil && convID == strings.TrimSpace(*session.ConversationID) {
 			continue
 		}
-		candMembership, err := model.Query[models.Membership]().WhereEq("team_id", candTeam.ID).WhereEq("user_id", user.ID).First(ctx)
+		candTeam, err := model.Find[models.Team](ctx, teamID)
+		if err != nil || candTeam.DeletedAt != nil {
+			continue
+		}
+		candMembership, err := model.Query[models.Membership]().
+			WhereEq("team_id", candTeam.ID).
+			WhereEq("user_id", user.ID).
+			First(ctx)
 		if err != nil {
 			continue
 		}
@@ -1203,6 +1254,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	convID := ai.ConversationID(convIDStr)
 
 	pending := def.Prompt(text).
+		Provider(assistant.AssistantProvider(turnCtx)).
 		Model(selectedModel).
 		Timeout(65*time.Second).
 		Conversation(convID, assistant.OwnerForMembership(membership))
@@ -1548,6 +1600,9 @@ func (j ProcessWhatsappAssistantMessage) sendVoiceBestEffort(
 }
 
 func (j ProcessWhatsappAssistantMessage) suggestFollowUpButtons(ctx context.Context, team *models.Team, user *models.User, userPrompt, assistantReply string) []services.WhatsAppReplyButton {
+	if ent, err := teams.ResolveWorkspaceEntitlement(ctx, team); err != nil || !ent.CanUseAssistant {
+		return nil
+	}
 	sugCtx := agents.WithSuggestFollowUpsContext(
 		permission.WithTeam(auth.WithUser(ctx, user), strconv.FormatInt(team.ID, 10)),
 		*team,

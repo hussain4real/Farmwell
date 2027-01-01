@@ -2,7 +2,7 @@
 
 ## Foundational Context
 
-Farmwell is a **Laravel Go v0.5.0** web application running on **Go 1.27** with **Inertia.js v3**, **React 19**, **TypeScript**, and **Tailwind CSS v4**.
+Farmwell is a **Laravel Go v0.7.0** web application running on **Go 1.27** with **Inertia.js v3**, **React 19**, **TypeScript**, and **Tailwind CSS v4**.
 
 Before relying on a package API, confirm the installed version:
 - Go modules: inspect `go.mod` (note `replace github.com/spatie/laravel-backup-go => ./third_party/laravel-backup-go`).

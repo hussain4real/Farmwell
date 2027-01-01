@@ -221,7 +221,7 @@ func BuildFarmDetailPageData(ctx context.Context, team models.Team, farm models.
 		})
 	}
 
-	var financeSummary map[string]any
+	var financeSummary any
 	if canViewFinance {
 		expenses, err := model.Query[models.Expense]().
 			WhereEq("farm_id", loaded.ID).

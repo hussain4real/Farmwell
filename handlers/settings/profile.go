@@ -2,6 +2,7 @@ package settings
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	billingactions "app/actions/billing"
+	teamactions "app/actions/teams"
 	"app/models"
 	"app/services"
 	"app/support"
@@ -186,11 +189,42 @@ func DestroyProfile(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	if err := auth.Logout(r); err != nil {
+	candidateTeamIDs, err := teamactions.CandidateTeamIDsWithoutOtherBillingAdmins(r, user)
+	if err != nil {
+		slog.WarnContext(r, "Failed to list candidate workspaces before account deletion billing sync.",
+			"user_id", user.ID,
+			"error", err,
+		)
+	} else {
+		for _, teamID := range candidateTeamIDs {
+			if _, recErr := billingactions.ReconcilePendingSubscriptionCreateForTeam(r, teamID); recErr != nil {
+				slog.WarnContext(r, "Failed to correlate pending Paystack subscription.create event before account deletion.",
+					"user_id", user.ID,
+					"team_id", teamID,
+					"error", recErr,
+				)
+			}
+		}
+	}
+
+	queuedTeamIDs, err := teamactions.DeleteUserAccount(r, user)
+	if err != nil {
+		if errors.Is(err, teamactions.ErrTeamHasPendingBillingSync) {
+			return web.Invalid("password", "Cannot delete your account while a workspace's recurring Paystack subscription is still syncing. Please try again shortly or cancel recurring billing first.")
+		}
 		return web.Fail(err)
 	}
 
-	if err := model.Delete(r, user); err != nil {
+	for _, teamID := range queuedTeamIDs {
+		if _, cleanupErr := billingactions.RetryPendingSubscriptionCleanupsForTeam(r, teamID); cleanupErr != nil {
+			slog.WarnContext(r, "Failed to disable recurring Paystack subscription immediately after account deletion; will retry.",
+				"team_id", teamID,
+				"error", cleanupErr,
+			)
+		}
+	}
+
+	if err := auth.LogoutCurrentDevice(r); err != nil {
 		return web.Fail(err)
 	}
 

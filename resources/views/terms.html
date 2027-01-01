@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="{{.Locale}}">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Terms of Service — {{.AppName}}</title>
+        <style>
+            :root {
+                color-scheme: light;
+                --bg: #f6f7f5;
+                --surface: #ffffff;
+                --text: #18221c;
+                --muted: #526158;
+                --border: #dfe5df;
+                --brand: #154c33;
+                --brand-soft: #e8f1ec;
+                --callout-bg: #f2f7f4;
+                --callout-border: #154c33;
+            }
+
+            * {
+                box-sizing: border-box;
+            }
+
+            body {
+                margin: 0;
+                font-family:
+                    'Instrument Sans',
+                    ui-sans-serif,
+                    system-ui,
+                    -apple-system,
+                    sans-serif;
+                background: var(--bg);
+                color: var(--text);
+                line-height: 1.65;
+            }
+
+            header {
+                background: var(--brand);
+                color: #ffffff;
+                padding: 2rem 1.25rem;
+            }
+
+            .container {
+                max-width: 50rem;
+                margin: 0 auto;
+            }
+
+            .back-link {
+                display: inline-block;
+                color: #d1fae5;
+                text-decoration: none;
+                font-size: 0.875rem;
+                font-weight: 500;
+                margin-bottom: 0.75rem;
+            }
+
+            .back-link:hover {
+                text-decoration: underline;
+            }
+
+            h1 {
+                margin: 0;
+                font-size: 1.875rem;
+                line-height: 1.2;
+                font-weight: 600;
+            }
+
+            .subtitle {
+                margin: 0.5rem 0 0;
+                color: #d1fae5;
+                font-size: 0.95rem;
+            }
+
+            main {
+                padding: 2rem 1.25rem 3.5rem;
+            }
+
+            article {
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 1rem;
+                padding: 2rem;
+            }
+
+            h2 {
+                margin: 1.75rem 0 0.5rem;
+                font-size: 1.125rem;
+                font-weight: 600;
+                color: var(--brand);
+            }
+
+            h2:first-child {
+                margin-top: 0;
+            }
+
+            p,
+            li {
+                color: var(--muted);
+                font-size: 0.95rem;
+            }
+
+            ul {
+                margin: 0.5rem 0 0;
+                padding-left: 1.25rem;
+            }
+
+            li + li {
+                margin-top: 0.35rem;
+            }
+
+            a {
+                color: var(--brand);
+            }
+
+            .badge {
+                display: inline-block;
+                background: var(--brand-soft);
+                color: var(--brand);
+                font-size: 0.75rem;
+                font-weight: 600;
+                padding: 0.2rem 0.6rem;
+                border-radius: 9999px;
+                margin-bottom: 1rem;
+            }
+
+            .callout {
+                margin: 1rem 0 0;
+                padding: 1rem 1.15rem;
+                background: var(--callout-bg);
+                border-left: 4px solid var(--callout-border);
+                border-radius: 0.5rem;
+            }
+
+            .callout p {
+                margin: 0;
+                color: var(--text);
+                font-weight: 500;
+            }
+
+            footer {
+                margin-top: 2rem;
+                padding-top: 1.25rem;
+                border-top: 1px solid var(--border);
+                font-size: 0.85rem;
+                color: var(--muted);
+            }
+
+            @media (max-width: 640px) {
+                article {
+                    padding: 1.35rem;
+                }
+            }
+        </style>
+        {{if .GAMeasurementID}}
+        <script async src="https://www.googletagmanager.com/gtag/js?id={{.GAMeasurementID}}"></script>
+        <script>
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            window.gtag = gtag;
+            gtag('js', new Date());
+            var safePath = '/';
+            var safeLocation = window.location.origin + '/';
+            var safeReferrer = '';
+            try {
+                var parsedUrl = new URL(window.location.href);
+                var allowedParams = { utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1, utm_id: 1, plan: 1, billing: 1, tab: 1, period: 1, range: 1 };
+                var safeParams = new URLSearchParams();
+                parsedUrl.searchParams.forEach(function(value, key) {
+                    if (allowedParams[key]) safeParams.append(key, value);
+                });
+                var safeQuery = safeParams.toString();
+                safePath = safeQuery ? (parsedUrl.pathname || '/') + '?' + safeQuery : (parsedUrl.pathname || '/');
+                safeLocation = parsedUrl.origin + safePath;
+                if (document.referrer) {
+                    var parsedReferrer = new URL(document.referrer);
+                    if (parsedReferrer.protocol === 'http:' || parsedReferrer.protocol === 'https:') {
+                        safeReferrer = parsedReferrer.origin + '/';
+                    }
+                }
+            } catch (e) {}
+            gtag('set', { page_location: safeLocation, page_path: safePath, page_referrer: safeReferrer });
+            gtag('config', '{{.GAMeasurementID}}');
+        </script>
+        {{end}}
+    </head>
+    <body>
+        <header>
+            <div class="container">
+                <a href="/" class="back-link">&larr; Back to {{.AppName}}</a>
+                <h1>Terms of Service</h1>
+                <p class="subtitle">
+                    {{.AppName}} &middot; Operated by Contribution Tracker Technologies
+                </p>
+            </div>
+        </header>
+
+        <main>
+            <div class="container">
+                <article>
+                    <span class="badge">Effective Date: December 27, 2026</span>
+
+                    <h2>1. Acceptance &amp; Eligibility</h2>
+                    <p>
+                        These Terms of Service govern your access to and use of
+                        <strong>{{.AppName}}</strong> (accessible at
+                        <strong>farmwell.app</strong> and
+                        <strong>app.farmwell.app</strong>), operated by
+                        <strong>Contribution Tracker Technologies</strong>. By
+                        creating an account, joining a farm workspace, or using
+                        the optional WhatsApp Assistant, you agree to these
+                        Terms. You must be at least 18 years old and authorized
+                        to act on behalf of yourself or the farm, agribusiness,
+                        or investor entity represented by your workspace.
+                    </p>
+
+                    <h2>2. 60-Day Free Trial</h2>
+                    <ul>
+                        <li>
+                            Eligible new workspaces may activate a one-time
+                            <strong>60-day free trial</strong> of paid features
+                            (such as Pro Farm or Investor / Pilot) with no
+                            payment card required up front.
+                        </li>
+                        <li>
+                            When your 60-day trial ends without an active paid
+                            subscription, your workspace automatically moves to
+                            the <strong>Starter (Free)</strong> plan limits.
+                            <strong>Your farm records are never deleted</strong>
+                            on trial expiration; you may export records or
+                            upgrade whenever you are ready.
+                        </li>
+                    </ul>
+
+                    <h2>3. Subscriptions, Paystack Billing &amp; Cancellation</h2>
+                    <ul>
+                        <li>
+                            Paid plans are billed in
+                            <strong>Nigerian Naira (NGN)</strong> on a monthly
+                            or annual recurring basis via
+                            <strong>Paystack</strong>. Any USD figures shown on
+                            our marketing or pricing pages are approximate
+                            reference conversions only; actual settlement is
+                            processed in NGN at the listed plan price (plus any
+                            currency conversion fees charged by your card
+                            issuer).
+                        </li>
+                        <li>
+                            Subscriptions renew automatically unless canceled
+                            before the end of the current billing period.
+                            Workspace owners or billing admins can cancel or
+                            update payment details anytime from
+                            <strong>Workspace Billing</strong> using the
+                            Paystack management link. Cancellation takes effect
+                            at the end of the paid period, and partial-period
+                            refunds are not offered except where required by
+                            applicable law.
+                        </li>
+                        <li>
+                            If a recurring renewal fails, we provide a
+                            <strong>7-day grace period</strong> before moving
+                            the workspace to Starter (Free) limits. Historical
+                            farm logs, financial entries, and evidence remain
+                            preserved.
+                        </li>
+                    </ul>
+
+                    <h2>4. User Data Ownership &amp; Exports</h2>
+                    <p>
+                        You retain full ownership of all operational logs,
+                        production cycles, inventory entries, budgets, expenses,
+                        investor agreements, and uploaded evidence submitted to
+                        your workspace. You grant Contribution Tracker
+                        Technologies a limited license to host, back up,
+                        process, and display this data strictly to provide
+                        {{.AppName}} to your authorized workspace members and
+                        invited investors. You may export eligible records in
+                        Excel or PDF formats directly from the application or
+                        request assistance at
+                        <a href="mailto:support@farmwell.app">support@farmwell.app</a>.
+                    </p>
+
+                    <h2>5. WhatsApp Assistant &amp; AI Acceptable Use</h2>
+                    <ul>
+                        <li>
+                            Linking WhatsApp Assistant is optional and subject
+                            to your plan&rsquo;s monthly prompt limits and Meta
+                            WhatsApp messaging policies. You are responsible for
+                            keeping your phone number, linked session, and
+                            one-time login codes secure.
+                        </li>
+                        <li>
+                            AI-generated replies, drafts, and summaries are
+                            assistive tools that can contain inaccuracies. You
+                            must review suggested writes, financial
+                            categorizations, and AI-drafted investor summaries
+                            before saving or publishing, and consult licensed
+                            veterinarians or agronomists for critical animal
+                            health or crop decisions.
+                        </li>
+                        <li>
+                            You may not use {{.AppName}}, WhatsApp Assistant, or
+                            AI features to send spam, harass others, upload
+                            unlawful or infringing content, attempt unauthorized
+                            access to other workspaces, or abuse API/webhook
+                            quotas. We may suspend abusive sessions or accounts
+                            to protect platform integrity.
+                        </li>
+                    </ul>
+
+                    <h2>6. Non-Custodial Platform Disclaimer</h2>
+                    <div class="callout">
+                        <p>
+                            {{.AppName}} is record-keeping and workflow software
+                            only. It tracks external farm funding, capital
+                            recovery balances, approval records, and payout
+                            calculations reported by users. {{.AppName}} does
+                            not hold, collect, escrow, pool, transmit, or
+                            disburse investor funds, and is not a bank,
+                            custodian, broker, or fund manager.
+                        </p>
+                    </div>
+                    <p>
+                        All capital transfers between investors and farm
+                        operators occur externally outside {{.AppName}}.
+                        Nothing on {{.AppName}}, its pricing pages, investor
+                        portal, or AI summaries constitutes legal, tax,
+                        accounting, audit, or investment advice. Farm operators
+                        and investors remain solely responsible for their
+                        contracts, regulatory compliance, due diligence, and
+                        dispute resolution.
+                    </p>
+
+                    <h2>7. Service Availability &amp; Changes</h2>
+                    <p>
+                        We aim to keep {{.AppName}} reliable and secure,
+                        including offline-queued field logging where supported,
+                        but the service is provided on an &ldquo;as is&rdquo;
+                        and &ldquo;as available&rdquo; basis without guarantee
+                        of uninterrupted uptime. To the maximum extent permitted
+                        by law, Contribution Tracker Technologies is not liable
+                        for indirect, incidental, or consequential losses, crop
+                        or livestock losses, or disputes arising from external
+                        funding agreements. We may update these Terms from time
+                        to time and will post the revised effective date here.
+                    </p>
+
+                    <h2>8. Contact</h2>
+                    <p>
+                        Questions about these Terms, billing, or your workspace
+                        may be directed to
+                        <a href="mailto:support@farmwell.app">support@farmwell.app</a>.
+                        See our <a href="/privacy">Privacy Policy</a> for
+                        details on how we handle personal and farm data.
+                    </p>
+
+                    <footer>
+                        Contribution Tracker Technologies &middot;
+                        <a href="/">farmwell.app</a> &middot;
+                        <a href="/privacy">Privacy Policy</a>
+                    </footer>
+                </article>
+            </div>
+        </main>
+    </body>
+</html>
