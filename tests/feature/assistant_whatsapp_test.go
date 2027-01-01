@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -834,4 +836,890 @@ func TestProcessWhatsappAssistantMessageLinkSwitchAgentAndInteractive(t *testing
 
 	_ = services.WhatsAppDefaultAPIVersion
 	_ = time.Second
+}
+
+type waRecordedMediaUpload struct {
+	URL         string
+	ContentType string
+	FormType    string
+	Files       []httpclienttest.File
+}
+
+type waMockCloudRecorder struct {
+	mu           sync.Mutex
+	messages     []map[string]any
+	mediaUploads []waRecordedMediaUpload
+}
+
+func (r *waMockCloudRecorder) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.messages = nil
+	r.mediaUploads = nil
+}
+
+func (r *waMockCloudRecorder) snapshot() ([]map[string]any, []waRecordedMediaUpload) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	msgs := make([]map[string]any, len(r.messages))
+	copy(msgs, r.messages)
+	uploads := make([]waRecordedMediaUpload, len(r.mediaUploads))
+	copy(uploads, r.mediaUploads)
+	return msgs, uploads
+}
+
+func assistantWARegisterMockCloud(client *laraveltest.Client, audioBytes []byte, audioMime string) (*httpclienttest.Fake, *waMockCloudRecorder) {
+	rec := &waMockCloudRecorder{}
+	fakeHTTP := httpclienttest.New(client).Respond(
+		"https://graph.facebook.com/*",
+		httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+			switch {
+			case strings.HasSuffix(req.URL, "/messages"):
+				var body map[string]any
+				if json.Unmarshal(req.Body, &body) == nil {
+					rec.mu.Lock()
+					rec.messages = append(rec.messages, body)
+					rec.mu.Unlock()
+				}
+				return httpclienttest.JSON(map[string]any{"messages": []map[string]string{{"id": "wamid.out"}}})
+			case strings.HasSuffix(req.URL, "/media"):
+				formType, _ := req.Data()["type"].(string)
+				rec.mu.Lock()
+				rec.mediaUploads = append(rec.mediaUploads, waRecordedMediaUpload{
+					URL:         req.URL,
+					ContentType: req.Header.Get("Content-Type"),
+					FormType:    formType,
+					Files:       append([]httpclienttest.File(nil), req.Files...),
+				})
+				rec.mu.Unlock()
+				return httpclienttest.JSON(map[string]any{"id": "media-uploaded-1"})
+			default:
+				return httpclienttest.JSON(map[string]any{
+					"url":       "https://lookaside.fbsbx.com/wa-media/voice.ogg",
+					"mime_type": audioMime,
+					"file_size": len(audioBytes),
+				})
+			}
+		}),
+	)
+	fakeHTTP.Respond("https://lookaside.fbsbx.com/*", httpclienttest.Text(string(audioBytes)).WithHeader("Content-Type", audioMime))
+	return fakeHTTP, rec
+}
+
+func assistantWACreateLinkedSession(t *testing.T, client *laraveltest.Client, user models.User, team models.Team, waID string) models.WhatsappAssistantSession {
+	t.Helper()
+	active := true
+	session := models.WhatsappAssistantSession{
+		WaID:           waID,
+		UserID:         user.ID,
+		TeamID:         &team.ID,
+		IsActive:       &active,
+		VoiceReplyMode: services.WhatsAppVoiceModeAuto,
+	}
+	if err := model.Create(client.Context(), &session); err != nil {
+		t.Fatalf("create whatsapp session: %v", err)
+	}
+	return session
+}
+
+func assistantWADispatchInbound(t *testing.T, client *laraveltest.Client, wamid, waID, msgType string, payload map[string]any) models.WhatsappInboundEvent {
+	t.Helper()
+	ev := models.WhatsappInboundEvent{
+		Wamid:       wamid,
+		WaID:        waID,
+		MessageType: msgType,
+		Status:      "queued",
+	}
+	if err := model.Create(client.Context(), &ev); err != nil {
+		t.Fatalf("create inbound event %s: %v", wamid, err)
+	}
+	client.Attempt(jobs.ProcessWhatsappAssistantMessage{
+		EventID: ev.ID,
+		Payload: payload,
+	}).AssertSucceeded()
+	client.Refresh(&ev)
+	return ev
+}
+
+func TestWhatsappVoiceNoteCrossWorkspaceRoutingAndTypingIndicator(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	teamA, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	teamB, _ := assistantWASeedWorkspace(t, client, "Riverbend Farm", "riverbend-farm", enums.WorkspacePlanPro, owner)
+	const waID = "2348011119001"
+	session := assistantWACreateLinkedSession(t, client, owner, teamA, waID)
+
+	inboundOgg := []byte("OggS-inbound-voice-note-payload")
+	_, rec := assistantWARegisterMockCloud(client, inboundOgg, "audio/ogg; codecs=opus")
+
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().
+		Respond("Check feed stock at Riverbend Farm")
+	fakeAudio := aitest.FakeAudio(client).PreventStray().
+		RespondWithMime([]byte("OggS-synthesized-reply"), "audio/ogg")
+
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+		aitest.Text("Riverbend Farm currently has **12 bags** of starter feed."),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName),
+		aitest.Structured(agents.FollowUpSuggestions{Suggestions: []string{"Recent expenses"}}),
+	)
+
+	ev := assistantWADispatchInbound(t, client, "wamid.voice.cross.1", waID, "audio", map[string]any{
+		"id":   "wamid.voice.cross.1",
+		"from": waID,
+		"type": "audio",
+		"audio": map[string]any{
+			"id":    "media-voice-cross-1",
+			"voice": true,
+		},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected processed status, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+
+	fakeSTT.AssertGeneratedTimes(1)
+	fakeAudio.AssertGeneratedTimes(1)
+
+	client.Refresh(&session)
+	if session.TeamID == nil || *session.TeamID != teamB.ID {
+		t.Fatalf("expected cross-workspace routing to switch session to Riverbend Farm (%d), got %v", teamB.ID, session.TeamID)
+	}
+	if session.ConversationID == nil || *session.ConversationID == "" {
+		t.Fatalf("expected conversation ID stored on session")
+	}
+
+	msgs, uploads := rec.snapshot()
+	var sawTypingIndicator, sawOggVoiceReply, sawTranscriptAndSwitch bool
+	for _, m := range msgs {
+		if m["status"] == "read" && m["message_id"] == "wamid.voice.cross.1" {
+			if ti, ok := m["typing_indicator"].(map[string]any); ok && ti["type"] == "text" {
+				sawTypingIndicator = true
+			}
+		}
+		if m["type"] == "audio" {
+			audioObj, _ := m["audio"].(map[string]any)
+			if audioObj["id"] == "media-uploaded-1" && audioObj["voice"] == true {
+				sawOggVoiceReply = true
+			}
+		}
+		var bodyText string
+		if m["type"] == "text" {
+			txt, _ := m["text"].(map[string]any)
+			bodyText, _ = txt["body"].(string)
+		} else if m["type"] == "interactive" {
+			inter, _ := m["interactive"].(map[string]any)
+			b, _ := inter["body"].(map[string]any)
+			bodyText, _ = b["text"].(string)
+		}
+		if strings.Contains(bodyText, `> 🎙️ _"Check feed stock at Riverbend Farm"_`) &&
+			strings.Contains(bodyText, "Switched to *Riverbend Farm*") &&
+			strings.Contains(bodyText, "*12 bags*") {
+			sawTranscriptAndSwitch = true
+		}
+	}
+	if !sawTypingIndicator {
+		t.Fatalf("expected MarkAsRead payload with typing_indicator.type=text, got %+v", msgs)
+	}
+	if !sawOggVoiceReply {
+		t.Fatalf("expected outbound native OGG voice note (type=audio, voice=true), got %+v", msgs)
+	}
+	if !sawTranscriptAndSwitch {
+		t.Fatalf("expected formatted text reply with transcript quote and switch banner, got %+v", msgs)
+	}
+
+	if len(uploads) != 1 || uploads[0].FormType != "audio/ogg" || len(uploads[0].Files) != 1 ||
+		uploads[0].Files[0].ContentType != "audio/ogg" || uploads[0].Files[0].Name != "reply.ogg" ||
+		!bytes.HasPrefix(uploads[0].Files[0].Contents, []byte("OggS")) {
+		t.Fatalf("expected 1 audio/ogg reply.ogg media upload, got %+v", uploads)
+	}
+
+	// Verify AI telemetry recorded both transcription and voice synthesis features.
+	client.AssertDatabaseHas("ai_usage_events", db.Values{
+		"team_id": teamA.ID,
+		"user_id": owner.ID,
+		"feature": enums.AiUsageFeatureWhatsappTranscription.String(),
+		"status":  "completed",
+	})
+	client.AssertDatabaseHas("ai_usage_events", db.Values{
+		"team_id": teamB.ID,
+		"user_id": owner.ID,
+		"feature": enums.AiUsageFeatureWhatsappVoice.String(),
+		"status":  "completed",
+	})
+
+	// Verify stored voice attachment was placed under the routed destination team (Riverbend Farm)
+	// so it is visible and streamable in Team B's Web Assistant.
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(teamB.Slug, "assistant?conversation_id="+*session.ConversationID)).
+		AssertOK()
+	var hist struct {
+		Messages []struct {
+			Attachments []struct {
+				Kind string `json:"kind"`
+				URL  string `json:"url"`
+			} `json:"attachments"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &hist); err != nil {
+		t.Fatalf("decode teamB assistant history: %v", err)
+	}
+	var audioURL string
+	for _, m := range hist.Messages {
+		for _, a := range m.Attachments {
+			if a.Kind == "audio" {
+				audioURL = a.URL
+			}
+		}
+	}
+	if audioURL == "" {
+		t.Fatalf("expected audio attachment in routed teamB Web Assistant history, got: %s", histRes.Body)
+	}
+	audioRes := client.ActingAs(&owner).Get(audioURL).AssertOK()
+	if audioRes.Body != string(inboundOgg) {
+		t.Fatalf("expected stored voice bytes %q, got %q", string(inboundOgg), audioRes.Body)
+	}
+}
+
+func TestWhatsappVoiceModesExplicitRequestAndSlashVoiceCommands(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	const waID = "2348011119002"
+	session := assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	_, rec := assistantWARegisterMockCloud(client, []byte("OggS-in"), "audio/ogg")
+
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("How is the farm?")
+	fakeAudio := aitest.FakeAudio(client).PreventStray().
+		RespondWithMime([]byte("OggS-out-1"), "audio/ogg").
+		RespondWithMime([]byte("OggS-out-2"), "audio/ogg").
+		RespondWithMime([]byte("OggS-out-3"), "audio/ogg")
+
+	// 1. Default auto mode + plain typed text -> text-only (no TTS).
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Everything looks good today."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	assistantWADispatchInbound(t, client, "wamid.text.auto.1", waID, "text", map[string]any{
+		"id": "wamid.text.auto.1", "from": waID, "type": "text",
+		"text": map[string]any{"body": "Give me a quick status update"},
+	})
+	fakeAudio.AssertNothingGenerated()
+	msgs, _ := rec.snapshot()
+	for _, m := range msgs {
+		if m["type"] == "audio" {
+			t.Fatalf("did not expect outbound audio for typed text in auto mode: %+v", msgs)
+		}
+	}
+
+	// 2. Auto mode + typed text explicitly asking for voice -> calls TTS and sends voice note.
+	rec.reset()
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Feed stock is 45 bags."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	assistantWADispatchInbound(t, client, "wamid.text.askvoice.1", waID, "text", map[string]any{
+		"id": "wamid.text.askvoice.1", "from": waID, "type": "text",
+		"text": map[string]any{"body": "Please reply with a voice note on feed stock"},
+	})
+	fakeAudio.AssertGeneratedTimes(1)
+	if !fakeAudio.Recorded()[0].IsFemale() {
+		t.Fatalf("expected default female voice, got %+v", fakeAudio.Recorded()[0].Voice)
+	}
+	msgs, _ = rec.snapshot()
+	var sawAudio bool
+	for _, m := range msgs {
+		if m["type"] == "audio" {
+			sawAudio = true
+		}
+	}
+	if !sawAudio {
+		t.Fatalf("expected outbound audio when user explicitly asked for voice note, got %+v", msgs)
+	}
+
+	// 3. /voice with no args -> sends interactive reply buttons wa_voice:mode:*.
+	rec.reset()
+	assistantWADispatchInbound(t, client, "wamid.cmd.voice.picker", waID, "text", map[string]any{
+		"id": "wamid.cmd.voice.picker", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice"},
+	})
+	msgs, _ = rec.snapshot()
+	var pickerButtonIDs []string
+	for _, m := range msgs {
+		if m["type"] == "interactive" {
+			inter, _ := m["interactive"].(map[string]any)
+			action, _ := inter["action"].(map[string]any)
+			if btns, ok := action["buttons"].([]any); ok {
+				for _, b := range btns {
+					bm, _ := b.(map[string]any)
+					rep, _ := bm["reply"].(map[string]any)
+					if id, _ := rep["id"].(string); id != "" {
+						pickerButtonIDs = append(pickerButtonIDs, id)
+					}
+				}
+			}
+		}
+	}
+	if strings.Join(pickerButtonIDs, ",") != "wa_voice:mode:auto,wa_voice:mode:always,wa_voice:mode:off" {
+		t.Fatalf("expected wa_voice:mode:* picker buttons, got %v (msgs=%+v)", pickerButtonIDs, msgs)
+	}
+
+	// 4. Interactive callback wa_voice:mode:off persists mode=off and suppresses voice replies even for voice notes.
+	assistantWADispatchInbound(t, client, "wamid.cb.voice.off", waID, "interactive", map[string]any{
+		"id": "wamid.cb.voice.off", "from": waID, "type": "interactive",
+		"interactive": map[string]any{
+			"button_reply": map[string]any{"id": "wa_voice:mode:off", "title": "Text only"},
+		},
+	})
+	client.Refresh(&session)
+	if session.VoiceReplyMode != services.WhatsAppVoiceModeOff {
+		t.Fatalf("expected voice_reply_mode=off, got %q", session.VoiceReplyMode)
+	}
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Text only reply in off mode."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	assistantWADispatchInbound(t, client, "wamid.voice.inoff", waID, "audio", map[string]any{
+		"id": "wamid.voice.inoff", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-off-1", "voice": true},
+	})
+	fakeSTT.AssertGeneratedTimes(1)
+	fakeAudio.AssertGeneratedTimes(1) // Still 1: no TTS in off mode.
+
+	// 5. /voice male + /voice on persists male + always -> plain text now triggers male voice reply.
+	assistantWADispatchInbound(t, client, "wamid.cmd.voice.male", waID, "text", map[string]any{
+		"id": "wamid.cmd.voice.male", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice male"},
+	})
+	assistantWADispatchInbound(t, client, "wamid.cmd.voice.on", waID, "text", map[string]any{
+		"id": "wamid.cmd.voice.on", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice on"},
+	})
+	client.Refresh(&session)
+	if session.VoiceReplyMode != services.WhatsAppVoiceModeAlways {
+		t.Fatalf("expected voice_reply_mode=always after /voice on, got %q", session.VoiceReplyMode)
+	}
+	if session.VoicePreference == nil || *session.VoicePreference != services.WhatsAppVoicePrefMale {
+		t.Fatalf("expected voice_preference=male after /voice male, got %v", session.VoicePreference)
+	}
+
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("All pens are stocked."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	assistantWADispatchInbound(t, client, "wamid.text.always.1", waID, "text", map[string]any{
+		"id": "wamid.text.always.1", "from": waID, "type": "text",
+		"text": map[string]any{"body": "Plain text turn"},
+	})
+	fakeAudio.AssertGeneratedTimes(2)
+	if !fakeAudio.Recorded()[1].IsMale() {
+		t.Fatalf("expected male voice after /voice male, got %+v", fakeAudio.Recorded()[1].Voice)
+	}
+
+	// 6. /voice female, /voice auto, /voice off all persist cleanly.
+	assistantWADispatchInbound(t, client, "wamid.cmd.voice.female", waID, "text", map[string]any{
+		"id": "wamid.cmd.voice.female", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice female"},
+	})
+	assistantWADispatchInbound(t, client, "wamid.cmd.voice.auto", waID, "text", map[string]any{
+		"id": "wamid.cmd.voice.auto", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice auto"},
+	})
+	client.Refresh(&session)
+	if session.VoiceReplyMode != services.WhatsAppVoiceModeAuto || session.VoicePreference == nil || *session.VoicePreference != services.WhatsAppVoicePrefFemale {
+		t.Fatalf("expected auto + female, got mode=%q pref=%v", session.VoiceReplyMode, session.VoicePreference)
+	}
+	assistantWADispatchInbound(t, client, "wamid.cmd.voice.off2", waID, "text", map[string]any{
+		"id": "wamid.cmd.voice.off2", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/voice off"},
+	})
+	client.Refresh(&session)
+	if session.VoiceReplyMode != services.WhatsAppVoiceModeOff {
+		t.Fatalf("expected voice_reply_mode=off after /voice off, got %q", session.VoiceReplyMode)
+	}
+}
+
+func TestWhatsappMenuCommandAndCallbacks(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	teamA, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Riverbend Farm", "riverbend-farm", enums.WorkspacePlanPro, owner)
+	const waID = "2348011119003"
+	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
+
+	_, rec := assistantWARegisterMockCloud(client, nil, "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	fakeAudio := aitest.FakeAudio(client).PreventStray()
+
+	// 1. /menu sends an interactive WhatsApp List Message with quick actions.
+	assistantWADispatchInbound(t, client, "wamid.menu.1", waID, "text", map[string]any{
+		"id": "wamid.menu.1", "from": waID, "type": "text",
+		"text": map[string]any{"body": "/menu"},
+	})
+	msgs, _ := rec.snapshot()
+	var listRowIDs []string
+	for _, m := range msgs {
+		if m["type"] == "interactive" {
+			inter, _ := m["interactive"].(map[string]any)
+			if inter["type"] == "list" {
+				action, _ := inter["action"].(map[string]any)
+				sections, _ := action["sections"].([]any)
+				if len(sections) > 0 {
+					sec, _ := sections[0].(map[string]any)
+					rows, _ := sec["rows"].([]any)
+					for _, r := range rows {
+						rm, _ := r.(map[string]any)
+						if id, _ := rm["id"].(string); id != "" {
+							listRowIDs = append(listRowIDs, id)
+						}
+					}
+				}
+			}
+		}
+	}
+	joined := strings.Join(listRowIDs, ",")
+	for _, expected := range []string{"wa_menu:overview", "wa_menu:approvals", "wa_menu:tasks", "wa_menu:finance", "wa_menu:all", "wa_menu:switch", "wa_menu:voice"} {
+		if !strings.Contains(joined, expected) {
+			t.Fatalf("expected /menu list to include %q, got %v", expected, listRowIDs)
+		}
+	}
+
+	// 2. wa_menu:switch opens workspace switcher.
+	rec.reset()
+	assistantWADispatchInbound(t, client, "wamid.menu.switch", waID, "interactive", map[string]any{
+		"id": "wamid.menu.switch", "from": waID, "type": "interactive",
+		"interactive": map[string]any{
+			"list_reply": map[string]any{"id": "wa_menu:switch", "title": "Switch workspace"},
+		},
+	})
+	msgs, _ = rec.snapshot()
+	var sawSwitchPicker bool
+	for _, m := range msgs {
+		raw, _ := json.Marshal(m)
+		if strings.Contains(string(raw), "wa_switch:") {
+			sawSwitchPicker = true
+		}
+	}
+	if !sawSwitchPicker {
+		t.Fatalf("expected wa_menu:switch to send wa_switch:* picker, got %+v", msgs)
+	}
+
+	// 3. wa_menu:voice opens voice reply picker.
+	rec.reset()
+	assistantWADispatchInbound(t, client, "wamid.menu.voice", waID, "interactive", map[string]any{
+		"id": "wamid.menu.voice", "from": waID, "type": "interactive",
+		"interactive": map[string]any{
+			"list_reply": map[string]any{"id": "wa_menu:voice", "title": "Voice settings"},
+		},
+	})
+	msgs, _ = rec.snapshot()
+	var sawVoicePicker bool
+	for _, m := range msgs {
+		raw, _ := json.Marshal(m)
+		if strings.Contains(string(raw), "wa_voice:mode:auto") {
+			sawVoicePicker = true
+		}
+	}
+	if !sawVoicePicker {
+		t.Fatalf("expected wa_menu:voice to send wa_voice:mode:* picker, got %+v", msgs)
+	}
+
+	// 4. wa_menu:all sends combined summary across authorized farms.
+	rec.reset()
+	assistantWADispatchInbound(t, client, "wamid.menu.all", waID, "interactive", map[string]any{
+		"id": "wamid.menu.all", "from": waID, "type": "interactive",
+		"interactive": map[string]any{
+			"list_reply": map[string]any{"id": "wa_menu:all", "title": "All my farms"},
+		},
+	})
+	msgs, _ = rec.snapshot()
+	var sawAllWorkspaces bool
+	for _, m := range msgs {
+		if m["type"] == "text" {
+			txt, _ := m["text"].(map[string]any)
+			body, _ := txt["body"].(string)
+			if strings.Contains(body, "Savanna Farm") && strings.Contains(body, "Riverbend Farm") {
+				sawAllWorkspaces = true
+			}
+		}
+	}
+	if !sawAllWorkspaces {
+		t.Fatalf("expected wa_menu:all summary with both workspaces, got %+v", msgs)
+	}
+
+	// 5. wa_menu:overview invokes the assistant turn and returns formatted overview.
+	rec.reset()
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Savanna Farm has **2 active cycles** and **0 overdue tasks**."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	assistantWADispatchInbound(t, client, "wamid.menu.overview", waID, "interactive", map[string]any{
+		"id": "wamid.menu.overview", "from": waID, "type": "interactive",
+		"interactive": map[string]any{
+			"list_reply": map[string]any{"id": "wa_menu:overview", "title": "Workspace overview"},
+		},
+	})
+	msgs, _ = rec.snapshot()
+	var sawOverviewReply bool
+	for _, m := range msgs {
+		raw, _ := json.Marshal(m)
+		if strings.Contains(string(raw), "*2 active cycles*") {
+			sawOverviewReply = true
+		}
+	}
+	if !sawOverviewReply {
+		t.Fatalf("expected wa_menu:overview to deliver assistant reply, got %+v", msgs)
+	}
+	fakeAudio.AssertNothingGenerated()
+}
+
+func TestWhatsappVoiceNoteApprovalPausedTurnAndFallbacks(t *testing.T) {
+	t.Run("approval-paused turn from voice note sends spoken confirmation voice note and Approve/Decline buttons", func(t *testing.T) {
+		client := assistantWANewClient(t, true)
+		owner := client.Create(factories.User)
+		team, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+		farm := client.Create(factories.Farm.For(team), func(f *models.Farm) {
+			f.Name = "Main Poultry"
+			f.FarmType = "poultry"
+		})
+		cat := client.Create(factories.ExpenseCategory.For(team), func(c *models.ExpenseCategory) {
+			c.Name = "Feed"
+			c.Slug = "feed"
+		})
+		const waID = "2348011119004"
+		assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+		_, rec := assistantWARegisterMockCloud(client, []byte("OggS-expense-voice"), "audio/ogg")
+		fakeAI := aitest.New(client).PreventStrayPrompts()
+		aitest.FakeClassification(client).Respond(
+			aitest.NewClassificationReply().
+				Choice("primary_domain", "finance", 0.95).
+				Boolean("is_write_request", 0.95).
+				Choice("complexity", "simple", 0.85).
+				Boolean("is_prompt_injection", 0.01).
+				Boolean("is_out_of_scope", 0.01).
+				Choice("reaction", "none", 0.90),
+		)
+		aitest.FakeTranscriptions(client).PreventStray().
+			Respond("Record a feed expense of 5000 naira for today")
+		fakeAudio := aitest.FakeAudio(client).PreventStray().
+			RespondWithMime([]byte("OggS-approval-confirm"), "audio/ogg")
+
+		aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName),
+			aitest.Reply{}.CallWithID("call_exp_voice_1", "RecordExpenseTool", map[string]any{
+				"farm_id":             farm.ID,
+				"expense_category_id": cat.ID,
+				"amount":              "5000.00",
+				"incurred_on":         date.Today(client.Context()).String(),
+				"description":         "Broiler feed",
+			}),
+		)
+
+		ev := assistantWADispatchInbound(t, client, "wamid.voice.approval.1", waID, "audio", map[string]any{
+			"id": "wamid.voice.approval.1", "from": waID, "type": "audio",
+			"audio": map[string]any{"id": "media-voice-appr-1", "voice": true},
+		})
+		if ev.Status != "processed" {
+			t.Fatalf("expected processed status, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+		}
+
+		fakeAudio.AssertGeneratedTimes(1)
+		if !fakeAudio.Recorded()[0].Contains("Savanna Farm") || !fakeAudio.Recorded()[0].Contains("Approve or Decline") {
+			t.Fatalf("expected concise approval voice summary, got %q", fakeAudio.Recorded()[0].Text)
+		}
+
+		msgs, _ := rec.snapshot()
+		var sawVoice, sawApproveButtons bool
+		for _, m := range msgs {
+			if m["type"] == "audio" {
+				audioObj, _ := m["audio"].(map[string]any)
+				if audioObj["voice"] == true {
+					sawVoice = true
+				}
+			}
+			if m["type"] == "interactive" {
+				raw, _ := json.Marshal(m)
+				if strings.Contains(string(raw), "wa_appr:approve:call_exp_voice_1") &&
+					strings.Contains(string(raw), "wa_appr:reject:call_exp_voice_1") {
+					sawApproveButtons = true
+				}
+			}
+		}
+		if !sawVoice || !sawApproveButtons {
+			t.Fatalf("expected both voice note and Approve/Decline buttons, got sawVoice=%v sawButtons=%v msgs=%+v", sawVoice, sawApproveButtons, msgs)
+		}
+	})
+
+	t.Run("TTS failure still delivers text reply and marks event processed", func(t *testing.T) {
+		client := assistantWANewClient(t, true)
+		owner := client.Create(factories.User)
+		team, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+		const waID = "2348011119005"
+		assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+		_, rec := assistantWARegisterMockCloud(client, []byte("OggS-tts-fail"), "audio/ogg")
+		fakeAI := aitest.New(client).PreventStrayPrompts()
+		assistantWAFakeClassification(client)
+		aitest.FakeTranscriptions(client).PreventStray().Respond("What is our balance?")
+		fakeAudio := aitest.FakeAudio(client).PreventStray().RespondErr(errors.New("tts provider outage"))
+
+		aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Available balance is **₦120,000**."))
+		aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+		ev := assistantWADispatchInbound(t, client, "wamid.voice.ttsfail", waID, "audio", map[string]any{
+			"id": "wamid.voice.ttsfail", "from": waID, "type": "audio",
+			"audio": map[string]any{"id": "media-tts-fail", "voice": true},
+		})
+		if ev.Status != "processed" {
+			t.Fatalf("expected processed even when TTS fails, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+		}
+		fakeAudio.AssertGeneratedTimes(1)
+
+		msgs, _ := rec.snapshot()
+		var sawText, sawAudio bool
+		for _, m := range msgs {
+			if m["type"] == "audio" {
+				sawAudio = true
+			}
+			if m["type"] == "text" {
+				txt, _ := m["text"].(map[string]any)
+				body, _ := txt["body"].(string)
+				if strings.Contains(body, `> 🎙️ _"What is our balance?"_`) && strings.Contains(body, "*₦120,000*") {
+					sawText = true
+				}
+			}
+		}
+		if sawAudio || !sawText {
+			t.Fatalf("expected text fallback without audio on TTS error, got sawAudio=%v sawText=%v msgs=%+v", sawAudio, sawText, msgs)
+		}
+	})
+
+	t.Run("STT failure falls back to attaching stored audio with default prompt", func(t *testing.T) {
+		client := assistantWANewClient(t, true)
+		owner := client.Create(factories.User)
+		team, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+		const waID = "2348011119006"
+		session := assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+		_, rec := assistantWARegisterMockCloud(client, []byte("OggS-stt-fail"), "audio/ogg")
+		fakeAI := aitest.New(client).PreventStrayPrompts()
+		assistantWAFakeClassification(client)
+		fakeSTT := aitest.FakeTranscriptions(client).PreventStray().RespondErr(errors.New("stt provider outage"))
+		fakeAudio := aitest.FakeAudio(client).PreventStray().
+			RespondWithMime([]byte("OggS-fallback-reply"), "audio/ogg")
+
+		aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("I listened to your voice note."))
+		aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+		ev := assistantWADispatchInbound(t, client, "wamid.voice.sttfail", waID, "audio", map[string]any{
+			"id": "wamid.voice.sttfail", "from": waID, "type": "audio",
+			"audio": map[string]any{"id": "media-stt-fail", "voice": true},
+		})
+		if ev.Status != "processed" {
+			t.Fatalf("expected processed even when STT fails, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+		}
+		fakeSTT.AssertGeneratedTimes(1)
+		fakeAudio.AssertGeneratedTimes(1)
+		fakeAI.AssertPromptedText("Please listen to the attached voice note and respond.")
+
+		client.Refresh(&session)
+		if session.ConversationID == nil || *session.ConversationID == "" {
+			t.Fatalf("expected conversation created on STT fallback")
+		}
+		// Verify stored audio file was attached to the persisted user message.
+		msgsDB, err := db.Table("agent_conversation_messages").
+			WhereEq("conversation_id", *session.ConversationID).
+			Get[ai.ConversationMessage](client.Context())
+		if err != nil {
+			t.Fatalf("query conversation messages: %v", err)
+		}
+		var hasAudioAttachment bool
+		for _, m := range msgsDB {
+			if m.Role == ai.RoleUser && m.Attachments != nil && strings.Contains(*m.Attachments, "audio/ogg") {
+				hasAudioAttachment = true
+			}
+		}
+		if !hasAudioAttachment {
+			t.Fatalf("expected stored audio attachment on user message after STT failure")
+		}
+
+		msgs, _ := rec.snapshot()
+		var sawReplyText bool
+		for _, m := range msgs {
+			if m["type"] == "text" {
+				txt, _ := m["text"].(map[string]any)
+				body, _ := txt["body"].(string)
+				if strings.Contains(body, "I listened to your voice note.") && !strings.Contains(body, "🎙️") {
+					sawReplyText = true
+				}
+			}
+		}
+		if !sawReplyText {
+			t.Fatalf("expected reply text without transcript quote when STT failed, got %+v", msgs)
+		}
+	})
+}
+
+func TestWhatsappVoicePreferencesProfileEndpointAndWebAudioAttachments(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	other := client.Create(factories.User)
+	team, ownerMembership := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	otherMembership := models.Membership{TeamID: team.ID, UserID: other.ID, Role: enums.TeamRoleMember.String()}
+	if err := model.Create(client.Context(), &otherMembership); err != nil {
+		t.Fatalf("create other membership: %v", err)
+	}
+
+	session := assistantWACreateLinkedSession(t, client, owner, team, "2348011119007")
+
+	// Unauthenticated request redirects to login.
+	client.WithoutRedirects().
+		Patch("/settings/whatsapp-assistant/preferences", url.Values{"voice_reply_mode": {"always"}}).
+		AssertRedirect("/login")
+
+	// Validation rejects invalid mode and invalid voice preference.
+	client.ActingAs(&owner).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "loud",
+			"voice_preference": "female",
+		}).
+		AssertInvalid("voice_reply_mode")
+
+	client.ActingAs(&owner).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "auto",
+			"voice_preference": "robot",
+		}).
+		AssertInvalid("voice_preference")
+
+	// Valid update persists voice_reply_mode and voice_preference.
+	client.ActingAs(&owner).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "always",
+			"voice_preference": "male",
+		}).
+		AssertRedirect("/settings/profile")
+
+	client.Refresh(&session)
+	if session.VoiceReplyMode != "always" || session.VoicePreference == nil || *session.VoicePreference != "male" {
+		t.Fatalf("expected always/male persisted, got mode=%q pref=%v", session.VoiceReplyMode, session.VoicePreference)
+	}
+
+	// Profile Inertia props return voiceReplyMode and voicePreference.
+	assistantWAInertiaGet(client.ActingAs(&owner), "/settings/profile").
+		AssertOK().
+		AssertJSONPath("component", "settings/Profile").
+		AssertJSONMatches(func(j *webtest.JSON) {
+			j.Equals("props.whatsappAssistant.linked", true)
+			j.Equals("props.whatsappAssistant.voiceReplyMode", "always")
+			j.Equals("props.whatsappAssistant.voicePreference", "male")
+			j.Etc()
+		})
+
+	// Omitting voice_preference updates mode without clobbering existing voice_preference.
+	client.ActingAs(&owner).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "off",
+		}).
+		AssertRedirect("/settings/profile")
+
+	client.Refresh(&session)
+	if session.VoiceReplyMode != "off" || session.VoicePreference == nil || *session.VoicePreference != "male" {
+		t.Fatalf("expected mode=off while preserving voice_preference=male, got mode=%q pref=%v", session.VoiceReplyMode, session.VoicePreference)
+	}
+
+	// Web Assistant audio attachment listing (kind: "audio") and inline streaming with audio/* Content-Type.
+	convID := string(ai.NewConversationID())
+	msgID := string(ai.NewConversationID())
+	now := date.Now(client.Context()).UTC()
+	ownerStr := assistant.OwnerForMembership(ownerMembership).UserID
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         convID,
+		"user_id":    ownerStr,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Voice note test",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	audioBytes := []byte("OggS-web-assistant-playback")
+	audioPath := fmt.Sprintf("assistant-attachments/%d/%d/voice-note.ogg", team.ID, ownerMembership.ID)
+	if err := storage.Use(assistant.AttachmentDisk).Put(client.Context(), audioPath, audioBytes); err != nil {
+		t.Fatalf("store audio attachment: %v", err)
+	}
+
+	attsRaw, err := json.Marshal([]ai.Attachment{
+		{
+			Disk:      assistant.AttachmentDisk,
+			Path:      audioPath,
+			Filename:  "voice-note.ogg",
+			MediaType: "audio/ogg",
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal attachments: %v", err)
+	}
+
+	if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+		"id":              msgID,
+		"conversation_id": convID,
+		"user_id":         ownerStr,
+		"agent":           agents.FarmwellAssistantName,
+		"role":            string(ai.RoleUser),
+		"status":          "completed",
+		"content":         "Check pond water level",
+		"parts":           "[]",
+		"attachments":     string(attsRaw),
+		"created_at":      now,
+		"updated_at":      now,
+	}); err != nil {
+		t.Fatalf("insert message: %v", err)
+	}
+
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+convID)).
+		AssertOK()
+
+	var hist struct {
+		Messages []struct {
+			ID          string `json:"id"`
+			Attachments []struct {
+				Index int    `json:"index"`
+				Name  string `json:"name"`
+				Kind  string `json:"kind"`
+				URL   string `json:"url"`
+			} `json:"attachments"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &hist); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(hist.Messages) != 1 || len(hist.Messages[0].Attachments) != 1 {
+		t.Fatalf("expected 1 message with 1 attachment, got %s", histRes.Body)
+	}
+	att := hist.Messages[0].Attachments[0]
+	if att.Kind != "audio" || att.Name != "voice-note.ogg" || strings.Contains(att.URL, "/_t/") {
+		t.Fatalf("unexpected audio attachment presentation: %+v", att)
+	}
+
+	expectedURL := middleware.TeamPath(team.Slug, fmt.Sprintf("assistant/messages/%s/attachments/0", msgID))
+	if att.URL != expectedURL {
+		t.Fatalf("expected URL %q, got %q", expectedURL, att.URL)
+	}
+
+	streamRes := client.ActingAs(&owner).Get(att.URL).AssertOK()
+	if ct := streamRes.Header.Get("Content-Type"); !strings.HasPrefix(ct, "audio/ogg") {
+		t.Fatalf("expected audio/ogg Content-Type, got %q", ct)
+	}
+	if cd := streamRes.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "inline;") {
+		t.Fatalf("expected inline Content-Disposition, got %q", cd)
+	}
+	if streamRes.Header.Get("Cache-Control") != "private, no-store" || streamRes.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected security headers: cc=%q xcto=%q", streamRes.Header.Get("Cache-Control"), streamRes.Header.Get("X-Content-Type-Options"))
+	}
+	if streamRes.Body != string(audioBytes) {
+		t.Fatalf("expected audio bytes %q, got %q", string(audioBytes), streamRes.Body)
+	}
+
+	// Cross-user access is denied with 404.
+	client.ActingAs(&other).Get(att.URL).AssertNotFound()
 }

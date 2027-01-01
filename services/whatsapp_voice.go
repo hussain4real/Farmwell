@@ -145,7 +145,10 @@ func TranscribeWhatsAppAudio(ctx context.Context, audioBytes []byte, mimeType, f
 		return "", errors.New("audio payload is empty")
 	}
 
-	cfg := From(ctx).AIConfig
+	var cfg AIConfig
+	if svc := From(ctx); svc != nil {
+		cfg = svc.AIConfig
+	}
 	provider := cmp.Or(strings.TrimSpace(cfg.TranscriptionProvider), "openai")
 	model := strings.TrimSpace(cfg.TranscriptionModel)
 
@@ -174,7 +177,10 @@ func SynthesizeWhatsAppVoice(ctx context.Context, spokenText, voicePref string) 
 		return nil, errors.New("spoken text is empty")
 	}
 
-	cfg := From(ctx).AIConfig
+	var cfg AIConfig
+	if svc := From(ctx); svc != nil {
+		cfg = svc.AIConfig
+	}
 	provider := cmp.Or(strings.TrimSpace(cfg.AudioProvider), "openai")
 	model := strings.TrimSpace(cfg.AudioModel)
 	defaultVoice := cmp.Or(strings.TrimSpace(cfg.AudioVoice), WhatsAppVoicePrefFemale)

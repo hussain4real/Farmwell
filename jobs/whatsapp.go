@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -95,14 +96,15 @@ func (j ProcessWhatsappAssistantMessage) Handle(ctx context.Context) error {
 }
 
 type waMediaDescriptor struct {
-	ID          string `json:"id"`
-	Type        string `json:"type"`
-	Name        string `json:"name"`
-	IsVoiceNote bool   `json:"is_voice_note,omitempty"`
-	StoredPath  string `json:"stored_path,omitempty"`
-	StoredMime  string `json:"stored_mime,omitempty"`
-	StoredName  string `json:"stored_name,omitempty"`
-	Transcript  string `json:"transcript,omitempty"`
+	ID          string                         `json:"id"`
+	Type        string                         `json:"type"`
+	Name        string                         `json:"name"`
+	IsVoiceNote bool                           `json:"is_voice_note,omitempty"`
+	StoredPath  string                         `json:"stored_path,omitempty"`
+	StoredMime  string                         `json:"stored_mime,omitempty"`
+	StoredName  string                         `json:"stored_name,omitempty"`
+	Transcript  string                         `json:"transcript,omitempty"`
+	Downloaded  *services.WhatsAppMediaPayload `json:"-"`
 }
 
 type waPendingClarification struct {
@@ -194,17 +196,11 @@ func (j ProcessWhatsappAssistantMessage) process(
 			return j.markEvent(ctx, event, "ignored", "")
 		}
 
-		filename := uuid.NewString() + "." + payload.Ext
-		storedPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, filename)
-		if err := storage.Use("farmwell_private").Put(ctx, storedPath, payload.Bytes); err != nil {
-			return fmt.Errorf("failed to store WhatsApp voice note: %w", err)
-		}
-
 		storedName := media.Name
 		if storedName == "" {
 			storedName = "voice-note." + payload.Ext
 		}
-		media.StoredPath = storedPath
+		media.Downloaded = payload
 		media.StoredMime = payload.Mime
 		media.StoredName = storedName
 
@@ -1032,6 +1028,14 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 		return client.SendText(ctx, session.WaID, outText)
 
 	case "ambiguous":
+		if media != nil && media.StoredPath == "" && media.Downloaded != nil {
+			filename := uuid.NewString() + "." + media.Downloaded.Ext
+			storedPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, filename)
+			if err := storage.Use(assistant.AttachmentDisk).Put(ctx, storedPath, media.Downloaded.Bytes); err != nil {
+				return fmt.Errorf("failed to store WhatsApp voice note: %w", err)
+			}
+			media.StoredPath = storedPath
+		}
 		token := randomTokenHex(6)
 		candIDs := make([]int64, len(resolution.Candidates))
 		for i, cand := range resolution.Candidates {
@@ -1133,19 +1137,47 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		storedMime := media.StoredMime
 		storedName := media.StoredName
 		kind := media.Type
+		expectedPrefix := fmt.Sprintf("assistant-attachments/%d/", team.ID)
 		if storedPath == "" {
-			stored, err := client.DownloadMedia(ctx, media.ID, team.ID, membership.ID, media.Name)
-			if err != nil || stored == nil {
-				return client.SendText(ctx, session.WaID,
-					"Sorry, that file type or size is not supported. Send JPG/PNG/WebP photos, PDF/CSV/TXT documents, or voice notes under 10 MB.")
+			if media.Downloaded != nil {
+				filename := uuid.NewString() + "." + media.Downloaded.Ext
+				storedPath = fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, filename)
+				if err := storage.Use(assistant.AttachmentDisk).Put(ctx, storedPath, media.Downloaded.Bytes); err != nil {
+					return fmt.Errorf("failed to store WhatsApp media: %w", err)
+				}
+				storedMime = media.Downloaded.Mime
+				if storedName == "" {
+					storedName = "voice-note." + media.Downloaded.Ext
+				}
+				kind = media.Downloaded.Kind
+				media.StoredPath = storedPath
+				media.StoredMime = storedMime
+				media.StoredName = storedName
+			} else {
+				stored, err := client.DownloadMedia(ctx, media.ID, team.ID, membership.ID, media.Name)
+				if err != nil || stored == nil {
+					return client.SendText(ctx, session.WaID,
+						"Sorry, that file type or size is not supported. Send JPG/PNG/WebP photos, PDF/CSV/TXT documents, or voice notes under 10 MB.")
+				}
+				storedPath = stored.Path
+				storedMime = stored.Mime
+				storedName = stored.Name
+				kind = stored.Kind
+				media.StoredPath = storedPath
+				media.StoredMime = storedMime
+				media.StoredName = storedName
 			}
-			storedPath = stored.Path
-			storedMime = stored.Mime
-			storedName = stored.Name
-			kind = stored.Kind
-			media.StoredPath = storedPath
-			media.StoredMime = storedMime
-			media.StoredName = storedName
+		} else if !strings.HasPrefix(storedPath, expectedPrefix) {
+			disk := storage.Use(assistant.AttachmentDisk)
+			if rawBytes, err := disk.Get(ctx, storedPath); err == nil {
+				newPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, path.Base(storedPath))
+				if err := disk.Put(ctx, newPath, rawBytes); err != nil {
+					return fmt.Errorf("failed to relocate WhatsApp media for workspace: %w", err)
+				}
+				_ = disk.Delete(ctx, storedPath)
+				storedPath = newPath
+				media.StoredPath = newPath
+			}
 		}
 		attachments = append(attachments, ai.FromDisk(assistant.AttachmentDisk, storedPath).
 			Name(storedName).
@@ -1287,21 +1319,22 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 	var (
 		buttons []services.WhatsAppReplyButton
 		audio   *services.WhatsAppSynthesizedAudio
-		wg      sync.WaitGroup
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		buttons = j.suggestFollowUpButtons(ctx, team, user, userPrompt, formatted)
-	}()
 	if wantVoice {
-		wg.Add(1)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			buttons = j.suggestFollowUpButtons(ctx, team, user, userPrompt, formatted)
+		}()
 		go func() {
 			defer wg.Done()
 			audio = j.synthesizeVoiceBestEffort(ctx, team, user, session, reply, convIDStr)
 		}()
+		wg.Wait()
+	} else {
+		buttons = j.suggestFollowUpButtons(ctx, team, user, userPrompt, formatted)
 	}
-	wg.Wait()
 
 	j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
 
@@ -1441,7 +1474,16 @@ func (j ProcessWhatsappAssistantMessage) handleMenuSelection(
 		return j.handleVoiceCommand(ctx, "", session, user, client)
 	case "all":
 		summary := assistant.QueryAuthorizedWorkspaces(ctx, user, "overview", session)
-		return client.SendText(ctx, session.WaID, assistant.FormatAllWorkspacesWhatsApp(summary))
+		rawReply := assistant.FormatAllWorkspacesWhatsApp(summary)
+		if services.ShouldReplyWithVoice(session.EffectiveVoiceReplyMode(), false, "", waVoiceRepliesEnabled(ctx)) {
+			var convIDStr string
+			if session.ConversationID != nil {
+				convIDStr = *session.ConversationID
+			}
+			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr)
+			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
+		}
+		return client.SendText(ctx, session.WaID, rawReply)
 	case "overview":
 		return j.handleConversationTurn(ctx, session, team, user, membership, "Give me a quick overview of this workspace", nil, wamid, client)
 	case "approvals":

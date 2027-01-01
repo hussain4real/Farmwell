@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	medialibrary "github.com/spatie/laravel-medialibrary-go"
 	pdf "github.com/spatie/laravel-pdf-go"
@@ -500,6 +501,7 @@ func TestHarvestAndSaleRecordingDistributionAndEvidence(t *testing.T) {
 
 func TestGenerateReportAllExportsAndInvestorStatementPDF(t *testing.T) {
 	client, fakePDF := harvestInvNewClient(t)
+	client.TravelTo(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
 	team, owner, _, investor, farm, unit, cycle, commodity := harvestInvSeedWorkspace(t, client, enums.WorkspacePlanInvestor)
 	ctx := client.Context()
 

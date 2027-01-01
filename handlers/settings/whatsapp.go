@@ -89,18 +89,17 @@ func UpdateWhatsappPreferences(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	voicePreference := "female"
+	updates := db.Values{
+		"voice_reply_mode": form.VoiceReplyMode,
+	}
 	if form.VoicePreference != nil && strings.TrimSpace(*form.VoicePreference) != "" {
-		voicePreference = strings.TrimSpace(*form.VoicePreference)
+		updates["voice_preference"] = strings.TrimSpace(*form.VoicePreference)
 	}
 
 	if _, err := db.Table("whatsapp_assistant_sessions").
 		Where("user_id", "=", user.ID).
 		Where("is_active", "=", true).
-		Update(r, db.Values{
-			"voice_reply_mode": form.VoiceReplyMode,
-			"voice_preference": voicePreference,
-		}); err != nil {
+		Update(r, updates); err != nil {
 		return web.Fail(err)
 	}
 
