@@ -666,13 +666,13 @@ func TestAiToolsSendWhatsappReportExcelExportsAndPermissions(t *testing.T) {
 		t.Fatalf("activity_log XLSX send failed: %#v", actOut)
 	}
 
-	// 3. Operator (has viewFieldWork, lacks viewFinance): allowed activity_log, denied budget_variance.
-	opActOut := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(opTC), map[string]any{
+	// 3. Operator (has viewFieldWork, lacks manageFarmOperations and manageFinance): denied both Excel exports.
+	opActDenied := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(opTC), map[string]any{
 		"report_type": "activity_log",
 		"farm_id":     farm.ID,
 	})
-	if opActOut["sent"] != true || opActOut["report_type"] != "activity_log" {
-		t.Fatalf("expected operator allowed activity_log XLSX, got: %#v", opActOut)
+	if opActDenied["error"] == nil {
+		t.Fatalf("expected operator denied activity_log XLSX without manageFarmOperations, got: %#v", opActDenied)
 	}
 	opDenied := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(opTC), map[string]any{
 		"report_type": "budget_variance",
@@ -682,7 +682,7 @@ func TestAiToolsSendWhatsappReportExcelExportsAndPermissions(t *testing.T) {
 		t.Fatalf("expected operator denied budget_variance XLSX, got: %#v", opDenied)
 	}
 
-	// 4. Investor (lacks viewFinance and viewFieldWork): denied both.
+	// 4. Investor (lacks manageFinance and manageFarmOperations): denied both.
 	invDeniedBV := aiToolsRunRead(t, client, fake, tools.NewSendWhatsappReportPdfTool(invTC), map[string]any{
 		"report_type": "budget_variance",
 		"budget_id":   budget.ID,
@@ -698,10 +698,10 @@ func TestAiToolsSendWhatsappReportExcelExportsAndPermissions(t *testing.T) {
 		t.Fatalf("expected investor denied activity_log XLSX, got: %#v", invDeniedAct)
 	}
 
-	// Verify exact HTTP calls: 3 successful exports (owner budget_variance, owner activity_log, operator activity_log) = 3 uploads + 3 messages.
-	httpFake.AssertSentCount(6)
-	if len(uploaded) != 3 || len(sentDocs) != 3 {
-		t.Fatalf("expected 3 uploads and 3 document messages, got %d uploads, %d docs", len(uploaded), len(sentDocs))
+	// Verify exact HTTP calls: 2 successful exports (owner budget_variance, owner activity_log) = 2 uploads + 2 messages.
+	httpFake.AssertSentCount(4)
+	if len(uploaded) != 2 || len(sentDocs) != 2 {
+		t.Fatalf("expected 2 uploads and 2 document messages, got %d uploads, %d docs", len(uploaded), len(sentDocs))
 	}
 	for i, up := range uploaded {
 		if up.formType != xlsxMime {

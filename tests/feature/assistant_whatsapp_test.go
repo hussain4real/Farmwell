@@ -2566,6 +2566,37 @@ func TestWhatsappVoicePreferencesProfileEndpointAndWebAudioAttachments(t *testin
 	client.ActingAs(&other).Get(att.URL).AssertNotFound()
 }
 
+func TestWhatsappVoiceUsesConfiguredDefaultWhenSessionPreferenceUnset(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).AIConfig.AudioVoice = services.WhatsAppVoicePrefMale
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Cedar Farm", "cedar-farm", enums.WorkspacePlanInvestor, owner)
+	const waID = "2348011119022"
+	assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-default-voice"), "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.FakeTranscriptions(client).PreventStray().Respond("Check farm status")
+	fakeAudio := aitest.FakeAudio(client).PreventStray().
+		RespondWithMime([]byte("OggS-male-default"), "audio/ogg")
+
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Cedar Farm is on track."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	ev := assistantWADispatchInbound(t, client, "wamid.voice.default.male", waID, "audio", map[string]any{
+		"id": "wamid.voice.default.male", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-default-male", "voice": true},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected processed status, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+	fakeAudio.AssertGeneratedTimes(1)
+	if !fakeAudio.Recorded()[0].IsMale() {
+		t.Fatalf("expected configured AI_AUDIO_VOICE=male to apply when session preference is nil, got %+v", fakeAudio.Recorded()[0].Voice)
+	}
+}
+
 func TestPrepareVoiceScriptPreservesFencedTableDataForSummarizer(t *testing.T) {
 	client := assistantWANewClient(t, true)
 	fakeAI := aitest.New(client).PreventStrayPrompts()
