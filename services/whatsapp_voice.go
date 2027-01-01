@@ -24,17 +24,17 @@ const (
 	WhatsAppVoicePrefFemale = "female"
 	WhatsAppVoicePrefMale   = "male"
 
-	WhatsAppMaxVoiceDuration      = 3 * time.Minute
-	WhatsAppMaxTranscriptRunes    = 4_000
-	WhatsAppMaxUnparsedAudioBytes = 32 * 1024
+	WhatsAppMaxVoiceDuration   = 3 * time.Minute
+	WhatsAppMaxTranscriptRunes = 4_000
 
 	waVoiceScriptMaxRunes = 650
 )
 
 var (
-	ErrWhatsAppAudioEmpty    = errors.New("audio payload is empty")
-	ErrWhatsAppAudioTooLarge = errors.New("audio payload exceeds maximum allowed size")
-	ErrWhatsAppAudioTooLong  = errors.New("audio duration exceeds maximum allowed limit")
+	ErrWhatsAppAudioEmpty      = errors.New("audio payload is empty")
+	ErrWhatsAppAudioTooLarge   = errors.New("audio payload exceeds maximum allowed size")
+	ErrWhatsAppAudioTooLong    = errors.New("audio duration exceeds maximum allowed limit")
+	ErrWhatsAppAudioUnverified = errors.New("audio format or duration could not be verified")
 )
 
 // WhatsAppSynthesizedAudio holds TTS output ready to upload via WhatsApp Cloud API.
@@ -164,8 +164,8 @@ func TruncateWhatsAppTranscript(text string, maxRunes int) string {
 	return strings.TrimSpace(string([]rune(trimmed)[:maxRunes]))
 }
 
-// ValidateWhatsAppAudioForTranscription rejects empty, oversized, excessively long,
-// or large unparseable audio payloads before invoking paid STT.
+// ValidateWhatsAppAudioForTranscription rejects empty, oversized, unverified,
+// or excessively long audio payloads before invoking paid STT.
 func ValidateWhatsAppAudioForTranscription(audioBytes []byte, mimeType string) error {
 	if len(audioBytes) == 0 {
 		return ErrWhatsAppAudioEmpty
@@ -173,14 +173,12 @@ func ValidateWhatsAppAudioForTranscription(audioBytes []byte, mimeType string) e
 	if len(audioBytes) > WhatsAppMaxAudioBytes {
 		return ErrWhatsAppAudioTooLarge
 	}
-	if dur, ok := InspectWhatsAppAudioDuration(audioBytes, mimeType); ok {
-		if dur > WhatsAppMaxVoiceDuration {
-			return fmt.Errorf("%w (%s > %s)", ErrWhatsAppAudioTooLong, dur.Round(time.Second), WhatsAppMaxVoiceDuration)
-		}
-		return nil
+	dur, ok := InspectWhatsAppAudioDuration(audioBytes, mimeType)
+	if !ok {
+		return ErrWhatsAppAudioUnverified
 	}
-	if len(audioBytes) > WhatsAppMaxUnparsedAudioBytes {
-		return fmt.Errorf("%w (unverified audio container exceeds %d bytes)", ErrWhatsAppAudioTooLong, WhatsAppMaxUnparsedAudioBytes)
+	if dur > WhatsAppMaxVoiceDuration {
+		return fmt.Errorf("%w (%s > %s)", ErrWhatsAppAudioTooLong, dur.Round(time.Second), WhatsAppMaxVoiceDuration)
 	}
 	return nil
 }
@@ -252,28 +250,101 @@ func waDurationFromSamples(samples, rate uint64) time.Duration {
 	return waAddDurationCapped(dur, frac)
 }
 
+func waOggPageCRC(page []byte) uint32 {
+	var crc uint32
+	for i, b := range page {
+		if i >= 22 && i < 26 {
+			b = 0
+		}
+		crc ^= uint32(b) << 24
+		for bit := 0; bit < 8; bit++ {
+			if crc&0x80000000 != 0 {
+				crc = (crc << 1) ^ 0x04c11db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+func waOpusPacketSamples(head []byte, totalLen int) (uint64, bool) {
+	if totalLen < 1 || len(head) < 1 {
+		return 0, false
+	}
+	toc := head[0]
+	cfg := toc >> 3
+	c := toc & 0x03
+
+	var frameSamples uint64
+	switch {
+	case cfg < 12:
+		frameSamples = [4]uint64{480, 960, 1920, 2880}[cfg%4]
+	case cfg < 16:
+		frameSamples = [2]uint64{480, 960}[cfg%2]
+	default:
+		frameSamples = [4]uint64{120, 240, 480, 960}[cfg%4]
+	}
+
+	var frameCount uint64
+	switch c {
+	case 0:
+		frameCount = 1
+	case 1, 2:
+		frameCount = 2
+	case 3:
+		if totalLen < 2 || len(head) < 2 {
+			return 0, false
+		}
+		m := uint64(head[1] & 0x3F)
+		if m < 1 || m > 48 || m*frameSamples > 5760 {
+			return 0, false
+		}
+		frameCount = m
+	}
+
+	return frameCount * frameSamples, true
+}
+
 func inspectOggDuration(b []byte) (time.Duration, bool) {
 	type oggStream struct {
-		sampleRate uint32
-		preSkip    uint64
-		maxGranule uint64
-		hasGranule bool
+		nextPageSeq     uint32
+		ended           bool
+		preSkip         uint64
+		headerPackets   int
+		packetHead      [12]byte
+		packetHeadLen   int
+		packetTotalLen  int
+		inPacket        bool
+		packetSamples   uint64
+		endTrim         uint64
+		hasAudioGranule bool
+		lastGranule     uint64
+		sawAudio        bool
 	}
 
 	streams := make(map[uint32]*oggStream)
 	var totalDuration time.Duration
 	sawValid := false
 
-	flushStream := func(st *oggStream) {
-		if st == nil || st.sampleRate == 0 || !st.hasGranule {
-			return
+	flushStream := func(st *oggStream) bool {
+		if st == nil || st.headerPackets < 2 || !st.sawAudio || st.inPacket {
+			return false
 		}
 		sawValid = true
-		var samples uint64
-		if st.maxGranule > st.preSkip {
-			samples = st.maxGranule - st.preSkip
+		samples := st.packetSamples
+		if samples > st.endTrim {
+			samples -= st.endTrim
+		} else {
+			samples = 0
 		}
-		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(samples, uint64(st.sampleRate)))
+		if samples > st.preSkip {
+			samples -= st.preSkip
+		} else {
+			samples = 0
+		}
+		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(samples, 48000))
+		return true
 	}
 
 	pos := 0
@@ -284,6 +355,8 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 		headerType := b[pos+5]
 		granule := binary.LittleEndian.Uint64(b[pos+6 : pos+14])
 		serial := binary.LittleEndian.Uint32(b[pos+14 : pos+18])
+		pageSeq := binary.LittleEndian.Uint32(b[pos+18 : pos+22])
+		expectedCRC := binary.LittleEndian.Uint32(b[pos+22 : pos+26])
 		numSegs := int(b[pos+26])
 		segEnd := pos + 27 + numSegs
 		if segEnd > len(b) {
@@ -297,35 +370,144 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 		if pageEnd > len(b) {
 			return 0, false
 		}
-		payload := b[segEnd:pageEnd]
+		page := b[pos:pageEnd]
+		if waOggPageCRC(page) != expectedCRC {
+			return 0, false
+		}
+		isCont := headerType&0x01 != 0
+		isBOS := headerType&0x02 != 0
+		isEOS := headerType&0x04 != 0
 
 		st := streams[serial]
-		if headerType&0x02 != 0 {
-			if st != nil {
-				flushStream(st)
+		if isBOS {
+			if pageSeq != 0 || isCont {
+				return 0, false
 			}
-			st = &oggStream{}
+			if st != nil {
+				if !st.ended || !flushStream(st) {
+					return 0, false
+				}
+			}
+			st = &oggStream{nextPageSeq: 1}
 			streams[serial] = st
-		} else if st == nil {
-			st = &oggStream{}
-			streams[serial] = st
+		} else {
+			if st == nil || st.ended || pageSeq != st.nextPageSeq {
+				return 0, false
+			}
+			st.nextPageSeq++
+		}
+		if isCont != st.inPacket {
+			return 0, false
 		}
 
-		if bytes.HasPrefix(payload, []byte("OpusHead")) && len(payload) >= 12 {
-			st.sampleRate = 48000
-			st.preSkip = uint64(binary.LittleEndian.Uint16(payload[10:12]))
-		} else if bytes.HasPrefix(payload, []byte("\x01vorbis")) && len(payload) >= 16 {
-			st.sampleRate = binary.LittleEndian.Uint32(payload[12:16])
+		payloadOff := segEnd
+		var (
+			pageAudioPackets  int
+			pageAudioSamples  uint64
+			lastPacketSamples uint64
+		)
+		for i := 0; i < numSegs; i++ {
+			segLen := int(b[pos+27+i])
+			seg := b[payloadOff : payloadOff+segLen]
+			payloadOff += segLen
+
+			st.inPacket = true
+			if st.packetHeadLen < len(st.packetHead) {
+				n := copy(st.packetHead[st.packetHeadLen:], seg)
+				st.packetHeadLen += n
+			}
+			st.packetTotalLen += segLen
+
+			if segLen < 255 {
+				head := st.packetHead[:st.packetHeadLen]
+				totalLen := st.packetTotalLen
+				st.inPacket = false
+				st.packetHeadLen = 0
+				st.packetTotalLen = 0
+
+				switch st.headerPackets {
+				case 0:
+					if !isBOS || totalLen < 19 || !bytes.HasPrefix(head, []byte("OpusHead")) {
+						return 0, false
+					}
+					st.preSkip = uint64(binary.LittleEndian.Uint16(head[10:12]))
+					st.headerPackets = 1
+				case 1:
+					if totalLen < 8 || !bytes.HasPrefix(head, []byte("OpusTags")) {
+						return 0, false
+					}
+					st.headerPackets = 2
+				default:
+					pktSamples, ok := waOpusPacketSamples(head, totalLen)
+					if !ok {
+						return 0, false
+					}
+					if pktSamples > math.MaxUint64-pageAudioSamples || pktSamples > math.MaxUint64-st.packetSamples {
+						return waCappedDurationOverflow(), true
+					}
+					pageAudioPackets++
+					pageAudioSamples += pktSamples
+					lastPacketSamples = pktSamples
+					st.packetSamples += pktSamples
+					st.sawAudio = true
+				}
+			}
 		}
 
-		if granule != ^uint64(0) {
+		if pageAudioPackets == 0 {
+			if !st.sawAudio {
+				if granule != 0 && granule != ^uint64(0) {
+					return 0, false
+				}
+			} else if granule != ^uint64(0) {
+				return 0, false
+			}
+		} else {
+			if granule == ^uint64(0) {
+				return 0, false
+			}
 			if granule > math.MaxInt64 {
 				return waCappedDurationOverflow(), true
 			}
-			if !st.hasGranule || granule > st.maxGranule {
-				st.maxGranule = granule
-				st.hasGranule = true
+			if st.hasAudioGranule {
+				if granule < st.lastGranule {
+					return 0, false
+				}
+				delta := granule - st.lastGranule
+				if isEOS {
+					if delta > pageAudioSamples {
+						return 0, false
+					}
+					trim := pageAudioSamples - delta
+					if trim >= lastPacketSamples {
+						return 0, false
+					}
+					st.endTrim = trim
+				} else if delta != pageAudioSamples {
+					return 0, false
+				}
+			} else {
+				if isEOS {
+					if granule < pageAudioSamples {
+						trim := pageAudioSamples - granule
+						if trim >= lastPacketSamples {
+							return 0, false
+						}
+						st.endTrim = trim
+					}
+				} else if granule < pageAudioSamples {
+					return 0, false
+				}
+				st.hasAudioGranule = true
 			}
+			st.lastGranule = granule
+		}
+
+		if isEOS {
+			if st.inPacket {
+				return 0, false
+			}
+			st.ended = true
 		}
 
 		pos = pageEnd
@@ -335,7 +517,9 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 	}
 
 	for _, st := range streams {
-		flushStream(st)
+		if !flushStream(st) {
+			return 0, false
+		}
 	}
 	if !sawValid {
 		return 0, false

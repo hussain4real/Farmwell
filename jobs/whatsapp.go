@@ -260,7 +260,7 @@ func (j ProcessWhatsappAssistantMessage) process(
 		}
 		if valErr := services.ValidateWhatsAppAudioForTranscription(payload.Bytes, payload.Mime); valErr != nil {
 			slog.WarnContext(ctx, "rejected WhatsApp voice note before transcription", "event_id", event.ID, "team_id", team.ID, "mime", payload.Mime, "bytes", len(payload.Bytes), "error", valErr)
-			_ = client.SendText(ctx, waID, "Voice notes must be 3 minutes or shorter and under 2 MB. Please send a shorter voice note or type your message.")
+			_ = client.SendText(ctx, waID, "Voice notes must be a valid audio format (OGG/Opus, AMR, M4A, MP3, or AAC), 3 minutes or shorter, and under 2 MB. Please send a shorter voice note or type your message.")
 			return j.markEvent(ctx, event, "ignored", "")
 		}
 

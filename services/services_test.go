@@ -1144,7 +1144,25 @@ func TestWhatsAppVoiceHelpers(t *testing.T) {
 	}
 }
 
-func makeTestOggPage(serial uint32, headerType byte, granule uint64, payload []byte) []byte {
+func testOggCRC(page []byte) uint32 {
+	var crc uint32
+	for i, b := range page {
+		if i >= 22 && i < 26 {
+			b = 0
+		}
+		crc ^= uint32(b) << 24
+		for bit := 0; bit < 8; bit++ {
+			if crc&0x80000000 != 0 {
+				crc = (crc << 1) ^ 0x04c11db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+func makeTestOggPagePackets(serial, pageSeq uint32, headerType byte, granule uint64, packets [][]byte) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("OggS")
 	buf.WriteByte(0)
@@ -1155,23 +1173,80 @@ func makeTestOggPage(serial uint32, headerType byte, granule uint64, payload []b
 	var ser [4]byte
 	binary.LittleEndian.PutUint32(ser[:], serial)
 	buf.Write(ser[:])
-	buf.Write(make([]byte, 8)) // page seq + crc (unchecked)
-	buf.WriteByte(1)           // 1 segment
-	buf.WriteByte(byte(len(payload)))
-	buf.Write(payload)
-	return buf.Bytes()
+	var seq [4]byte
+	binary.LittleEndian.PutUint32(seq[:], pageSeq)
+	buf.Write(seq[:])
+	buf.Write(make([]byte, 4)) // CRC placeholder
+
+	var segs []byte
+	var payload bytes.Buffer
+	for _, pkt := range packets {
+		rem := pkt
+		for len(rem) >= 255 {
+			segs = append(segs, 255)
+			payload.Write(rem[:255])
+			rem = rem[255:]
+		}
+		segs = append(segs, byte(len(rem)))
+		payload.Write(rem)
+	}
+	buf.WriteByte(byte(len(segs)))
+	buf.Write(segs)
+	buf.Write(payload.Bytes())
+
+	page := buf.Bytes()
+	binary.LittleEndian.PutUint32(page[22:26], testOggCRC(page))
+	return page
 }
 
-func makeTestOggOpus(serial uint32, preSkip uint16, granule uint64) []byte {
+func makeTestOggOpusTrimmed(serial uint32, preSkip uint16, num20msPackets int, finalTrim uint64, spoofGranuleCap uint64) []byte {
 	opusHead := make([]byte, 19)
 	copy(opusHead[0:8], "OpusHead")
 	opusHead[8] = 1
 	opusHead[9] = 1
 	binary.LittleEndian.PutUint16(opusHead[10:12], preSkip)
+	opusTags := []byte("OpusTags\x00\x00\x00\x00\x00\x00\x00\x00")
+
 	var buf bytes.Buffer
-	buf.Write(makeTestOggPage(serial, 0x02, 0, opusHead))
-	buf.Write(makeTestOggPage(serial, 0x04, granule, []byte{0x01, 0x02, 0x03}))
+	buf.Write(makeTestOggPagePackets(serial, 0, 0x02, 0, [][]byte{opusHead}))
+	buf.Write(makeTestOggPagePackets(serial, 1, 0x00, 0, [][]byte{opusTags}))
+
+	pkt := []byte{0x08, 0x00, 0x00} // SILK NB 20ms (960 samples at 48 kHz)
+	const perPage = 250
+	var seq uint32 = 2
+	var granule uint64
+	remaining := num20msPackets
+	for remaining > 0 {
+		n := min(remaining, perPage)
+		pkts := make([][]byte, n)
+		for i := range pkts {
+			pkts[i] = pkt
+		}
+		remaining -= n
+		granule += uint64(n) * 960
+		reportedGranule := granule
+		var headerType byte
+		if remaining == 0 {
+			headerType = 0x04 // EOS
+			if finalTrim > 0 && reportedGranule >= finalTrim {
+				reportedGranule -= finalTrim
+			}
+		}
+		if spoofGranuleCap > 0 && reportedGranule > spoofGranuleCap {
+			reportedGranule = spoofGranuleCap
+		}
+		buf.Write(makeTestOggPagePackets(serial, seq, headerType, reportedGranule, pkts))
+		seq++
+	}
 	return buf.Bytes()
+}
+
+func makeTestOggOpusPackets(serial uint32, preSkip uint16, num20msPackets int, spoofGranuleCap uint64) []byte {
+	return makeTestOggOpusTrimmed(serial, preSkip, num20msPackets, 0, spoofGranuleCap)
+}
+
+func makeTestOggOpus(serial uint32, preSkip uint16, num20msPackets int) []byte {
+	return makeTestOggOpusTrimmed(serial, preSkip, num20msPackets, 0, 0)
 }
 
 func makeTestMP4Box(boxType string, body []byte) []byte {
@@ -1185,8 +1260,8 @@ func makeTestMP4Box(boxType string, body []byte) []byte {
 }
 
 func TestInspectAndValidateWhatsAppAudio(t *testing.T) {
-	// 1. OGG/Opus short (30s) passes; long (240s) rejected; chained (2 x 120s = 240s) rejected.
-	shortOgg := makeTestOggOpus(1, 312, 312+30*48000)
+	// 1. OGG/Opus short (30s with pre-skip=312 and finalTrim=648) passes; long (240s) rejected; chained (2 x 120s) rejected.
+	shortOgg := makeTestOggOpusTrimmed(1, 312, 1501, 648, 0)
 	if dur, ok := services.InspectWhatsAppAudioDuration(shortOgg, "audio/ogg"); !ok || dur != 30*time.Second {
 		t.Fatalf("expected 30s OGG/Opus, got dur=%v ok=%v", dur, ok)
 	}
@@ -1194,14 +1269,14 @@ func TestInspectAndValidateWhatsAppAudio(t *testing.T) {
 		t.Fatalf("expected short OGG/Opus valid, got %v", err)
 	}
 
-	longOgg := makeTestOggOpus(1, 312, 312+240*48000)
+	longOgg := makeTestOggOpus(1, 312, 12000)
 	if err := services.ValidateWhatsAppAudioForTranscription(longOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLong for 240s OGG/Opus, got %v", err)
 	}
 
 	chainedOgg := append(
-		makeTestOggOpus(1, 312, 312+120*48000),
-		makeTestOggOpus(1, 312, 312+120*48000)...,
+		makeTestOggOpus(1, 312, 6000),
+		makeTestOggOpus(1, 312, 6000)...,
 	)
 	if dur, ok := services.InspectWhatsAppAudioDuration(chainedOgg, "audio/ogg"); !ok || dur <= services.WhatsAppMaxVoiceDuration {
 		t.Fatalf("expected chained OGG/Opus > %v, got dur=%v ok=%v", services.WhatsAppMaxVoiceDuration, dur, ok)
@@ -1245,12 +1320,12 @@ func TestInspectAndValidateWhatsAppAudio(t *testing.T) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed MP4, got %v", err)
 	}
 
-	// 4. Unparseable audio <= 32 KiB passes; > 32 KiB rejected; > 2 MiB rejected as too large.
-	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxUnparsedAudioBytes), "audio/ogg"); err != nil {
-		t.Fatalf("expected unparseable audio at limit valid, got %v", err)
+	// 4. Unparseable audio of ANY size fails closed with ErrWhatsAppAudioUnverified; > 2 MiB rejected as too large.
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), 1024), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for small unparseable audio, got %v", err)
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxUnparsedAudioBytes+1), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for unparseable audio >32 KiB, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), 64*1024), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for larger unparseable audio, got %v", err)
 	}
 	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxAudioBytes+1), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLarge) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLarge for audio >2 MiB, got %v", err)
@@ -1344,27 +1419,80 @@ func TestInspectWhatsAppAudioADTSAndHardening(t *testing.T) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed stts MP4, got %v", err)
 	}
 
-	// 5. Fragmented MP4 (moof box) > 32 KiB is rejected as unverified.
+	// 5. Fragmented MP4 (moof box) fails closed as unverified.
 	fragMP4 := append(
 		append(makeTestMP4Box("ftyp", []byte("M4A ")), makeTestMP4Box("moov", makeTestMP4Box("mvhd", mvhd))...),
-		makeTestMP4Box("moof", bytes.Repeat([]byte{0x00}, services.WhatsAppMaxUnparsedAudioBytes+100))...,
+		makeTestMP4Box("moof", bytes.Repeat([]byte{0x00}, 1024))...,
 	)
 	if _, ok := services.InspectWhatsAppAudioDuration(fragMP4, "audio/mp4"); ok {
 		t.Fatalf("expected fragmented MP4 with moof rejected as unparseable")
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(fragMP4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for fragmented MP4 >32 KiB, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(fragMP4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for fragmented MP4, got %v", err)
 	}
 
-	// 6. Short OGG/Opus with >32 KiB trailing non-OGG bytes is rejected as unverified.
+	// 6. Short OGG/Opus with trailing non-OGG bytes fails closed as unverified.
 	trailingOgg := append(
-		makeTestOggOpus(1, 312, 312+10*48000),
-		bytes.Repeat([]byte("Z"), services.WhatsAppMaxUnparsedAudioBytes+100)...,
+		makeTestOggOpus(1, 312, 500),
+		bytes.Repeat([]byte("Z"), 1024)...,
 	)
 	if _, ok := services.InspectWhatsAppAudioDuration(trailingOgg, "audio/ogg"); ok {
 		t.Fatalf("expected OGG/Opus with trailing garbage rejected as unparseable")
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(trailingOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for OGG/Opus with trailing garbage >32 KiB, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(trailingOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for OGG/Opus with trailing garbage, got %v", err)
+	}
+
+	// 7. Exact PoC (#discussion_r5117768631): CRC-valid OGG/Opus with 12,000 x 20ms packets (240s, ~49 KiB)
+	// whose page granules are forged to cap at 120s must fail closed.
+	spoofedGranuleOgg := makeTestOggOpusPackets(1, 312, 12000, 312+120*48000)
+	if dur, ok := services.InspectWhatsAppAudioDuration(spoofedGranuleOgg, "audio/ogg"); ok && dur <= services.WhatsAppMaxVoiceDuration {
+		t.Fatalf("expected spoofed-granule 240s OGG/Opus rejected or >3m, got dur=%v ok=%v", dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(spoofedGranuleOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) && !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified or ErrWhatsAppAudioTooLong for spoofed-granule OGG/Opus, got %v", err)
+	}
+
+	// 8. Corrupted CRC on OGG/Opus must fail closed as unverified.
+	badCRCOgg := makeTestOggOpus(1, 312, 1000)
+	badCRCOgg[len(badCRCOgg)-1] ^= 0xFF
+	if _, ok := services.InspectWhatsAppAudioDuration(badCRCOgg, "audio/ogg"); ok {
+		t.Fatalf("expected bad-CRC OGG/Opus rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(badCRCOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for bad-CRC OGG/Opus, got %v", err)
+	}
+
+	// 9. Exact 3m0s with RFC 7845 §4.4 EOS end-trimming (9,001 x 20ms, pre-skip=312, finalTrim=648 < 960) passes.
+	exact3MinTrimmed := makeTestOggOpusTrimmed(1, 312, 9001, 648, 0)
+	if dur, ok := services.InspectWhatsAppAudioDuration(exact3MinTrimmed, "audio/ogg"); !ok || dur != 3*time.Minute {
+		t.Fatalf("expected exact 3m0s trimmed OGG/Opus, got dur=%v ok=%v", dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(exact3MinTrimmed, "audio/ogg"); err != nil {
+		t.Fatalf("expected exact 3m0s trimmed OGG/Opus valid, got %v", err)
+	}
+
+	// 10. Over-trimmed EOS page (trim >= lastPacketSamples) must fail closed as unverified.
+	overTrimmedOgg := makeTestOggOpusTrimmed(1, 312, 9250, 2000, 0)
+	if _, ok := services.InspectWhatsAppAudioDuration(overTrimmedOgg, "audio/ogg"); ok {
+		t.Fatalf("expected over-trimmed EOS OGG/Opus rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(overTrimmedOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for over-trimmed EOS OGG/Opus, got %v", err)
+	}
+
+	// 11. Small non-Opus OGG/Vorbis stream (#discussion_r5117868619) must fail closed with ErrWhatsAppAudioUnverified.
+	vorbisID := make([]byte, 30)
+	copy(vorbisID[0:7], "\x01vorbis")
+	binary.LittleEndian.PutUint32(vorbisID[12:16], 44100)
+	smallVorbisOgg := append(
+		makeTestOggPagePackets(1, 0, 0x02, 0, [][]byte{vorbisID}),
+		makeTestOggPagePackets(1, 1, 0x04, 10*44100, [][]byte{{0x02}})...,
+	)
+	if _, ok := services.InspectWhatsAppAudioDuration(smallVorbisOgg, "audio/ogg"); ok {
+		t.Fatalf("expected non-Opus OGG/Vorbis rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(smallVorbisOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for small OGG/Vorbis, got %v", err)
 	}
 }
