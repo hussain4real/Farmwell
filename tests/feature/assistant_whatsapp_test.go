@@ -2689,6 +2689,41 @@ func TestWhatsappCommandOnlySTTChargesStarterQuota(t *testing.T) {
 	fakeSTT.AssertGeneratedTimes(1)
 }
 
+func TestWhatsappVoiceAllFarmsUnsupportedTTSFormatChargesOnce(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 2
+
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Starter WAV Farm", "starter-wav-farm", enums.WorkspacePlanStarter, owner)
+	if _, err := db.Table("team_members").WhereEq("user_id", owner.ID).Where("team_id", "!=", team.ID).Delete(client.Context()); err != nil {
+		t.Fatalf("remove default personal team membership: %v", err)
+	}
+	const waID = "2348011119055"
+	assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-all-farms-voice"), "audio/ogg")
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("all my farms")
+	fakeAudio := aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("RIFF-wav-bytes"), "audio/wav")
+
+	ev := assistantWADispatchInbound(t, client, "wamid.starter.wav.1", waID, "audio", map[string]any{
+		"id": "wamid.starter.wav.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-wav-1", "voice": true},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected event processed, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+	fakeSTT.AssertGeneratedTimes(1)
+	fakeAudio.AssertGeneratedTimes(1)
+
+	ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement: %v", err)
+	}
+	if !ent.CanUseAssistant || ent.StarterAIPromptsUsed != 1 {
+		t.Fatalf("expected unsupported TTS format on voice all-farms turn to charge once (used=1, canUse=true), got used=%d canUse=%v", ent.StarterAIPromptsUsed, ent.CanUseAssistant)
+	}
+}
+
 func TestPrepareVoiceScriptPreservesFencedTableDataForSummarizer(t *testing.T) {
 	client := assistantWANewClient(t, true)
 	fakeAI := aitest.New(client).PreventStrayPrompts()

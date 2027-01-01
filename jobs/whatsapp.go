@@ -1331,7 +1331,7 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 	if resp.AwaitingApproval() && session.ConversationID != nil && *session.ConversationID != "" {
 		if wantVoice {
 			spoken := approvalVoiceSummary(team.Name, assistant.PresentPendingApprovals(ctx, team, user, resp.PendingApprovals))
-			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, spoken, *session.ConversationID, false)
+			audio, _ := j.synthesizeVoiceBestEffort(ctx, team, user, session, spoken, *session.ConversationID, false)
 			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
 		}
 		heading := "*Approval required*"
@@ -1386,7 +1386,7 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 		}()
 		go func() {
 			defer wg.Done()
-			audio = j.synthesizeVoiceBestEffort(ctx, team, user, session, reply, convIDStr, false)
+			audio, _ = j.synthesizeVoiceBestEffort(ctx, team, user, session, reply, convIDStr, false)
 		}()
 		wg.Wait()
 	} else {
@@ -1584,8 +1584,8 @@ func (j ProcessWhatsappAssistantMessage) sendAllWorkspacesReply(
 			if session.ConversationID != nil {
 				convIDStr = *session.ConversationID
 			}
-			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr, true)
-			if audio != nil && media != nil {
+			audio, charged := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr, true)
+			if charged && media != nil {
 				media.QuotaCharged = true
 			}
 			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
@@ -1602,26 +1602,39 @@ func (j ProcessWhatsappAssistantMessage) synthesizeVoiceBestEffort(
 	replyText string,
 	convIDStr string,
 	standalone bool,
-) *services.WhatsAppSynthesizedAudio {
+) (*services.WhatsAppSynthesizedAudio, bool) {
 	voiceCtx := waBuildMediaUsageContext(ctx, team, user, enums.AiUsageFeatureWhatsappVoice, convIDStr)
 	spoken := services.PrepareVoiceScript(voiceCtx, replyText)
 	if strings.TrimSpace(spoken) == "" {
-		return nil
+		return nil, false
 	}
 	ttsCtx := voiceCtx
+	var ttsInvID string
 	if standalone {
-		ttsCtx = waBuildMediaUsageContextWithClass(ctx, team, user, enums.AiUsageFeatureWhatsappVoice, enums.WhatsappStandaloneVoiceUsageClass, convIDStr)
+		ttsInvID = "audio:" + uuid.NewString()
+		ttsCtx = waBuildMediaUsageContextWithID(ctx, team, user, enums.AiUsageFeatureWhatsappVoice, enums.WhatsappStandaloneVoiceUsageClass, convIDStr, ttsInvID)
 	}
 	voicePref := ""
 	if session.VoicePreference != nil {
 		voicePref = strings.TrimSpace(*session.VoicePreference)
 	}
 	audio, err := services.SynthesizeWhatsAppVoice(ttsCtx, spoken, voicePref)
+	charged := false
+	if standalone && ttsInvID != "" {
+		if err == nil && audio != nil {
+			charged = true
+		} else if exists, qErr := db.Table("ai_usage_events").
+			WhereEq("invocation_id", ttsInvID).
+			WhereEq("status", "completed").
+			Exists(ctx); qErr == nil && exists {
+			charged = true
+		}
+	}
 	if err != nil {
 		slog.WarnContext(ctx, "failed to synthesize WhatsApp voice reply", "team_id", team.ID, "user_id", user.ID, "error", err)
-		return nil
+		return nil, charged
 	}
-	return audio
+	return audio, charged
 }
 
 func (j ProcessWhatsappAssistantMessage) sendVoiceBestEffort(
