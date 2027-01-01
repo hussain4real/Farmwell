@@ -527,7 +527,10 @@ func countMonthlyStarterAssistantPrompts(ctx context.Context, teamID int64, now 
 					"farmwell-assistant",
 				})
 			}).OrWhereGroup(func(sub *db.Query) *db.Query {
-				return sub.Where("feature", "=", enums.AiUsageFeatureWhatsappVoice.String()).
+				return sub.WhereIn("feature", []string{
+					enums.AiUsageFeatureWhatsappVoice.String(),
+					enums.AiUsageFeatureWhatsappTranscription.String(),
+				}).
 					Where("agent_class", "=", enums.WhatsappStandaloneVoiceUsageClass).
 					Where("status", "=", "completed")
 			})

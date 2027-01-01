@@ -2645,6 +2645,50 @@ func TestWhatsappStandaloneTTSChargesStarterQuota(t *testing.T) {
 	fakeAudio.AssertGeneratedTimes(1)
 }
 
+func TestWhatsappCommandOnlySTTChargesStarterQuota(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 1
+
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Starter STT Farm", "starter-stt-farm", enums.WorkspacePlanStarter, owner)
+	if _, err := db.Table("team_members").WhereEq("user_id", owner.ID).Where("team_id", "!=", team.ID).Delete(client.Context()); err != nil {
+		t.Fatalf("remove default personal team membership: %v", err)
+	}
+	const waID = "2348011119044"
+	assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-cmd-voice"), "audio/ogg")
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("/help")
+
+	// First voice note transcribes to "/help" (command-only) and consumes the 1 monthly Starter prompt.
+	ev1 := assistantWADispatchInbound(t, client, "wamid.starter.stt.1", waID, "audio", map[string]any{
+		"id": "wamid.starter.stt.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-stt-cmd-1", "voice": true},
+	})
+	if ev1.Status != "processed" {
+		t.Fatalf("expected first voice command processed, got %q (err=%v)", ev1.Status, ev1.ErrorMessage)
+	}
+	fakeSTT.AssertGeneratedTimes(1)
+
+	ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement: %v", err)
+	}
+	if ent.CanUseAssistant || ent.StarterAIPromptsUsed != 1 {
+		t.Fatalf("expected Starter quota exhausted by command-only STT (used=1, canUse=false), got used=%d canUse=%v", ent.StarterAIPromptsUsed, ent.CanUseAssistant)
+	}
+
+	// Second voice note is blocked before invoking paid STT again.
+	ev2 := assistantWADispatchInbound(t, client, "wamid.starter.stt.2", waID, "audio", map[string]any{
+		"id": "wamid.starter.stt.2", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-stt-cmd-2", "voice": true},
+	})
+	if ev2.Status != "ignored" {
+		t.Fatalf("expected second voice command ignored after quota exhausted, got %q", ev2.Status)
+	}
+	fakeSTT.AssertGeneratedTimes(1)
+}
+
 func TestPrepareVoiceScriptPreservesFencedTableDataForSummarizer(t *testing.T) {
 	client := assistantWANewClient(t, true)
 	fakeAI := aitest.New(client).PreventStrayPrompts()
