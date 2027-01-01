@@ -1,10 +1,13 @@
 package services
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -21,7 +24,17 @@ const (
 	WhatsAppVoicePrefFemale = "female"
 	WhatsAppVoicePrefMale   = "male"
 
+	WhatsAppMaxVoiceDuration      = 3 * time.Minute
+	WhatsAppMaxTranscriptRunes    = 4_000
+	WhatsAppMaxUnparsedAudioBytes = 32 * 1024
+
 	waVoiceScriptMaxRunes = 650
+)
+
+var (
+	ErrWhatsAppAudioEmpty    = errors.New("audio payload is empty")
+	ErrWhatsAppAudioTooLarge = errors.New("audio payload exceeds maximum allowed size")
+	ErrWhatsAppAudioTooLong  = errors.New("audio duration exceeds maximum allowed limit")
 )
 
 // WhatsAppSynthesizedAudio holds TTS output ready to upload via WhatsApp Cloud API.
@@ -142,10 +155,482 @@ func PrepareVoiceScript(ctx context.Context, replyText string) string {
 	return cleaned
 }
 
+// TruncateWhatsAppTranscript trims whitespace and caps a transcript at maxRunes.
+func TruncateWhatsAppTranscript(text string, maxRunes int) string {
+	trimmed := strings.TrimSpace(text)
+	if maxRunes <= 0 || utf8.RuneCountInString(trimmed) <= maxRunes {
+		return trimmed
+	}
+	return strings.TrimSpace(string([]rune(trimmed)[:maxRunes]))
+}
+
+// ValidateWhatsAppAudioForTranscription rejects empty, oversized, excessively long,
+// or large unparseable audio payloads before invoking paid STT.
+func ValidateWhatsAppAudioForTranscription(audioBytes []byte, mimeType string) error {
+	if len(audioBytes) == 0 {
+		return ErrWhatsAppAudioEmpty
+	}
+	if len(audioBytes) > WhatsAppMaxAudioBytes {
+		return ErrWhatsAppAudioTooLarge
+	}
+	if dur, ok := InspectWhatsAppAudioDuration(audioBytes, mimeType); ok {
+		if dur > WhatsAppMaxVoiceDuration {
+			return fmt.Errorf("%w (%s > %s)", ErrWhatsAppAudioTooLong, dur.Round(time.Second), WhatsAppMaxVoiceDuration)
+		}
+		return nil
+	}
+	if len(audioBytes) > WhatsAppMaxUnparsedAudioBytes {
+		return fmt.Errorf("%w (unverified audio container exceeds %d bytes)", ErrWhatsAppAudioTooLong, WhatsAppMaxUnparsedAudioBytes)
+	}
+	return nil
+}
+
+// InspectWhatsAppAudioDuration parses the container duration for WhatsApp audio formats
+// (OGG/Opus/Vorbis, AMR-NB/WB, MP4/M4A, MP3, ADTS AAC) without external dependencies.
+func InspectWhatsAppAudioDuration(audioBytes []byte, mimeType string) (time.Duration, bool) {
+	if len(audioBytes) == 0 {
+		return 0, false
+	}
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch mime {
+	case "audio/ogg":
+		return inspectOggDuration(audioBytes)
+	case "audio/amr":
+		return inspectAMRDuration(audioBytes)
+	case "audio/mp4":
+		return inspectMP4Duration(audioBytes)
+	case "audio/mpeg", "audio/mp3":
+		return inspectMP3Duration(audioBytes)
+	case "audio/aac":
+		return inspectADTSDuration(audioBytes)
+	}
+
+	switch {
+	case bytes.HasPrefix(audioBytes, []byte("OggS")):
+		return inspectOggDuration(audioBytes)
+	case bytes.HasPrefix(audioBytes, []byte("#!AMR")):
+		return inspectAMRDuration(audioBytes)
+	case len(audioBytes) >= 8 && bytes.Equal(audioBytes[4:8], []byte("ftyp")):
+		return inspectMP4Duration(audioBytes)
+	case bytes.HasPrefix(audioBytes, []byte("ID3")):
+		return inspectMP3Duration(audioBytes)
+	case len(audioBytes) >= 2 && audioBytes[0] == 0xFF && (audioBytes[1]&0xF0) == 0xF0:
+		if dur, ok := inspectADTSDuration(audioBytes); ok {
+			return dur, true
+		}
+		return inspectMP3Duration(audioBytes)
+	default:
+		return 0, false
+	}
+}
+
+func waCappedDurationOverflow() time.Duration {
+	return WhatsAppMaxVoiceDuration + time.Second
+}
+
+func waAddDurationCapped(total, add time.Duration) time.Duration {
+	capVal := waCappedDurationOverflow()
+	if total >= capVal || add >= capVal || add > capVal-total {
+		return capVal
+	}
+	return total + add
+}
+
+func waDurationFromSamples(samples, rate uint64) time.Duration {
+	if rate == 0 || samples == 0 {
+		return 0
+	}
+	capVal := waCappedDurationOverflow()
+	capSecs := uint64(capVal / time.Second)
+	secs := samples / rate
+	if secs > capSecs {
+		return capVal
+	}
+	rem := samples % rate
+	dur := time.Duration(secs) * time.Second
+	frac := time.Duration(rem) * time.Second / time.Duration(rate)
+	return waAddDurationCapped(dur, frac)
+}
+
+func inspectOggDuration(b []byte) (time.Duration, bool) {
+	type oggStream struct {
+		sampleRate uint32
+		preSkip    uint64
+		maxGranule uint64
+		hasGranule bool
+	}
+
+	streams := make(map[uint32]*oggStream)
+	var totalDuration time.Duration
+	sawValid := false
+
+	flushStream := func(st *oggStream) {
+		if st == nil || st.sampleRate == 0 || !st.hasGranule {
+			return
+		}
+		sawValid = true
+		var samples uint64
+		if st.maxGranule > st.preSkip {
+			samples = st.maxGranule - st.preSkip
+		}
+		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(samples, uint64(st.sampleRate)))
+	}
+
+	pos := 0
+	for pos+27 <= len(b) {
+		if !bytes.Equal(b[pos:pos+4], []byte("OggS")) || b[pos+4] != 0 {
+			break
+		}
+		headerType := b[pos+5]
+		granule := binary.LittleEndian.Uint64(b[pos+6 : pos+14])
+		serial := binary.LittleEndian.Uint32(b[pos+14 : pos+18])
+		numSegs := int(b[pos+26])
+		segEnd := pos + 27 + numSegs
+		if segEnd > len(b) {
+			break
+		}
+		payloadLen := 0
+		for i := 0; i < numSegs; i++ {
+			payloadLen += int(b[pos+27+i])
+		}
+		pageEnd := segEnd + payloadLen
+		if pageEnd > len(b) {
+			break
+		}
+		payload := b[segEnd:pageEnd]
+
+		st := streams[serial]
+		if headerType&0x02 != 0 {
+			if st != nil {
+				flushStream(st)
+			}
+			st = &oggStream{}
+			streams[serial] = st
+		} else if st == nil {
+			st = &oggStream{}
+			streams[serial] = st
+		}
+
+		if bytes.HasPrefix(payload, []byte("OpusHead")) && len(payload) >= 12 {
+			st.sampleRate = 48000
+			st.preSkip = uint64(binary.LittleEndian.Uint16(payload[10:12]))
+		} else if bytes.HasPrefix(payload, []byte("\x01vorbis")) && len(payload) >= 16 {
+			st.sampleRate = binary.LittleEndian.Uint32(payload[12:16])
+		}
+
+		if granule != ^uint64(0) {
+			if granule > math.MaxInt64 {
+				return waCappedDurationOverflow(), true
+			}
+			if !st.hasGranule || granule > st.maxGranule {
+				st.maxGranule = granule
+				st.hasGranule = true
+			}
+		}
+
+		pos = pageEnd
+	}
+
+	for _, st := range streams {
+		flushStream(st)
+	}
+	if !sawValid {
+		return 0, false
+	}
+	return totalDuration, true
+}
+
+func inspectAMRDuration(b []byte) (time.Duration, bool) {
+	var (
+		pos   int
+		sizes [16]int
+		isWB  bool
+	)
+	switch {
+	case bytes.HasPrefix(b, []byte("#!AMR-WB\n")):
+		pos = 9
+		isWB = true
+		sizes = [16]int{17, 23, 32, 36, 40, 46, 50, 58, 60, 5, 0, 0, 0, 0, 0, 0}
+	case bytes.HasPrefix(b, []byte("#!AMR\n")):
+		pos = 6
+		sizes = [16]int{12, 13, 15, 17, 19, 20, 26, 31, 5, 0, 0, 0, 0, 0, 0, 0}
+	default:
+		return 0, false
+	}
+
+	maxFrames := uint64(waCappedDurationOverflow() / (20 * time.Millisecond))
+	var frames uint64
+	for pos < len(b) {
+		ft := (b[pos] >> 3) & 0x0F
+		if isWB {
+			if ft > 9 && ft != 15 {
+				return 0, false
+			}
+		} else {
+			if ft > 8 && ft != 15 {
+				return 0, false
+			}
+		}
+		frameLen := 1 + sizes[ft]
+		if pos+frameLen > len(b) {
+			return 0, false
+		}
+		frames++
+		if frames > maxFrames {
+			return waCappedDurationOverflow(), true
+		}
+		pos += frameLen
+	}
+	if frames == 0 {
+		return 0, false
+	}
+	return time.Duration(frames) * 20 * time.Millisecond, true
+}
+
+func inspectMP4Duration(b []byte) (time.Duration, bool) {
+	var (
+		maxDur time.Duration
+		found  bool
+	)
+	var walk func(start, end, depth int)
+	walk = func(start, end, depth int) {
+		if depth > 6 {
+			return
+		}
+		pos := start
+		for pos+8 <= end {
+			size32 := binary.BigEndian.Uint32(b[pos : pos+4])
+			boxType := string(b[pos+4 : pos+8])
+			headerSize := 8
+			boxSize := uint64(size32)
+			switch size32 {
+			case 0:
+				boxSize = uint64(end - pos)
+			case 1:
+				if pos+16 > end {
+					return
+				}
+				headerSize = 16
+				boxSize = binary.BigEndian.Uint64(b[pos+8 : pos+16])
+			}
+			if boxSize < uint64(headerSize) || boxSize > uint64(end-pos) {
+				return
+			}
+			bodyStart := pos + headerSize
+			boxEnd := pos + int(boxSize)
+			switch boxType {
+			case "moov", "trak", "mdia":
+				walk(bodyStart, boxEnd, depth+1)
+			case "mvhd", "mdhd":
+				if dur, ok := parseMP4HeaderDuration(b[bodyStart:boxEnd], boxType); ok {
+					found = true
+					if dur > maxDur {
+						maxDur = dur
+					}
+				}
+			}
+			pos = boxEnd
+		}
+	}
+	walk(0, len(b), 0)
+	return maxDur, found
+}
+
+func parseMP4HeaderDuration(body []byte, boxType string) (time.Duration, bool) {
+	if len(body) < 16 {
+		return 0, false
+	}
+	version := body[0]
+	var (
+		timescale uint32
+		duration  uint64
+	)
+	switch boxType {
+	case "mvhd":
+		if version == 0 {
+			if len(body) < 20 {
+				return 0, false
+			}
+			timescale = binary.BigEndian.Uint32(body[12:16])
+			duration = uint64(binary.BigEndian.Uint32(body[16:20]))
+		} else if version == 1 {
+			if len(body) < 32 {
+				return 0, false
+			}
+			timescale = binary.BigEndian.Uint32(body[20:24])
+			duration = binary.BigEndian.Uint64(body[24:32])
+		} else {
+			return 0, false
+		}
+	case "mdhd":
+		if version == 0 {
+			if len(body) < 20 {
+				return 0, false
+			}
+			timescale = binary.BigEndian.Uint32(body[12:16])
+			duration = uint64(binary.BigEndian.Uint32(body[16:20]))
+		} else if version == 1 {
+			if len(body) < 32 {
+				return 0, false
+			}
+			timescale = binary.BigEndian.Uint32(body[20:24])
+			duration = binary.BigEndian.Uint64(body[24:32])
+		} else {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if timescale == 0 {
+		return 0, false
+	}
+	return waDurationFromSamples(duration, uint64(timescale)), true
+}
+
+func inspectMP3Duration(b []byte) (time.Duration, bool) {
+	pos := 0
+	end := len(b)
+	if len(b) >= 10 && bytes.HasPrefix(b, []byte("ID3")) {
+		flags := b[5]
+		if b[6]&0x80 != 0 || b[7]&0x80 != 0 || b[8]&0x80 != 0 || b[9]&0x80 != 0 {
+			return 0, false
+		}
+		id3Size := (int(b[6]) << 21) | (int(b[7]) << 14) | (int(b[8]) << 7) | int(b[9])
+		pos = 10 + id3Size
+		if flags&0x10 != 0 {
+			pos += 10
+		}
+		if pos > end {
+			return 0, false
+		}
+	}
+	if end-pos >= 128 && bytes.HasPrefix(b[end-128:end], []byte("TAG")) {
+		end -= 128
+	}
+
+	var (
+		bitrateV1L1 = [16]int{0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0}
+		bitrateV1L2 = [16]int{0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0}
+		bitrateV1L3 = [16]int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}
+		bitrateV2L1 = [16]int{0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0}
+		bitrateV2L2 = [16]int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}
+		srV1        = [4]int{44100, 48000, 32000, 0}
+		srV2        = [4]int{22050, 24000, 16000, 0}
+		srV25       = [4]int{11025, 12000, 8000, 0}
+	)
+
+	var (
+		totalDuration time.Duration
+		frames        int
+	)
+	for pos+4 <= end {
+		if b[pos] != 0xFF || (b[pos+1]&0xE0) != 0xE0 {
+			return 0, false
+		}
+		versionBits := (b[pos+1] >> 3) & 0x03
+		layerBits := (b[pos+1] >> 1) & 0x03
+		bitrateIdx := (b[pos+2] >> 4) & 0x0F
+		srIdx := (b[pos+2] >> 2) & 0x03
+		padding := int((b[pos+2] >> 1) & 0x01)
+		if versionBits == 1 || layerBits == 0 || bitrateIdx == 0 || bitrateIdx == 15 || srIdx == 3 {
+			return 0, false
+		}
+
+		var sampleRate int
+		switch versionBits {
+		case 3:
+			sampleRate = srV1[srIdx]
+		case 2:
+			sampleRate = srV2[srIdx]
+		case 0:
+			sampleRate = srV25[srIdx]
+		}
+		var bitrateKbps int
+		switch {
+		case versionBits == 3 && layerBits == 3:
+			bitrateKbps = bitrateV1L1[bitrateIdx]
+		case versionBits == 3 && layerBits == 2:
+			bitrateKbps = bitrateV1L2[bitrateIdx]
+		case versionBits == 3 && layerBits == 1:
+			bitrateKbps = bitrateV1L3[bitrateIdx]
+		case layerBits == 3:
+			bitrateKbps = bitrateV2L1[bitrateIdx]
+		default:
+			bitrateKbps = bitrateV2L2[bitrateIdx]
+		}
+		if sampleRate == 0 || bitrateKbps == 0 {
+			return 0, false
+		}
+
+		var frameLen, samples int
+		if layerBits == 3 { // Layer I
+			frameLen = (12*(bitrateKbps*1000)/sampleRate + padding) * 4
+			samples = 384
+		} else {
+			coeff := 144
+			samples = 1152
+			if versionBits != 3 && layerBits == 1 { // MPEG2/2.5 Layer III
+				coeff = 72
+				samples = 576
+			}
+			frameLen = coeff*(bitrateKbps*1000)/sampleRate + padding
+		}
+		if frameLen < 4 || pos+frameLen > end {
+			return 0, false
+		}
+		frames++
+		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(uint64(samples), uint64(sampleRate)))
+		if totalDuration >= waCappedDurationOverflow() {
+			return totalDuration, true
+		}
+		pos += frameLen
+	}
+	if frames == 0 {
+		return 0, false
+	}
+	return totalDuration, true
+}
+
+func inspectADTSDuration(b []byte) (time.Duration, bool) {
+	sampleRates := [16]int{
+		96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+		16000, 12000, 11025, 8000, 7350, 0, 0, 0,
+	}
+	var (
+		totalDuration time.Duration
+		frames        int
+		pos           int
+	)
+	for pos+7 <= len(b) {
+		if b[pos] != 0xFF || (b[pos+1]&0xF0) != 0xF0 || ((b[pos+1]>>1)&0x03) != 0 {
+			return 0, false
+		}
+		sfIdx := (b[pos+2] >> 2) & 0x0F
+		sr := sampleRates[sfIdx]
+		if sr == 0 {
+			return 0, false
+		}
+		frameLen := (int(b[pos+3]&0x03) << 11) | (int(b[pos+4]) << 3) | (int(b[pos+5]) >> 5)
+		if frameLen < 7 || pos+frameLen > len(b) {
+			return 0, false
+		}
+		frames++
+		totalDuration = waAddDurationCapped(totalDuration, waDurationFromSamples(1024, uint64(sr)))
+		if totalDuration >= waCappedDurationOverflow() {
+			return totalDuration, true
+		}
+		pos += frameLen
+	}
+	if frames == 0 {
+		return 0, false
+	}
+	return totalDuration, true
+}
+
 // TranscribeWhatsAppAudio transcribes inbound WhatsApp voice/audio bytes using the configured AI provider.
 func TranscribeWhatsAppAudio(ctx context.Context, audioBytes []byte, mimeType, filename string) (string, error) {
-	if len(audioBytes) == 0 {
-		return "", errors.New("audio payload is empty")
+	if err := ValidateWhatsAppAudioForTranscription(audioBytes, mimeType); err != nil {
+		return "", err
 	}
 
 	var cfg AIConfig
@@ -170,7 +655,7 @@ func TranscribeWhatsAppAudio(ctx context.Context, audioBytes []byte, mimeType, f
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(resp.Text), nil
+	return TruncateWhatsAppTranscript(resp.Text, WhatsAppMaxTranscriptRunes), nil
 }
 
 // SynthesizeWhatsAppVoice synthesizes spoken text into WhatsApp-compatible audio bytes.

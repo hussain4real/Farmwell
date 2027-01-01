@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.laravel.com/ai"
 	"go.laravel.com/aitest"
@@ -3068,6 +3069,101 @@ func TestWhatsappAmbiguousVoiceClarificationPreservesPickerIndexWhenOption1Exhau
 	}
 	if standaloneSTTCount != 0 {
 		t.Fatalf("expected teamB standalone STT reservation released (0), got %d", standaloneSTTCount)
+	}
+}
+
+func TestWhatsappVoiceNoteRejectsExcessiveDuration(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 2
+
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Duration Guard Farm", "duration-guard-farm", enums.WorkspacePlanStarter, owner)
+	if _, err := db.Table("team_members").WhereEq("user_id", owner.ID).Where("team_id", "!=", team.ID).Delete(client.Context()); err != nil {
+		t.Fatalf("remove default personal team membership: %v", err)
+	}
+	const waID = "2348011119099"
+	assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	// 1. Valid 200s AMR-NB payload (~130 KiB, well under 2 MiB) is rejected before calling STT or charging quota.
+	amrFrame := append([]byte{0x04}, make([]byte, 12)...)
+	longAMR := append([]byte("#!AMR\n"), bytes.Repeat(amrFrame, 10000)...)
+	_, rec := assistantWARegisterMockCloud(client, longAMR, "audio/amr")
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond(strings.Repeat("a", 5000))
+	assistantWAFakeClassification(client)
+
+	ev1 := assistantWADispatchInbound(t, client, "wamid.duration.long.1", waID, "audio", map[string]any{
+		"id": "wamid.duration.long.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-long-amr-1", "voice": true},
+	})
+	if ev1.Status != "ignored" {
+		t.Fatalf("expected long AMR-NB voice note ignored, got %q (err=%v)", ev1.Status, ev1.ErrorMessage)
+	}
+	fakeSTT.AssertGeneratedTimes(0)
+	ent, err := teamactions.ResolveWorkspaceEntitlement(client.Context(), &team)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceEntitlement after long AMR: %v", err)
+	}
+	if ent.StarterAIPromptsUsed != 0 {
+		t.Fatalf("expected 0 Starter prompts consumed when rejected before STT, got %d", ent.StarterAIPromptsUsed)
+	}
+	msgs, _ := rec.snapshot()
+	var sawDurationErr bool
+	for _, m := range msgs {
+		if m["type"] == "text" {
+			txt, _ := m["text"].(map[string]any)
+			body, _ := txt["body"].(string)
+			if strings.Contains(body, "3 minutes") {
+				sawDurationErr = true
+			}
+		}
+	}
+	if !sawDurationErr {
+		t.Fatalf("expected duration rejection message mentioning \"3 minutes\", got %+v", msgs)
+	}
+}
+
+func TestWhatsappVoiceNoteCapsTranscriptLength(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	services.From(client.Context()).Billing.StarterAIMonthlyLimit = 2
+
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Transcript Cap Farm", "transcript-cap-farm", enums.WorkspacePlanStarter, owner)
+	if _, err := db.Table("team_members").WhereEq("user_id", owner.ID).Where("team_id", "!=", team.ID).Delete(client.Context()); err != nil {
+		t.Fatalf("remove default personal team membership: %v", err)
+	}
+	const waID = "2348011119100"
+	assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	amrFrame := append([]byte{0x04}, make([]byte, 12)...)
+	shortAMR := append([]byte("#!AMR\n"), bytes.Repeat(amrFrame, 50)...) // 1s
+	_, _ = assistantWARegisterMockCloud(client, shortAMR, "audio/amr")
+	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond(strings.Repeat("a", 5000))
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("OggS-cap-reply"), "audio/ogg")
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Got it."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	ev := assistantWADispatchInbound(t, client, "wamid.duration.short.2", waID, "audio", map[string]any{
+		"id": "wamid.duration.short.2", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-short-amr-2", "voice": true},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected short AMR-NB voice note processed, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+	fakeSTT.AssertGeneratedTimes(1)
+	var sawAssistantPrompt bool
+	for _, p := range fakeAI.Requests() {
+		if p.Agent != agents.FarmwellAssistantName {
+			continue
+		}
+		sawAssistantPrompt = true
+		if n := utf8.RuneCountInString(p.LastUserText()); n > services.WhatsAppMaxTranscriptRunes {
+			t.Fatalf("expected assistant prompt capped at %d runes, got %d", services.WhatsAppMaxTranscriptRunes, n)
+		}
+	}
+	if !sawAssistantPrompt {
+		t.Fatalf("expected FarmwellAssistant prompt to be recorded")
 	}
 }
 
