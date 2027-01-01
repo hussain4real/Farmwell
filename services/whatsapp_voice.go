@@ -1,12 +1,10 @@
 package services
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -38,6 +36,7 @@ type WhatsAppSynthesizedAudio struct {
 
 var (
 	waVoiceCodeBlockRe     = regexp.MustCompile("(?s)```.*?```")
+	waVoiceCodeFenceMarkRe = regexp.MustCompile("(?m)^\\s*```[a-zA-Z0-9_-]*\\s*$")
 	waVoiceTableSepRe      = regexp.MustCompile(`(?m)^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$`)
 	waVoiceMDLinkRe        = regexp.MustCompile(`\[([^\]]+)\]\((?:https?://|www\.)[^)\s]+\)`)
 	waVoiceRawURLRe        = regexp.MustCompile(`(?:https?://|www\.)[^\s)\]>]+`)
@@ -122,18 +121,22 @@ func ShouldReplyWithVoice(mode string, inboundWasVoice bool, userText string, en
 func PrepareVoiceScript(ctx context.Context, replyText string) string {
 	hasCodeOrTable := waVoiceCodeBlockRe.MatchString(replyText) || waVoiceTableSepRe.MatchString(replyText)
 	cleaned := cleanVoiceText(replyText)
-	if cleaned == "" {
+	if !hasCodeOrTable && cleaned == "" {
 		return ""
 	}
 
 	if hasCodeOrTable || utf8.RuneCountInString(cleaned) > waVoiceScriptMaxRunes {
-		prompt := "Rewrite the following Farmwell assistant reply into a concise, natural spoken voice note of 2 to 4 short sentences (under 500 characters). Preserve key numbers, farm names, dates, and status accurately. Output only the spoken script with no markdown or emojis:\n\n" + cleaned
+		summaryInput := cleanVoiceTextForSummary(replyText)
+		if summaryInput == "" {
+			return ""
+		}
+		prompt := "Rewrite the following Farmwell assistant reply into a concise, natural spoken voice note of 2 to 4 short sentences (under 500 characters). Preserve key numbers, farm names, dates, and status accurately. Output only the spoken script with no markdown or emojis:\n\n" + summaryInput
 		if resp, err := ai.Prompt(prompt).Model(ai.Cheapest).Timeout(15 * time.Second).Run(ctx); err == nil && resp != nil {
 			if rewritten := cleanVoiceText(resp.Text); rewritten != "" {
 				return rewritten
 			}
 		}
-		return truncateVoiceAtSentence(cleaned, waVoiceScriptMaxRunes)
+		return truncateVoiceAtSentence(cmp.Or(cleaned, summaryInput), waVoiceScriptMaxRunes)
 	}
 
 	return cleaned
@@ -206,8 +209,6 @@ func SynthesizeWhatsAppVoice(ctx context.Context, spokenText, voicePref string) 
 	switch strings.ToLower(provider) {
 	case "", "openai":
 		req = req.ProviderOption("openai", "response_format", "opus")
-	case "eleven":
-		req = req.ProviderOption("eleven", "output_format", "opus_48000_32")
 	}
 
 	resp, err := req.Run(ctx)
@@ -258,59 +259,25 @@ func SynthesizeWhatsAppVoice(ctx context.Context, spokenText, voicePref string) 
 			Provider:  outProvider,
 			Model:     outModel,
 		}, nil
-	case "audio/wav":
-		oggBytes, err := transcodeWavToOpusOgg(ctx, resp.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		return &WhatsAppSynthesizedAudio{
-			Bytes:     oggBytes,
-			MimeType:  "audio/ogg",
-			Filename:  "reply.ogg",
-			VoiceNote: true,
-			Provider:  outProvider,
-			Model:     outModel,
-		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported synthesized audio format: %q", resp.MimeType)
 	}
 }
 
-func transcodeWavToOpusOgg(ctx context.Context, wavBytes []byte) ([]byte, error) {
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return nil, fmt.Errorf("ffmpeg is required to transcode audio/wav to audio/ogg opus: %w", err)
-	}
-
-	cmd := exec.CommandContext(ctx, ffmpegPath,
-		"-i", "pipe:0",
-		"-c:a", "libopus",
-		"-b:a", "32k",
-		"-ac", "1",
-		"-application", "voip",
-		"-f", "ogg",
-		"pipe:1",
-	)
-	cmd.Stdin = bytes.NewReader(wavBytes)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return nil, fmt.Errorf("ffmpeg wav-to-opus transcode failed: %w: %s", err, msg)
-		}
-		return nil, fmt.Errorf("ffmpeg wav-to-opus transcode failed: %w", err)
-	}
-	if stdout.Len() == 0 {
-		return nil, errors.New("ffmpeg wav-to-opus transcode produced empty output")
-	}
-	return stdout.Bytes(), nil
+func cleanVoiceText(text string) string {
+	return normalizeVoiceBody(waVoiceCodeBlockRe.ReplaceAllString(text, " "))
 }
 
-func cleanVoiceText(text string) string {
-	s := waVoiceCodeBlockRe.ReplaceAllString(text, " ")
-	s = waVoiceMDLinkRe.ReplaceAllString(s, "$1")
+// cleanVoiceTextForSummary preserves fenced code/table contents so the LLM summarizer
+// can read tabular metrics instead of dropping them before condensation.
+func cleanVoiceTextForSummary(text string) string {
+	withoutFences := waVoiceCodeFenceMarkRe.ReplaceAllString(text, "\n")
+	withoutFences = strings.ReplaceAll(withoutFences, "```", " ")
+	return normalizeVoiceBody(withoutFences)
+}
+
+func normalizeVoiceBody(text string) string {
+	s := waVoiceMDLinkRe.ReplaceAllString(text, "$1")
 	s = waVoiceRawURLRe.ReplaceAllString(s, "")
 	s = waVoiceTableSepRe.ReplaceAllString(s, " ")
 	s = waVoiceHeadingRe.ReplaceAllString(s, "")

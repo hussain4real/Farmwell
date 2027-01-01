@@ -1115,7 +1115,8 @@ func TestWhatsAppVoiceHelpers(t *testing.T) {
 		"Details: [View Report](https://farmwell.test/reports/1) https://farmwell.test/raw",
 		"~Cancelled~ _draft_ items are excluded.",
 	}, "\n")
-	got := services.PrepareVoiceScript(t.Context(), raw)
+	client := newServiceTestClient(t, laravel.Options{})
+	got := services.PrepareVoiceScript(client.Context(), raw)
 	for _, want := range []string{
 		"Pond Summary",
 		"Profit: 77,500 naira (bonus 77,500.50 naira)",
@@ -1131,5 +1132,11 @@ func TestWhatsAppVoiceHelpers(t *testing.T) {
 		if strings.Contains(got, unwanted) {
 			t.Fatalf("PrepareVoiceScript unexpectedly kept %q in %q", unwanted, got)
 		}
+	}
+
+	// Ensure fenced table-only replies still produce a spoken fallback (never erased to empty string).
+	tableOnly := "```\nItem      Cost\nFeed      NGN 77,500\n```"
+	if gotTable := services.PrepareVoiceScript(client.Context(), tableOnly); !strings.Contains(gotTable, "77,500 naira") || strings.Contains(gotTable, "```") {
+		t.Fatalf("expected table-only reply to preserve normalized data without fences, got %q", gotTable)
 	}
 }

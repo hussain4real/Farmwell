@@ -1426,7 +1426,7 @@ func TestWhatsappVoiceNoteApprovalPausedTurnAndFallbacks(t *testing.T) {
 		}
 
 		msgs, _ := rec.snapshot()
-		var sawVoice, sawApproveButtons bool
+		var sawVoice, sawApproveButtons, sawTranscriptQuote bool
 		for _, m := range msgs {
 			if m["type"] == "audio" {
 				audioObj, _ := m["audio"].(map[string]any)
@@ -1440,10 +1440,14 @@ func TestWhatsappVoiceNoteApprovalPausedTurnAndFallbacks(t *testing.T) {
 					strings.Contains(string(raw), "wa_appr:reject:call_exp_voice_1") {
 					sawApproveButtons = true
 				}
+				if strings.Contains(string(raw), `> 🎙️ _\"Record a feed expense of 5000 naira for today\"_`) ||
+					strings.Contains(string(raw), `Record a feed expense of 5000 naira for today`) {
+					sawTranscriptQuote = true
+				}
 			}
 		}
-		if !sawVoice || !sawApproveButtons {
-			t.Fatalf("expected both voice note and Approve/Decline buttons, got sawVoice=%v sawButtons=%v msgs=%+v", sawVoice, sawApproveButtons, msgs)
+		if !sawVoice || !sawApproveButtons || !sawTranscriptQuote {
+			t.Fatalf("expected voice note, Approve/Decline buttons, and transcript quote, got sawVoice=%v sawButtons=%v sawQuote=%v msgs=%+v", sawVoice, sawApproveButtons, sawTranscriptQuote, msgs)
 		}
 	})
 
@@ -1613,6 +1617,52 @@ func TestWhatsappVoicePreferencesProfileEndpointAndWebAudioAttachments(t *testin
 			j.Etc()
 		})
 
+	// Cross-user preference update must not mutate owner's session.
+	client.ActingAs(&other).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "off",
+			"voice_preference": "female",
+		}).
+		AssertRedirect("/settings/profile")
+
+	client.Refresh(&session)
+	if session.VoiceReplyMode != "always" || session.VoicePreference == nil || *session.VoicePreference != "male" {
+		t.Fatalf("cross-user update mutated owner session: mode=%q pref=%v", session.VoiceReplyMode, session.VoicePreference)
+	}
+
+	// Phone-verified user without an existing session row persists preferences cleanly.
+	verifiedAt := date.Now(client.Context()).UTC()
+	phone := "+2348011119999"
+	phoneUser := client.Create(factories.User, func(u *models.User) {
+		u.Phone = &phone
+		u.PhoneVerifiedAt = &verifiedAt
+		u.CurrentTeamID = &team.ID
+	})
+	client.ActingAs(&phoneUser).WithoutRedirects().
+		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
+			"voice_reply_mode": "always",
+			"voice_preference": "male",
+		}).
+		AssertRedirect("/settings/profile")
+
+	createdSession, err := model.Query[models.WhatsappAssistantSession]().
+		WhereEq("user_id", phoneUser.ID).
+		First(client.Context())
+	if err != nil {
+		t.Fatalf("expected session created for phone-verified user: %v", err)
+	}
+	if createdSession.WaID != "2348011119999" || createdSession.VoiceReplyMode != "always" || createdSession.VoicePreference == nil || *createdSession.VoicePreference != "male" {
+		t.Fatalf("unexpected created phone-verified session: %+v", createdSession)
+	}
+	assistantWAInertiaGet(client.ActingAs(&phoneUser), "/settings/profile").
+		AssertOK().
+		AssertJSONMatches(func(j *webtest.JSON) {
+			j.Equals("props.whatsappAssistant.linked", true)
+			j.Equals("props.whatsappAssistant.voiceReplyMode", "always")
+			j.Equals("props.whatsappAssistant.voicePreference", "male")
+			j.Etc()
+		})
+
 	// Omitting voice_preference updates mode without clobbering existing voice_preference.
 	client.ActingAs(&owner).WithoutRedirects().
 		PatchJSON("/settings/whatsapp-assistant/preferences", map[string]any{
@@ -1722,4 +1772,126 @@ func TestWhatsappVoicePreferencesProfileEndpointAndWebAudioAttachments(t *testin
 
 	// Cross-user access is denied with 404.
 	client.ActingAs(&other).Get(att.URL).AssertNotFound()
+}
+
+func TestPrepareVoiceScriptPreservesFencedTableDataForSummarizer(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	fakeAI.Respond(aitest.Text("Feed cost was 77,500 naira and water cost was 12,000 naira."))
+
+	raw := strings.Join([]string{
+		"Cost breakdown:",
+		"```",
+		"Item     Amount",
+		"Feed     NGN 77,500.00",
+		"Water    NGN 12,000.00",
+		"```",
+	}, "\n")
+
+	script := services.PrepareVoiceScript(client.Context(), raw)
+	fakeAI.AssertPromptedCount(1)
+	fakeAI.AssertPromptedText("77,500 naira")
+	fakeAI.AssertPromptedText("12,000 naira")
+	if !strings.Contains(script, "77,500 naira") {
+		t.Fatalf("expected summarized spoken script with table metrics, got %q", script)
+	}
+}
+
+func TestWhatsappVoiceClarificationPreservesOriginalVoiceContext(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	teamA, _ := assistantWASeedWorkspace(t, client, "Sunrise North Farm", "sunrise-north-farm", enums.WorkspacePlanInvestor, owner)
+	_, _ = assistantWASeedWorkspace(t, client, "Sunrise South Farm", "sunrise-south-farm", enums.WorkspacePlanPro, owner)
+	const waID = "2348011119010"
+	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
+
+	_, rec := assistantWARegisterMockCloud(client, []byte("OggS-clarify-voice"), "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.FakeTranscriptions(client).PreventStray().
+		Respond("Check balance on Sunrise Farm").
+		Respond("1")
+	fakeAudio := aitest.FakeAudio(client).PreventStray().
+		RespondWithMime([]byte("OggS-clarify-reply"), "audio/ogg")
+
+	// 1. Voice note triggers workspace clarification (quote must be shown on picker).
+	ev1 := assistantWADispatchInbound(t, client, "wamid.voice.clarify.1", waID, "audio", map[string]any{
+		"id": "wamid.voice.clarify.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-clarify-1", "voice": true},
+	})
+	if ev1.Status != "processed" {
+		t.Fatalf("expected processed status on clarification prompt, got %q", ev1.Status)
+	}
+	msgs, _ := rec.snapshot()
+	var sawPickerQuote bool
+	for _, m := range msgs {
+		if m["type"] == "interactive" {
+			raw, _ := json.Marshal(m)
+			if strings.Contains(string(raw), "Check balance on Sunrise Farm") && strings.Contains(string(raw), "wa_clarify:") {
+				sawPickerQuote = true
+			}
+		}
+	}
+	if !sawPickerQuote {
+		t.Fatalf("expected clarification picker to quote voice transcript, got %+v", msgs)
+	}
+
+	// 2. Replying in text ("1") must preserve original voice note's voice-reply flag and transcript quote.
+	rec.reset()
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Balance is **₦50,000**."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	ev2 := assistantWADispatchInbound(t, client, "wamid.text.clarify.1", waID, "text", map[string]any{
+		"id": "wamid.text.clarify.1", "from": waID, "type": "text",
+		"text": map[string]any{"body": "1"},
+	})
+	if ev2.Status != "processed" {
+		t.Fatalf("expected processed status on clarification answer, got %q", ev2.Status)
+	}
+	fakeAudio.AssertGeneratedTimes(1)
+	msgs, _ = rec.snapshot()
+	var sawAudio, sawOrigQuote bool
+	for _, m := range msgs {
+		if m["type"] == "audio" {
+			sawAudio = true
+		}
+		if m["type"] == "text" {
+			txt, _ := m["text"].(map[string]any)
+			body, _ := txt["body"].(string)
+			if strings.Contains(body, `> 🎙️ _"Check balance on Sunrise Farm"_`) {
+				sawOrigQuote = true
+			}
+		}
+	}
+	if !sawAudio || !sawOrigQuote {
+		t.Fatalf("expected voice reply and original transcript quote after text clarification, got sawAudio=%v sawOrigQuote=%v msgs=%+v", sawAudio, sawOrigQuote, msgs)
+	}
+
+	// 3. Text prompt triggers clarification; clarifying via voice ("1") must NOT quote "1" or attach "1" audio.
+	rec.reset()
+	ev3 := assistantWADispatchInbound(t, client, "wamid.text.clarify.2", waID, "text", map[string]any{
+		"id": "wamid.text.clarify.2", "from": waID, "type": "text",
+		"text": map[string]any{"body": "Check tasks on Sunrise Farm"},
+	})
+	if ev3.Status != "processed" {
+		t.Fatalf("expected processed status on text clarification prompt, got %q", ev3.Status)
+	}
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("No overdue tasks."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+	ev4 := assistantWADispatchInbound(t, client, "wamid.voice.clarify.2", waID, "audio", map[string]any{
+		"id": "wamid.voice.clarify.2", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-clarify-2", "voice": true},
+	})
+	if ev4.Status != "processed" {
+		t.Fatalf("expected processed status on voice clarification answer, got %q", ev4.Status)
+	}
+	msgs, _ = rec.snapshot()
+	for _, m := range msgs {
+		if m["type"] == "text" {
+			txt, _ := m["text"].(map[string]any)
+			body, _ := txt["body"].(string)
+			if strings.Contains(body, `_"1"_`) {
+				t.Fatalf("expected clarification reply NOT to quote turn-2 audio \"1\", got %q", body)
+			}
+		}
+	}
 }

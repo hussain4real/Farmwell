@@ -107,6 +107,32 @@ type waMediaDescriptor struct {
 	Downloaded  *services.WhatsAppMediaPayload `json:"-"`
 }
 
+type waTurnVoiceContext struct {
+	InboundWasVoice bool
+	Transcript      string
+}
+
+func voiceContextFromMedia(media *waMediaDescriptor) waTurnVoiceContext {
+	if media == nil || !media.IsVoiceNote {
+		return waTurnVoiceContext{}
+	}
+	return waTurnVoiceContext{
+		InboundWasVoice: true,
+		Transcript:      media.Transcript,
+	}
+}
+
+func prependVoiceTranscriptQuote(body string, voiceCtx waTurnVoiceContext) string {
+	if !voiceCtx.InboundWasVoice || voiceCtx.Transcript == "" {
+		return body
+	}
+	quote := formatVoiceTranscriptQuote(voiceCtx.Transcript)
+	if quote == "" {
+		return body
+	}
+	return quote + "\n\n" + body
+}
+
 type waPendingClarification struct {
 	Token            string             `json:"token"`
 	Prompt           string             `json:"prompt"`
@@ -281,7 +307,7 @@ func (j ProcessWhatsappAssistantMessage) process(
 			if len(m) >= 2 {
 				voiceArg = strings.TrimSpace(m[1])
 			}
-			if err := j.handleVoiceCommand(ctx, voiceArg, session, &user, client); err != nil {
+			if err := j.handleVoiceCommand(ctx, voiceArg, session, client); err != nil {
 				return err
 			}
 			return j.markEvent(ctx, event, "processed", "")
@@ -700,7 +726,7 @@ func (j ProcessWhatsappAssistantMessage) handleClarificationReply(
 	}
 
 	if cached != nil && cached.Token == token && containsInt64(cached.CandidateTeamIDs, targetTeam.ID) {
-		return j.executeConversationTurn(ctx, session, targetTeam, user, targetMembership, cached.Prompt, cached.Media, cached.Wamid, client, switched, reminder)
+		return j.executeConversationTurn(ctx, session, targetTeam, user, targetMembership, cached.Prompt, cached.Media, cached.Wamid, client, switched, reminder, voiceContextFromMedia(cached.Media))
 	}
 
 	return client.SendText(ctx, session.WaID, fmt.Sprintf("Switched to *%s*. Please resend your message.", targetTeam.Name))
@@ -859,7 +885,7 @@ func (j ProcessWhatsappAssistantMessage) handleApprovalReply(
 		return err
 	}
 
-	return j.deliverAgentResponse(ctx, session, targetCtx.team, user, "Approval decision", resp, client, switched, "", false, "")
+	return j.deliverAgentResponse(ctx, session, targetCtx.team, user, "Approval decision", resp, client, switched, "", waTurnVoiceContext{})
 }
 
 func (j ProcessWhatsappAssistantMessage) resolveApprovalContext(
@@ -974,11 +1000,7 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 	client *services.WhatsappCloudClient,
 ) error {
 	pendingOnCurrent := j.pendingForSession(ctx, session, team, user)
-	inboundWasVoice := media != nil && media.IsVoiceNote
-	voiceTranscript := ""
-	if media != nil {
-		voiceTranscript = media.Transcript
-	}
+	voiceCtx := voiceContextFromMedia(media)
 
 	pendingClarify := j.pullPendingClarification(ctx, session.ID)
 	if pendingClarify != nil && (media == nil || (media.IsVoiceNote && media.Transcript != "")) && strings.TrimSpace(text) != "" {
@@ -995,10 +1017,13 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 				}
 			}
 			clarifyMedia := pendingClarify.Media
-			if inboundWasVoice && clarifyMedia == nil {
-				clarifyMedia = media
+			clarifyVoiceCtx := waTurnVoiceContext{
+				InboundWasVoice: (clarifyMedia != nil && clarifyMedia.IsVoiceNote) || voiceCtx.InboundWasVoice,
 			}
-			return j.executeConversationTurn(ctx, session, chosen, user, targetMembership, pendingClarify.Prompt, clarifyMedia, pendingClarify.Wamid, client, switched, reminder, inboundWasVoice, voiceTranscript)
+			if clarifyMedia != nil && clarifyMedia.IsVoiceNote {
+				clarifyVoiceCtx.Transcript = clarifyMedia.Transcript
+			}
+			return j.executeConversationTurn(ctx, session, chosen, user, targetMembership, pendingClarify.Prompt, clarifyMedia, pendingClarify.Wamid, client, switched, reminder, clarifyVoiceCtx)
 		}
 	}
 
@@ -1009,32 +1034,11 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 		if scope == "" {
 			scope = "overview"
 		}
-		summary := assistant.QueryAuthorizedWorkspaces(ctx, user, scope, session)
-		rawReply := assistant.FormatAllWorkspacesWhatsApp(summary)
-		if services.ShouldReplyWithVoice(session.EffectiveVoiceReplyMode(), inboundWasVoice, text, waVoiceRepliesEnabled(ctx)) {
-			var convIDStr string
-			if session.ConversationID != nil {
-				convIDStr = *session.ConversationID
-			}
-			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr)
-			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
-		}
-		outText := rawReply
-		if inboundWasVoice && voiceTranscript != "" {
-			if quote := formatVoiceTranscriptQuote(voiceTranscript); quote != "" {
-				outText = quote + "\n\n" + outText
-			}
-		}
-		return client.SendText(ctx, session.WaID, outText)
+		return j.sendAllWorkspacesReply(ctx, session, team, user, scope, text, voiceCtx, client)
 
 	case "ambiguous":
-		if media != nil && media.StoredPath == "" && media.Downloaded != nil {
-			filename := uuid.NewString() + "." + media.Downloaded.Ext
-			storedPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, filename)
-			if err := storage.Use(assistant.AttachmentDisk).Put(ctx, storedPath, media.Downloaded.Bytes); err != nil {
-				return fmt.Errorf("failed to store WhatsApp voice note: %w", err)
-			}
-			media.StoredPath = storedPath
+		if err := j.persistDownloadedMedia(ctx, media, team.ID, membership.ID); err != nil {
+			return err
 		}
 		token := randomTokenHex(6)
 		candIDs := make([]int64, len(resolution.Candidates))
@@ -1052,22 +1056,30 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 		if label == "" {
 			label = text
 		}
+		pickerPrompt := prependVoiceTranscriptQuote(
+			fmt.Sprintf("Multiple workspaces match *%s*.\nWhich one did you mean? Tap a choice or reply with its number:", label),
+			voiceCtx,
+		)
 		return j.sendWorkspacePicker(ctx, session.WaID, team, resolution.Candidates, client,
 			func(t models.Team) string { return fmt.Sprintf("wa_clarify:%s:%d", token, t.ID) },
-			fmt.Sprintf("Multiple workspaces match *%s*.\nWhich one did you mean? Tap a choice or reply with its number:", label),
+			pickerPrompt,
 			"🔎 Choose Workspace",
 			true,
 		)
 
 	case "plan_restricted":
 		if resolution.Team != nil {
-			return client.SendText(ctx, session.WaID,
-				fmt.Sprintf("*%s* does not currently include WhatsApp Assistant access.\n\nActive workspace: *%s*.", resolution.Team.Name, team.Name))
+			msg := prependVoiceTranscriptQuote(
+				fmt.Sprintf("*%s* does not currently include WhatsApp Assistant access.\n\nActive workspace: *%s*.", resolution.Team.Name, team.Name),
+				voiceCtx,
+			)
+			return client.SendText(ctx, session.WaID, msg)
 		}
 
 	case "unmatched":
 		if resolution.Reference != "" {
-			return client.SendText(ctx, session.WaID, j.unmatchedWorkspaceMessage(ctx, resolution.Reference, team, user))
+			msg := prependVoiceTranscriptQuote(j.unmatchedWorkspaceMessage(ctx, resolution.Reference, team, user), voiceCtx)
+			return client.SendText(ctx, session.WaID, msg)
 		}
 	}
 
@@ -1087,7 +1099,7 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 			"Please approve or decline the pending action before sending a new message:")
 	}
 
-	return j.executeConversationTurn(ctx, session, team, user, membership, text, media, wamid, client, switched, reminder, inboundWasVoice, voiceTranscript)
+	return j.executeConversationTurn(ctx, session, team, user, membership, text, media, wamid, client, switched, reminder, voiceCtx)
 }
 
 func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
@@ -1102,23 +1114,8 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	client *services.WhatsappCloudClient,
 	switched bool,
 	pendingReminder string,
-	voiceMeta ...any,
+	voiceCtx waTurnVoiceContext,
 ) error {
-	inboundWasVoice := media != nil && media.IsVoiceNote
-	voiceTranscript := ""
-	if media != nil {
-		voiceTranscript = media.Transcript
-	}
-	if len(voiceMeta) >= 1 {
-		if v, ok := voiceMeta[0].(bool); ok {
-			inboundWasVoice = v
-		}
-	}
-	if len(voiceMeta) >= 2 {
-		if s, ok := voiceMeta[1].(string); ok {
-			voiceTranscript = s
-		}
-	}
 
 	if switched && session.ConversationID != nil && *session.ConversationID != "" {
 		pendingOnTarget := j.pendingForSession(ctx, session, team, user)
@@ -1133,55 +1130,39 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 
 	var attachments []ai.Attachment
 	if media != nil {
-		storedPath := media.StoredPath
-		storedMime := media.StoredMime
-		storedName := media.StoredName
-		kind := media.Type
 		expectedPrefix := fmt.Sprintf("assistant-attachments/%d/", team.ID)
-		if storedPath == "" {
+		kind := media.Type
+		if media.StoredPath == "" {
 			if media.Downloaded != nil {
-				filename := uuid.NewString() + "." + media.Downloaded.Ext
-				storedPath = fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, filename)
-				if err := storage.Use(assistant.AttachmentDisk).Put(ctx, storedPath, media.Downloaded.Bytes); err != nil {
-					return fmt.Errorf("failed to store WhatsApp media: %w", err)
-				}
-				storedMime = media.Downloaded.Mime
-				if storedName == "" {
-					storedName = "voice-note." + media.Downloaded.Ext
+				if err := j.persistDownloadedMedia(ctx, media, team.ID, membership.ID); err != nil {
+					return err
 				}
 				kind = media.Downloaded.Kind
-				media.StoredPath = storedPath
-				media.StoredMime = storedMime
-				media.StoredName = storedName
 			} else {
 				stored, err := client.DownloadMedia(ctx, media.ID, team.ID, membership.ID, media.Name)
 				if err != nil || stored == nil {
 					return client.SendText(ctx, session.WaID,
 						"Sorry, that file type or size is not supported. Send JPG/PNG/WebP photos, PDF/CSV/TXT documents, or voice notes under 10 MB.")
 				}
-				storedPath = stored.Path
-				storedMime = stored.Mime
-				storedName = stored.Name
+				media.StoredPath = stored.Path
+				media.StoredMime = stored.Mime
+				media.StoredName = stored.Name
 				kind = stored.Kind
-				media.StoredPath = storedPath
-				media.StoredMime = storedMime
-				media.StoredName = storedName
 			}
-		} else if !strings.HasPrefix(storedPath, expectedPrefix) {
+		} else if !strings.HasPrefix(media.StoredPath, expectedPrefix) {
 			disk := storage.Use(assistant.AttachmentDisk)
-			if rawBytes, err := disk.Get(ctx, storedPath); err == nil {
-				newPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, path.Base(storedPath))
+			if rawBytes, err := disk.Get(ctx, media.StoredPath); err == nil {
+				newPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, path.Base(media.StoredPath))
 				if err := disk.Put(ctx, newPath, rawBytes); err != nil {
 					return fmt.Errorf("failed to relocate WhatsApp media for workspace: %w", err)
 				}
-				_ = disk.Delete(ctx, storedPath)
-				storedPath = newPath
+				_ = disk.Delete(ctx, media.StoredPath)
 				media.StoredPath = newPath
 			}
 		}
-		attachments = append(attachments, ai.FromDisk(assistant.AttachmentDisk, storedPath).
-			Name(storedName).
-			ContentType(storedMime))
+		attachments = append(attachments, ai.FromDisk(assistant.AttachmentDisk, media.StoredPath).
+			Name(media.StoredName).
+			ContentType(media.StoredMime))
 		if text == "" {
 			switch kind {
 			case "image":
@@ -1249,7 +1230,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		session.WorkspaceConversations = &jMap
 	}
 
-	return j.deliverAgentResponse(ctx, session, team, user, text, resp, client, switched, pendingReminder, inboundWasVoice, voiceTranscript)
+	return j.deliverAgentResponse(ctx, session, team, user, text, resp, client, switched, pendingReminder, voiceCtx)
 }
 
 func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
@@ -1262,12 +1243,11 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 	client *services.WhatsappCloudClient,
 	switched bool,
 	pendingReminder string,
-	inboundWasVoice bool,
-	transcript string,
+	voiceCtx waTurnVoiceContext,
 ) error {
 	wantVoice := services.ShouldReplyWithVoice(
 		session.EffectiveVoiceReplyMode(),
-		inboundWasVoice,
+		voiceCtx.InboundWasVoice,
 		userPrompt,
 		waVoiceRepliesEnabled(ctx),
 	)
@@ -1285,6 +1265,7 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 		if pendingReminder != "" {
 			heading += "\n> ⏳ " + pendingReminder
 		}
+		heading = prependVoiceTranscriptQuote(heading, voiceCtx)
 		return j.sendPendingApprovalButtons(ctx, session.WaID, *session.ConversationID, team, user, resp.PendingApprovals, client, heading)
 	}
 
@@ -1295,8 +1276,8 @@ func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
 
 	formatted := services.FormatForWhatsApp(reply)
 	var prefixes []string
-	if inboundWasVoice && transcript != "" {
-		if quote := formatVoiceTranscriptQuote(transcript); quote != "" {
+	if voiceCtx.InboundWasVoice && voiceCtx.Transcript != "" {
+		if quote := formatVoiceTranscriptQuote(voiceCtx.Transcript); quote != "" {
 			prefixes = append(prefixes, quote)
 		}
 	}
@@ -1373,7 +1354,6 @@ func (j ProcessWhatsappAssistantMessage) handleVoiceCommand(
 	ctx context.Context,
 	rawArg string,
 	session *models.WhatsappAssistantSession,
-	_ *models.User,
 	client *services.WhatsappCloudClient,
 ) error {
 	arg := strings.ToLower(strings.TrimSpace(rawArg))
@@ -1471,19 +1451,9 @@ func (j ProcessWhatsappAssistantMessage) handleMenuSelection(
 	case "switch":
 		return j.handleSlashCommand(ctx, "/switch", "", session, team, user, client)
 	case "voice":
-		return j.handleVoiceCommand(ctx, "", session, user, client)
+		return j.handleVoiceCommand(ctx, "", session, client)
 	case "all":
-		summary := assistant.QueryAuthorizedWorkspaces(ctx, user, "overview", session)
-		rawReply := assistant.FormatAllWorkspacesWhatsApp(summary)
-		if services.ShouldReplyWithVoice(session.EffectiveVoiceReplyMode(), false, "", waVoiceRepliesEnabled(ctx)) {
-			var convIDStr string
-			if session.ConversationID != nil {
-				convIDStr = *session.ConversationID
-			}
-			audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr)
-			j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
-		}
-		return client.SendText(ctx, session.WaID, rawReply)
+		return j.sendAllWorkspacesReply(ctx, session, team, user, "overview", "", waTurnVoiceContext{}, client)
 	case "overview":
 		return j.handleConversationTurn(ctx, session, team, user, membership, "Give me a quick overview of this workspace", nil, wamid, client)
 	case "approvals":
@@ -1495,6 +1465,51 @@ func (j ProcessWhatsappAssistantMessage) handleMenuSelection(
 	default:
 		return j.handleMenuCommand(ctx, session, team, client)
 	}
+}
+
+func (j ProcessWhatsappAssistantMessage) persistDownloadedMedia(
+	ctx context.Context,
+	media *waMediaDescriptor,
+	teamID int64,
+	membershipID int64,
+) error {
+	if media == nil || media.StoredPath != "" || media.Downloaded == nil {
+		return nil
+	}
+	filename := uuid.NewString() + "." + media.Downloaded.Ext
+	storedPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", teamID, membershipID, filename)
+	if err := storage.Use(assistant.AttachmentDisk).Put(ctx, storedPath, media.Downloaded.Bytes); err != nil {
+		return fmt.Errorf("failed to store WhatsApp media: %w", err)
+	}
+	media.StoredPath = storedPath
+	media.StoredMime = media.Downloaded.Mime
+	if media.StoredName == "" {
+		media.StoredName = "voice-note." + media.Downloaded.Ext
+	}
+	return nil
+}
+
+func (j ProcessWhatsappAssistantMessage) sendAllWorkspacesReply(
+	ctx context.Context,
+	session *models.WhatsappAssistantSession,
+	team *models.Team,
+	user *models.User,
+	scope string,
+	userText string,
+	voiceCtx waTurnVoiceContext,
+	client *services.WhatsappCloudClient,
+) error {
+	summary := assistant.QueryAuthorizedWorkspaces(ctx, user, scope, session)
+	rawReply := assistant.FormatAllWorkspacesWhatsApp(summary)
+	if services.ShouldReplyWithVoice(session.EffectiveVoiceReplyMode(), voiceCtx.InboundWasVoice, userText, waVoiceRepliesEnabled(ctx)) {
+		var convIDStr string
+		if session.ConversationID != nil {
+			convIDStr = *session.ConversationID
+		}
+		audio := j.synthesizeVoiceBestEffort(ctx, team, user, session, rawReply, convIDStr)
+		j.sendVoiceBestEffort(ctx, client, session.WaID, audio)
+	}
+	return client.SendText(ctx, session.WaID, prependVoiceTranscriptQuote(rawReply, voiceCtx))
 }
 
 func (j ProcessWhatsappAssistantMessage) synthesizeVoiceBestEffort(

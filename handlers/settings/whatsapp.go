@@ -30,8 +30,15 @@ type UpdateWhatsappPreferencesForm struct {
 
 func (f *UpdateWhatsappPreferencesForm) Rules() validation.Rules {
 	return validation.For(f,
-		rule.Field(&f.VoiceReplyMode, rule.Required, rule.In("auto", "always", "off")),
-		rule.Field(&f.VoicePreference, rule.In("female", "male")),
+		rule.Field(&f.VoiceReplyMode, rule.Required, rule.In(
+			services.WhatsAppVoiceModeAuto,
+			services.WhatsAppVoiceModeAlways,
+			services.WhatsAppVoiceModeOff,
+		)),
+		rule.Field(&f.VoicePreference, rule.In(
+			services.WhatsAppVoicePrefFemale,
+			services.WhatsAppVoicePrefMale,
+		)),
 	)
 }
 
@@ -96,11 +103,39 @@ func UpdateWhatsappPreferences(r *web.Request) *web.Response {
 		updates["voice_preference"] = strings.TrimSpace(*form.VoicePreference)
 	}
 
-	if _, err := db.Table("whatsapp_assistant_sessions").
+	affected, err := db.Table("whatsapp_assistant_sessions").
 		Where("user_id", "=", user.ID).
 		Where("is_active", "=", true).
-		Update(r, updates); err != nil {
+		Update(r, updates)
+	if err != nil {
 		return web.Fail(err)
+	}
+
+	if affected == 0 && user.Phone != nil && *user.Phone != "" && user.PhoneVerifiedAt != nil {
+		hasSession, err := db.Table("whatsapp_assistant_sessions").
+			Where("user_id", "=", user.ID).
+			Exists(r)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if !hasSession {
+			active := true
+			pref := services.WhatsAppVoicePrefFemale
+			if form.VoicePreference != nil && strings.TrimSpace(*form.VoicePreference) != "" {
+				pref = strings.TrimSpace(*form.VoicePreference)
+			}
+			session := models.WhatsappAssistantSession{
+				WaID:            strings.TrimLeft(*user.Phone, "+"),
+				UserID:          user.ID,
+				TeamID:          user.CurrentTeamID,
+				IsActive:        &active,
+				VoiceReplyMode:  form.VoiceReplyMode,
+				VoicePreference: &pref,
+			}
+			if err := model.Create(r, &session); err != nil {
+				return web.Fail(err)
+			}
+		}
 	}
 
 	support.SuccessToast("WhatsApp voice preferences updated.").Flash(r)

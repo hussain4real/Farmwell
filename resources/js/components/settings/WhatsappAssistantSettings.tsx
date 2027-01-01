@@ -226,9 +226,9 @@ export function WhatsappAssistantSettings({
                             </div>
                         </div>
 
-                        <div className="mt-3.5 space-y-3 border-t border-border/60 pt-3.5">
+                        <div className="mt-3.5 flex flex-col gap-3 border-t border-border/60 pt-3.5">
                             <div className="flex flex-wrap items-start justify-between gap-3">
-                                <div className="space-y-0.5">
+                                <div className="flex flex-col gap-0.5">
                                     <p className="text-sm font-medium">
                                         Voice replies
                                     </p>
