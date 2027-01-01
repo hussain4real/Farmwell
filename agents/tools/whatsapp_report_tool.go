@@ -294,12 +294,12 @@ func sendCycleSummaryPDF(ctx context.Context, tc Context, in SendWhatsappReportP
 }
 
 func sendBudgetVarianceExcel(ctx context.Context, tc Context, in SendWhatsappReportPdfInput) (string, error) {
-	allowed, err := tc.allows(ctx, "viewFinance")
+	allowed, err := tc.allows(ctx, "manageFinance")
 	if err != nil {
 		return errorResult("Unable to generate or send the Excel export right now. Please try again shortly.")
 	}
 	if !allowed {
-		return errorResult("Not authorized to view finance reports.")
+		return errorResult("Not authorized to export budget variance spreadsheets.")
 	}
 
 	q := model.Query[models.Budget]().WhereEq("team_id", tc.Team.ID)
@@ -385,12 +385,12 @@ func sendBudgetVarianceExcel(ctx context.Context, tc Context, in SendWhatsappRep
 }
 
 func sendActivityLogExcel(ctx context.Context, tc Context, in SendWhatsappReportPdfInput) (string, error) {
-	allowed, err := tc.allows(ctx, "viewFieldWork")
+	allowed, err := tc.allows(ctx, "manageFarmOperations")
 	if err != nil {
 		return errorResult("Unable to generate or send the Excel export right now. Please try again shortly.")
 	}
 	if !allowed {
-		return errorResult("Not authorized to view field diary activity logs.")
+		return errorResult("Not authorized to export field diary activity logs.")
 	}
 
 	q := model.Query[models.Farm]().WhereEq("team_id", tc.Team.ID)

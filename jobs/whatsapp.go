@@ -1577,7 +1577,11 @@ func (j ProcessWhatsappAssistantMessage) synthesizeVoiceBestEffort(
 	if strings.TrimSpace(spoken) == "" {
 		return nil
 	}
-	audio, err := services.SynthesizeWhatsAppVoice(voiceCtx, spoken, session.EffectiveVoicePreference())
+	voicePref := ""
+	if session.VoicePreference != nil {
+		voicePref = strings.TrimSpace(*session.VoicePreference)
+	}
+	audio, err := services.SynthesizeWhatsAppVoice(voiceCtx, spoken, voicePref)
 	if err != nil {
 		slog.WarnContext(ctx, "failed to synthesize WhatsApp voice reply", "team_id", team.ID, "user_id", user.ID, "error", err)
 		return nil
