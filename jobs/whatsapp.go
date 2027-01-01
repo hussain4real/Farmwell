@@ -1281,12 +1281,12 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		pending = pending.Attach(attachments...)
 	}
 
+	if media != nil {
+		media.QuotaCharged = true
+	}
 	resp, err := pending.Run(turnCtx)
 	if err != nil {
 		return err
-	}
-	if media != nil {
-		media.QuotaCharged = true
 	}
 
 	if resp.ConversationID != "" {
