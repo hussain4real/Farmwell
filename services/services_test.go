@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 	pdf "github.com/spatie/laravel-pdf-go"
@@ -1138,5 +1141,129 @@ func TestWhatsAppVoiceHelpers(t *testing.T) {
 	tableOnly := "```\nItem      Cost\nFeed      NGN 77,500\n```"
 	if gotTable := services.PrepareVoiceScript(client.Context(), tableOnly); !strings.Contains(gotTable, "77,500 naira") || strings.Contains(gotTable, "```") {
 		t.Fatalf("expected table-only reply to preserve normalized data without fences, got %q", gotTable)
+	}
+}
+
+func makeTestOggPage(serial uint32, headerType byte, granule uint64, payload []byte) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("OggS")
+	buf.WriteByte(0)
+	buf.WriteByte(headerType)
+	var gran [8]byte
+	binary.LittleEndian.PutUint64(gran[:], granule)
+	buf.Write(gran[:])
+	var ser [4]byte
+	binary.LittleEndian.PutUint32(ser[:], serial)
+	buf.Write(ser[:])
+	buf.Write(make([]byte, 8)) // page seq + crc (unchecked)
+	buf.WriteByte(1)           // 1 segment
+	buf.WriteByte(byte(len(payload)))
+	buf.Write(payload)
+	return buf.Bytes()
+}
+
+func makeTestOggOpus(serial uint32, preSkip uint16, granule uint64) []byte {
+	opusHead := make([]byte, 19)
+	copy(opusHead[0:8], "OpusHead")
+	opusHead[8] = 1
+	opusHead[9] = 1
+	binary.LittleEndian.PutUint16(opusHead[10:12], preSkip)
+	var buf bytes.Buffer
+	buf.Write(makeTestOggPage(serial, 0x02, 0, opusHead))
+	buf.Write(makeTestOggPage(serial, 0x04, granule, []byte{0x01, 0x02, 0x03}))
+	return buf.Bytes()
+}
+
+func makeTestMP4Box(boxType string, body []byte) []byte {
+	var buf bytes.Buffer
+	var sz [4]byte
+	binary.BigEndian.PutUint32(sz[:], uint32(8+len(body)))
+	buf.Write(sz[:])
+	buf.WriteString(boxType)
+	buf.Write(body)
+	return buf.Bytes()
+}
+
+func TestInspectAndValidateWhatsAppAudio(t *testing.T) {
+	// 1. OGG/Opus short (30s) passes; long (240s) rejected; chained (2 x 120s = 240s) rejected.
+	shortOgg := makeTestOggOpus(1, 312, 312+30*48000)
+	if dur, ok := services.InspectWhatsAppAudioDuration(shortOgg, "audio/ogg"); !ok || dur != 30*time.Second {
+		t.Fatalf("expected 30s OGG/Opus, got dur=%v ok=%v", dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(shortOgg, "audio/ogg"); err != nil {
+		t.Fatalf("expected short OGG/Opus valid, got %v", err)
+	}
+
+	longOgg := makeTestOggOpus(1, 312, 312+240*48000)
+	if err := services.ValidateWhatsAppAudioForTranscription(longOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for 240s OGG/Opus, got %v", err)
+	}
+
+	chainedOgg := append(
+		makeTestOggOpus(1, 312, 312+120*48000),
+		makeTestOggOpus(1, 312, 312+120*48000)...,
+	)
+	if dur, ok := services.InspectWhatsAppAudioDuration(chainedOgg, "audio/ogg"); !ok || dur <= services.WhatsAppMaxVoiceDuration {
+		t.Fatalf("expected chained OGG/Opus > %v, got dur=%v ok=%v", services.WhatsAppMaxVoiceDuration, dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(chainedOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for chained OGG/Opus, got %v", err)
+	}
+
+	// 2. AMR-NB short (10s = 500 frames) passes; long (200s = 10,000 frames, ~130 KiB) rejected.
+	amrFrame := append([]byte{0x04}, make([]byte, 12)...) // FT=0 (12-byte payload)
+	shortAMR := append([]byte("#!AMR\n"), bytes.Repeat(amrFrame, 500)...)
+	if dur, ok := services.InspectWhatsAppAudioDuration(shortAMR, "audio/amr"); !ok || dur != 10*time.Second {
+		t.Fatalf("expected 10s AMR-NB, got dur=%v ok=%v", dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(shortAMR, "audio/amr"); err != nil {
+		t.Fatalf("expected short AMR-NB valid, got %v", err)
+	}
+	longAMR := append([]byte("#!AMR\n"), bytes.Repeat(amrFrame, 10000)...)
+	if err := services.ValidateWhatsAppAudioForTranscription(longAMR, "audio/amr"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for 200s AMR-NB, got %v", err)
+	}
+
+	// 3. MP4/M4A with spoofed short mvhd (5s) and long mdhd (240s) is rejected via max(mvhd, mdhd).
+	mvhd := make([]byte, 20)
+	binary.BigEndian.PutUint32(mvhd[12:16], 1000)
+	binary.BigEndian.PutUint32(mvhd[16:20], 5000)
+	mdhd := make([]byte, 20)
+	binary.BigEndian.PutUint32(mdhd[12:16], 48000)
+	binary.BigEndian.PutUint32(mdhd[16:20], 240*48000)
+	mp4 := append(
+		makeTestMP4Box("ftyp", []byte("M4A ")),
+		makeTestMP4Box("moov", append(
+			makeTestMP4Box("mvhd", mvhd),
+			makeTestMP4Box("trak", makeTestMP4Box("mdia", makeTestMP4Box("mdhd", mdhd)))...,
+		))...,
+	)
+	if dur, ok := services.InspectWhatsAppAudioDuration(mp4, "audio/mp4"); !ok || dur <= services.WhatsAppMaxVoiceDuration {
+		t.Fatalf("expected MP4 duration > %v from mdhd, got dur=%v ok=%v", services.WhatsAppMaxVoiceDuration, dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(mp4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed MP4, got %v", err)
+	}
+
+	// 4. Unparseable audio <= 32 KiB passes; > 32 KiB rejected; > 2 MiB rejected as too large.
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxUnparsedAudioBytes), "audio/ogg"); err != nil {
+		t.Fatalf("expected unparseable audio at limit valid, got %v", err)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxUnparsedAudioBytes+1), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for unparseable audio >32 KiB, got %v", err)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxAudioBytes+1), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLarge) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLarge for audio >2 MiB, got %v", err)
+	}
+}
+
+func TestTruncateWhatsAppTranscript(t *testing.T) {
+	long := strings.Repeat("é", services.WhatsAppMaxTranscriptRunes+500)
+	got := services.TruncateWhatsAppTranscript("  "+long+"  ", services.WhatsAppMaxTranscriptRunes)
+	if n := utf8.RuneCountInString(got); n != services.WhatsAppMaxTranscriptRunes {
+		t.Fatalf("expected %d runes, got %d", services.WhatsAppMaxTranscriptRunes, n)
+	}
+	if short := services.TruncateWhatsAppTranscript("  hello farm  ", services.WhatsAppMaxTranscriptRunes); short != "hello farm" {
+		t.Fatalf("expected trimmed short transcript, got %q", short)
 	}
 }

@@ -255,7 +255,12 @@ func (j ProcessWhatsappAssistantMessage) process(
 		payload, dlErr := client.DownloadMediaBytes(ctx, media.ID)
 		if dlErr != nil || payload == nil {
 			_ = client.SendText(ctx, waID,
-				"Sorry, that file type or size is not supported. Send JPG/PNG/WebP photos, PDF/CSV/TXT documents, or voice notes under 10 MB.")
+				"Sorry, that file type or size is not supported. Send JPG/PNG/WebP photos, PDF/CSV/TXT documents under 10 MB, or voice notes up to 3 minutes (under 2 MB).")
+			return j.markEvent(ctx, event, "ignored", "")
+		}
+		if valErr := services.ValidateWhatsAppAudioForTranscription(payload.Bytes, payload.Mime); valErr != nil {
+			slog.WarnContext(ctx, "rejected WhatsApp voice note before transcription", "event_id", event.ID, "team_id", team.ID, "mime", payload.Mime, "bytes", len(payload.Bytes), "error", valErr)
+			_ = client.SendText(ctx, waID, "Voice notes must be 3 minutes or shorter and under 2 MB. Please send a shorter voice note or type your message.")
 			return j.markEvent(ctx, event, "ignored", "")
 		}
 
@@ -284,7 +289,7 @@ func (j ProcessWhatsappAssistantMessage) process(
 				}
 				waPromoteStandaloneTranscription(ctx, sttInvID)
 			}()
-			if trimmedTranscript := strings.TrimSpace(transcript); trimmedTranscript != "" {
+			if trimmedTranscript := services.TruncateWhatsAppTranscript(transcript, services.WhatsAppMaxTranscriptRunes); trimmedTranscript != "" {
 				text = trimmedTranscript
 				media.Transcript = trimmedTranscript
 			} else {

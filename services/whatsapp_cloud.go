@@ -22,6 +22,7 @@ import (
 
 const (
 	WhatsAppMaxMediaBytes      = 10_485_760
+	WhatsAppMaxAudioBytes      = 2 * 1024 * 1024
 	WhatsAppMaxTextChunkLength = 3_800
 	WhatsAppDefaultAPIVersion  = "v25.0"
 	defaultGraphBaseURL        = "https://graph.facebook.com"
@@ -467,7 +468,11 @@ func (c *WhatsappCloudClient) DownloadMediaBytes(ctx context.Context, mediaID st
 	if meta.URL == "" || !allowed {
 		return nil, nil
 	}
-	if meta.FileSize != nil && *meta.FileSize > WhatsAppMaxMediaBytes {
+	maxBytes := WhatsAppMaxMediaBytes
+	if spec.Kind == "audio" {
+		maxBytes = WhatsAppMaxAudioBytes
+	}
+	if meta.FileSize != nil && *meta.FileSize > int64(maxBytes) {
 		return nil, nil
 	}
 
@@ -483,7 +488,7 @@ func (c *WhatsappCloudClient) DownloadMediaBytes(ctx context.Context, mediaID st
 			Msg:    "Failed to download WhatsApp media bytes.",
 		}
 	}
-	if len(binRes.Body) > WhatsAppMaxMediaBytes {
+	if len(binRes.Body) > maxBytes {
 		return nil, nil
 	}
 
