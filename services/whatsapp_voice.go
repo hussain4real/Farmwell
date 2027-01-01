@@ -24,17 +24,17 @@ const (
 	WhatsAppVoicePrefFemale = "female"
 	WhatsAppVoicePrefMale   = "male"
 
-	WhatsAppMaxVoiceDuration      = 3 * time.Minute
-	WhatsAppMaxTranscriptRunes    = 4_000
-	WhatsAppMaxUnparsedAudioBytes = 32 * 1024
+	WhatsAppMaxVoiceDuration   = 3 * time.Minute
+	WhatsAppMaxTranscriptRunes = 4_000
 
 	waVoiceScriptMaxRunes = 650
 )
 
 var (
-	ErrWhatsAppAudioEmpty    = errors.New("audio payload is empty")
-	ErrWhatsAppAudioTooLarge = errors.New("audio payload exceeds maximum allowed size")
-	ErrWhatsAppAudioTooLong  = errors.New("audio duration exceeds maximum allowed limit")
+	ErrWhatsAppAudioEmpty      = errors.New("audio payload is empty")
+	ErrWhatsAppAudioTooLarge   = errors.New("audio payload exceeds maximum allowed size")
+	ErrWhatsAppAudioTooLong    = errors.New("audio duration exceeds maximum allowed limit")
+	ErrWhatsAppAudioUnverified = errors.New("audio format or duration could not be verified")
 )
 
 // WhatsAppSynthesizedAudio holds TTS output ready to upload via WhatsApp Cloud API.
@@ -164,8 +164,8 @@ func TruncateWhatsAppTranscript(text string, maxRunes int) string {
 	return strings.TrimSpace(string([]rune(trimmed)[:maxRunes]))
 }
 
-// ValidateWhatsAppAudioForTranscription rejects empty, oversized, excessively long,
-// or large unparseable audio payloads before invoking paid STT.
+// ValidateWhatsAppAudioForTranscription rejects empty, oversized, unverified,
+// or excessively long audio payloads before invoking paid STT.
 func ValidateWhatsAppAudioForTranscription(audioBytes []byte, mimeType string) error {
 	if len(audioBytes) == 0 {
 		return ErrWhatsAppAudioEmpty
@@ -173,14 +173,12 @@ func ValidateWhatsAppAudioForTranscription(audioBytes []byte, mimeType string) e
 	if len(audioBytes) > WhatsAppMaxAudioBytes {
 		return ErrWhatsAppAudioTooLarge
 	}
-	if dur, ok := InspectWhatsAppAudioDuration(audioBytes, mimeType); ok {
-		if dur > WhatsAppMaxVoiceDuration {
-			return fmt.Errorf("%w (%s > %s)", ErrWhatsAppAudioTooLong, dur.Round(time.Second), WhatsAppMaxVoiceDuration)
-		}
-		return nil
+	dur, ok := InspectWhatsAppAudioDuration(audioBytes, mimeType)
+	if !ok {
+		return ErrWhatsAppAudioUnverified
 	}
-	if len(audioBytes) > WhatsAppMaxUnparsedAudioBytes {
-		return fmt.Errorf("%w (unverified audio container exceeds %d bytes)", ErrWhatsAppAudioTooLong, WhatsAppMaxUnparsedAudioBytes)
+	if dur > WhatsAppMaxVoiceDuration {
+		return fmt.Errorf("%w (%s > %s)", ErrWhatsAppAudioTooLong, dur.Round(time.Second), WhatsAppMaxVoiceDuration)
 	}
 	return nil
 }

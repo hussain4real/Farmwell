@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1661,6 +1662,67 @@ func (r *waMockCloudRecorder) snapshot() ([]map[string]any, []waRecordedMediaUpl
 	return msgs, uploads
 }
 
+func assistantWAMakeTestOggOpus() []byte {
+	crc32Ogg := func(page []byte) uint32 {
+		var crc uint32
+		for i, b := range page {
+			if i >= 22 && i < 26 {
+				b = 0
+			}
+			crc ^= uint32(b) << 24
+			for bit := 0; bit < 8; bit++ {
+				if crc&0x80000000 != 0 {
+					crc = (crc << 1) ^ 0x04c11db7
+				} else {
+					crc <<= 1
+				}
+			}
+		}
+		return crc
+	}
+	makePage := func(seq uint32, headerType byte, granule uint64, pkts [][]byte) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("OggS")
+		buf.WriteByte(0)
+		buf.WriteByte(headerType)
+		var gran [8]byte
+		binary.LittleEndian.PutUint64(gran[:], granule)
+		buf.Write(gran[:])
+		var ser [4]byte
+		binary.LittleEndian.PutUint32(ser[:], 1)
+		buf.Write(ser[:])
+		var s [4]byte
+		binary.LittleEndian.PutUint32(s[:], seq)
+		buf.Write(s[:])
+		buf.Write(make([]byte, 4))
+		buf.WriteByte(byte(len(pkts)))
+		for _, p := range pkts {
+			buf.WriteByte(byte(len(p)))
+		}
+		for _, p := range pkts {
+			buf.Write(p)
+		}
+		page := buf.Bytes()
+		binary.LittleEndian.PutUint32(page[22:26], crc32Ogg(page))
+		return page
+	}
+	opusHead := make([]byte, 19)
+	copy(opusHead[0:8], "OpusHead")
+	opusHead[8] = 1
+	opusHead[9] = 1
+	opusTags := []byte("OpusTags\x00\x00\x00\x00\x00\x00\x00\x00")
+	pkt := []byte{0x08, 0x00, 0x00} // SILK NB 20ms (960 samples @ 48 kHz)
+	pkts := make([][]byte, 50)      // 1 second
+	for i := range pkts {
+		pkts[i] = pkt
+	}
+	var out bytes.Buffer
+	out.Write(makePage(0, 0x02, 0, [][]byte{opusHead}))
+	out.Write(makePage(1, 0x00, 0, [][]byte{opusTags}))
+	out.Write(makePage(2, 0x04, 50*960, pkts))
+	return out.Bytes()
+}
+
 func assistantWARegisterMockCloud(client *laraveltest.Client, audioBytes []byte, audioMime string) (*httpclienttest.Fake, *waMockCloudRecorder) {
 	rec := &waMockCloudRecorder{}
 	fakeHTTP := httpclienttest.New(client).Respond(
@@ -1742,7 +1804,7 @@ func TestWhatsappVoiceNoteCrossWorkspaceRoutingAndTypingIndicator(t *testing.T) 
 	const waID = "2348011119001"
 	session := assistantWACreateLinkedSession(t, client, owner, teamA, waID)
 
-	inboundOgg := []byte("OggS-inbound-voice-note-payload")
+	inboundOgg := assistantWAMakeTestOggOpus()
 	_, rec := assistantWARegisterMockCloud(client, inboundOgg, "audio/ogg; codecs=opus")
 
 	fakeAI := aitest.New(client).PreventStrayPrompts()
@@ -1882,7 +1944,7 @@ func TestWhatsappVoiceModesExplicitRequestAndSlashVoiceCommands(t *testing.T) {
 	const waID = "2348011119002"
 	session := assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-	_, rec := assistantWARegisterMockCloud(client, []byte("OggS-in"), "audio/ogg")
+	_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
@@ -2179,7 +2241,7 @@ func TestWhatsappVoiceNoteApprovalPausedTurnAndFallbacks(t *testing.T) {
 		const waID = "2348011119004"
 		assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-		_, rec := assistantWARegisterMockCloud(client, []byte("OggS-expense-voice"), "audio/ogg")
+		_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 		fakeAI := aitest.New(client).PreventStrayPrompts()
 		aitest.FakeClassification(client).Respond(
 			aitest.NewClassificationReply().
@@ -2251,7 +2313,7 @@ func TestWhatsappVoiceNoteApprovalPausedTurnAndFallbacks(t *testing.T) {
 		const waID = "2348011119005"
 		assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-		_, rec := assistantWARegisterMockCloud(client, []byte("OggS-tts-fail"), "audio/ogg")
+		_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 		fakeAI := aitest.New(client).PreventStrayPrompts()
 		assistantWAFakeClassification(client)
 		aitest.FakeTranscriptions(client).PreventStray().Respond("What is our balance?")
@@ -2295,7 +2357,7 @@ func TestWhatsappVoiceNoteApprovalPausedTurnAndFallbacks(t *testing.T) {
 		const waID = "2348011119006"
 		session := assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-		_, rec := assistantWARegisterMockCloud(client, []byte("OggS-stt-fail"), "audio/ogg")
+		_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 		fakeAI := aitest.New(client).PreventStrayPrompts()
 		assistantWAFakeClassification(client)
 		fakeSTT := aitest.FakeTranscriptions(client).PreventStray().RespondErr(errors.New("stt provider outage"))
@@ -2575,7 +2637,7 @@ func TestWhatsappVoiceUsesConfiguredDefaultWhenSessionPreferenceUnset(t *testing
 	const waID = "2348011119022"
 	assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-default-voice"), "audio/ogg")
+	_, _ = assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
 	aitest.FakeTranscriptions(client).PreventStray().Respond("Check farm status")
@@ -2658,7 +2720,7 @@ func TestWhatsappCommandOnlySTTChargesStarterQuota(t *testing.T) {
 	const waID = "2348011119044"
 	assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-cmd-voice"), "audio/ogg")
+	_, _ = assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("/help")
 
 	// First voice note transcribes to "/help" (command-only) and consumes the 1 monthly Starter prompt.
@@ -2702,7 +2764,7 @@ func TestWhatsappVoiceAllFarmsUnsupportedTTSFormatChargesOnce(t *testing.T) {
 	const waID = "2348011119055"
 	assistantWACreateLinkedSession(t, client, owner, team, waID)
 
-	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-all-farms-voice"), "audio/ogg")
+	_, _ = assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("all my farms")
 	fakeAudio := aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("RIFF-wav-bytes"), "audio/wav")
 
@@ -2738,7 +2800,7 @@ func TestWhatsappAmbiguousVoiceClarificationChargesOnceOnStarter(t *testing.T) {
 	const waID = "2348011119066"
 	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
 
-	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-ambig-voice"), "audio/ogg")
+	_, _ = assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
 	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("Check balance on Sunrise Farm")
@@ -2813,7 +2875,7 @@ func TestWhatsappAmbiguousVoiceClarificationSucceedsWhenAllOtherTeamsExhausted(t
 	const waID = "2348011119077"
 	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
 
-	_, _ = assistantWARegisterMockCloud(client, []byte("OggS-ambig-exhausted"), "audio/ogg")
+	_, _ = assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
 	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("Check balance on Sunrise Farm")
@@ -2929,7 +2991,7 @@ func TestWhatsappAmbiguousVoiceClarificationPreservesPickerIndexWhenOption1Exhau
 	const waID = "2348011119088"
 	assistantWACreateLinkedSession(t, client, owner, teamB, waID)
 
-	_, rec := assistantWARegisterMockCloud(client, []byte("OggS-ambig-index"), "audio/ogg")
+	_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
 	fakeSTT := aitest.FakeTranscriptions(client).PreventStray().Respond("Check balance on Sunrise Farm")
@@ -3198,7 +3260,7 @@ func TestWhatsappVoiceClarificationPreservesOriginalVoiceContext(t *testing.T) {
 	const waID = "2348011119010"
 	assistantWACreateLinkedSession(t, client, owner, teamA, waID)
 
-	_, rec := assistantWARegisterMockCloud(client, []byte("OggS-clarify-voice"), "audio/ogg")
+	_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
 	fakeAI := aitest.New(client).PreventStrayPrompts()
 	assistantWAFakeClassification(client)
 	aitest.FakeTranscriptions(client).PreventStray().

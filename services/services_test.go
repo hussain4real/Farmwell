@@ -1320,12 +1320,12 @@ func TestInspectAndValidateWhatsAppAudio(t *testing.T) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed MP4, got %v", err)
 	}
 
-	// 4. Unparseable audio <= 32 KiB passes; > 32 KiB rejected; > 2 MiB rejected as too large.
-	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxUnparsedAudioBytes), "audio/ogg"); err != nil {
-		t.Fatalf("expected unparseable audio at limit valid, got %v", err)
+	// 4. Unparseable audio of ANY size fails closed with ErrWhatsAppAudioUnverified; > 2 MiB rejected as too large.
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), 1024), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for small unparseable audio, got %v", err)
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxUnparsedAudioBytes+1), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for unparseable audio >32 KiB, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), 64*1024), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for larger unparseable audio, got %v", err)
 	}
 	if err := services.ValidateWhatsAppAudioForTranscription(bytes.Repeat([]byte("x"), services.WhatsAppMaxAudioBytes+1), "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLarge) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLarge for audio >2 MiB, got %v", err)
@@ -1419,51 +1419,48 @@ func TestInspectWhatsAppAudioADTSAndHardening(t *testing.T) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed stts MP4, got %v", err)
 	}
 
-	// 5. Fragmented MP4 (moof box) > 32 KiB is rejected as unverified.
+	// 5. Fragmented MP4 (moof box) fails closed as unverified.
 	fragMP4 := append(
 		append(makeTestMP4Box("ftyp", []byte("M4A ")), makeTestMP4Box("moov", makeTestMP4Box("mvhd", mvhd))...),
-		makeTestMP4Box("moof", bytes.Repeat([]byte{0x00}, services.WhatsAppMaxUnparsedAudioBytes+100))...,
+		makeTestMP4Box("moof", bytes.Repeat([]byte{0x00}, 1024))...,
 	)
 	if _, ok := services.InspectWhatsAppAudioDuration(fragMP4, "audio/mp4"); ok {
 		t.Fatalf("expected fragmented MP4 with moof rejected as unparseable")
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(fragMP4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for fragmented MP4 >32 KiB, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(fragMP4, "audio/mp4"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for fragmented MP4, got %v", err)
 	}
 
-	// 6. Short OGG/Opus with >32 KiB trailing non-OGG bytes is rejected as unverified.
+	// 6. Short OGG/Opus with trailing non-OGG bytes fails closed as unverified.
 	trailingOgg := append(
 		makeTestOggOpus(1, 312, 500),
-		bytes.Repeat([]byte("Z"), services.WhatsAppMaxUnparsedAudioBytes+100)...,
+		bytes.Repeat([]byte("Z"), 1024)...,
 	)
 	if _, ok := services.InspectWhatsAppAudioDuration(trailingOgg, "audio/ogg"); ok {
 		t.Fatalf("expected OGG/Opus with trailing garbage rejected as unparseable")
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(trailingOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for OGG/Opus with trailing garbage >32 KiB, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(trailingOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for OGG/Opus with trailing garbage, got %v", err)
 	}
 
 	// 7. Exact PoC (#discussion_r5117768631): CRC-valid OGG/Opus with 12,000 x 20ms packets (240s, ~49 KiB)
-	// whose page granules are forged to cap at 120s must be rejected as inconsistent.
+	// whose page granules are forged to cap at 120s must fail closed.
 	spoofedGranuleOgg := makeTestOggOpusPackets(1, 312, 12000, 312+120*48000)
-	if len(spoofedGranuleOgg) <= services.WhatsAppMaxUnparsedAudioBytes {
-		t.Fatalf("expected spoofed OGG/Opus > %d bytes, got %d", services.WhatsAppMaxUnparsedAudioBytes, len(spoofedGranuleOgg))
-	}
 	if dur, ok := services.InspectWhatsAppAudioDuration(spoofedGranuleOgg, "audio/ogg"); ok && dur <= services.WhatsAppMaxVoiceDuration {
 		t.Fatalf("expected spoofed-granule 240s OGG/Opus rejected or >3m, got dur=%v ok=%v", dur, ok)
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(spoofedGranuleOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for spoofed-granule OGG/Opus, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(spoofedGranuleOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) && !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified or ErrWhatsAppAudioTooLong for spoofed-granule OGG/Opus, got %v", err)
 	}
 
-	// 8. Corrupted CRC on >32 KiB OGG/Opus must be rejected.
-	badCRCOgg := makeTestOggOpus(1, 312, 10000) // ~41 KiB, valid duration if CRC ignored
+	// 8. Corrupted CRC on OGG/Opus must fail closed as unverified.
+	badCRCOgg := makeTestOggOpus(1, 312, 1000)
 	badCRCOgg[len(badCRCOgg)-1] ^= 0xFF
 	if _, ok := services.InspectWhatsAppAudioDuration(badCRCOgg, "audio/ogg"); ok {
 		t.Fatalf("expected bad-CRC OGG/Opus rejected as unparseable")
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(badCRCOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for bad-CRC OGG/Opus, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(badCRCOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for bad-CRC OGG/Opus, got %v", err)
 	}
 
 	// 9. Exact 3m0s with RFC 7845 §4.4 EOS end-trimming (9,001 x 20ms, pre-skip=312, finalTrim=648 < 960) passes.
@@ -1475,12 +1472,27 @@ func TestInspectWhatsAppAudioADTSAndHardening(t *testing.T) {
 		t.Fatalf("expected exact 3m0s trimmed OGG/Opus valid, got %v", err)
 	}
 
-	// 10. Over-trimmed EOS page (trim >= lastPacketSamples) on >32 KiB stream must be rejected.
+	// 10. Over-trimmed EOS page (trim >= lastPacketSamples) must fail closed as unverified.
 	overTrimmedOgg := makeTestOggOpusTrimmed(1, 312, 9250, 2000, 0)
 	if _, ok := services.InspectWhatsAppAudioDuration(overTrimmedOgg, "audio/ogg"); ok {
 		t.Fatalf("expected over-trimmed EOS OGG/Opus rejected as unparseable")
 	}
-	if err := services.ValidateWhatsAppAudioForTranscription(overTrimmedOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
-		t.Fatalf("expected ErrWhatsAppAudioTooLong for over-trimmed EOS OGG/Opus, got %v", err)
+	if err := services.ValidateWhatsAppAudioForTranscription(overTrimmedOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for over-trimmed EOS OGG/Opus, got %v", err)
+	}
+
+	// 11. Small non-Opus OGG/Vorbis stream (#discussion_r5117868619) must fail closed with ErrWhatsAppAudioUnverified.
+	vorbisID := make([]byte, 30)
+	copy(vorbisID[0:7], "\x01vorbis")
+	binary.LittleEndian.PutUint32(vorbisID[12:16], 44100)
+	smallVorbisOgg := append(
+		makeTestOggPagePackets(1, 0, 0x02, 0, [][]byte{vorbisID}),
+		makeTestOggPagePackets(1, 1, 0x04, 10*44100, [][]byte{{0x02}})...,
+	)
+	if _, ok := services.InspectWhatsAppAudioDuration(smallVorbisOgg, "audio/ogg"); ok {
+		t.Fatalf("expected non-Opus OGG/Vorbis rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(smallVorbisOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioUnverified) {
+		t.Fatalf("expected ErrWhatsAppAudioUnverified for small OGG/Vorbis, got %v", err)
 	}
 }
