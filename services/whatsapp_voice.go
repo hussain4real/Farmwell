@@ -310,19 +310,19 @@ func waOpusPacketSamples(head []byte, totalLen int) (uint64, bool) {
 
 func inspectOggDuration(b []byte) (time.Duration, bool) {
 	type oggStream struct {
-		nextPageSeq       uint32
-		ended             bool
-		preSkip           uint64
-		headerPackets     int
-		packetHead        [12]byte
-		packetHeadLen     int
-		packetTotalLen    int
-		inPacket          bool
-		packetSamples     uint64
-		hasAudioGranule   bool
-		firstAudioGranule uint64
-		lastGranule       uint64
-		sawAudio          bool
+		nextPageSeq     uint32
+		ended           bool
+		preSkip         uint64
+		headerPackets   int
+		packetHead      [12]byte
+		packetHeadLen   int
+		packetTotalLen  int
+		inPacket        bool
+		packetSamples   uint64
+		endTrim         uint64
+		hasAudioGranule bool
+		lastGranule     uint64
+		sawAudio        bool
 	}
 
 	streams := make(map[uint32]*oggStream)
@@ -335,8 +335,10 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 		}
 		sawValid = true
 		samples := st.packetSamples
-		if st.lastGranule > samples {
-			samples = st.lastGranule
+		if samples > st.endTrim {
+			samples -= st.endTrim
+		} else {
+			samples = 0
 		}
 		if samples > st.preSkip {
 			samples -= st.preSkip
@@ -402,8 +404,9 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 
 		payloadOff := segEnd
 		var (
-			pageAudioPackets int
-			pageAudioSamples uint64
+			pageAudioPackets  int
+			pageAudioSamples  uint64
+			lastPacketSamples uint64
 		)
 		for i := 0; i < numSegs; i++ {
 			segLen := int(b[pos+27+i])
@@ -446,6 +449,7 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 					}
 					pageAudioPackets++
 					pageAudioSamples += pktSamples
+					lastPacketSamples = pktSamples
 					st.packetSamples += pktSamples
 					st.sawAudio = true
 				}
@@ -476,14 +480,26 @@ func inspectOggDuration(b []byte) (time.Duration, bool) {
 					if delta > pageAudioSamples {
 						return 0, false
 					}
+					trim := pageAudioSamples - delta
+					if trim >= lastPacketSamples {
+						return 0, false
+					}
+					st.endTrim = trim
 				} else if delta != pageAudioSamples {
 					return 0, false
 				}
 			} else {
-				if !isEOS && granule < pageAudioSamples {
+				if isEOS {
+					if granule < pageAudioSamples {
+						trim := pageAudioSamples - granule
+						if trim >= lastPacketSamples {
+							return 0, false
+						}
+						st.endTrim = trim
+					}
+				} else if granule < pageAudioSamples {
 					return 0, false
 				}
-				st.firstAudioGranule = granule
 				st.hasAudioGranule = true
 			}
 			st.lastGranule = granule

@@ -1199,7 +1199,7 @@ func makeTestOggPagePackets(serial, pageSeq uint32, headerType byte, granule uin
 	return page
 }
 
-func makeTestOggOpusPackets(serial uint32, preSkip uint16, num20msPackets int, spoofGranuleCap uint64) []byte {
+func makeTestOggOpusTrimmed(serial uint32, preSkip uint16, num20msPackets int, finalTrim uint64, spoofGranuleCap uint64) []byte {
 	opusHead := make([]byte, 19)
 	copy(opusHead[0:8], "OpusHead")
 	opusHead[8] = 1
@@ -1214,7 +1214,7 @@ func makeTestOggOpusPackets(serial uint32, preSkip uint16, num20msPackets int, s
 	pkt := []byte{0x08, 0x00, 0x00} // SILK NB 20ms (960 samples at 48 kHz)
 	const perPage = 250
 	var seq uint32 = 2
-	var granule uint64 = uint64(preSkip)
+	var granule uint64
 	remaining := num20msPackets
 	for remaining > 0 {
 		n := min(remaining, perPage)
@@ -1225,12 +1225,15 @@ func makeTestOggOpusPackets(serial uint32, preSkip uint16, num20msPackets int, s
 		remaining -= n
 		granule += uint64(n) * 960
 		reportedGranule := granule
-		if spoofGranuleCap > 0 && reportedGranule > spoofGranuleCap {
-			reportedGranule = spoofGranuleCap
-		}
 		var headerType byte
 		if remaining == 0 {
 			headerType = 0x04 // EOS
+			if finalTrim > 0 && reportedGranule >= finalTrim {
+				reportedGranule -= finalTrim
+			}
+		}
+		if spoofGranuleCap > 0 && reportedGranule > spoofGranuleCap {
+			reportedGranule = spoofGranuleCap
 		}
 		buf.Write(makeTestOggPagePackets(serial, seq, headerType, reportedGranule, pkts))
 		seq++
@@ -1238,8 +1241,12 @@ func makeTestOggOpusPackets(serial uint32, preSkip uint16, num20msPackets int, s
 	return buf.Bytes()
 }
 
+func makeTestOggOpusPackets(serial uint32, preSkip uint16, num20msPackets int, spoofGranuleCap uint64) []byte {
+	return makeTestOggOpusTrimmed(serial, preSkip, num20msPackets, 0, spoofGranuleCap)
+}
+
 func makeTestOggOpus(serial uint32, preSkip uint16, num20msPackets int) []byte {
-	return makeTestOggOpusPackets(serial, preSkip, num20msPackets, 0)
+	return makeTestOggOpusTrimmed(serial, preSkip, num20msPackets, 0, 0)
 }
 
 func makeTestMP4Box(boxType string, body []byte) []byte {
@@ -1253,8 +1260,8 @@ func makeTestMP4Box(boxType string, body []byte) []byte {
 }
 
 func TestInspectAndValidateWhatsAppAudio(t *testing.T) {
-	// 1. OGG/Opus short (30s = 1500 x 20ms) passes; long (240s = 12000 x 20ms) rejected; chained (2 x 120s) rejected.
-	shortOgg := makeTestOggOpus(1, 312, 1500)
+	// 1. OGG/Opus short (30s with pre-skip=312 and finalTrim=648) passes; long (240s) rejected; chained (2 x 120s) rejected.
+	shortOgg := makeTestOggOpusTrimmed(1, 312, 1501, 648, 0)
 	if dur, ok := services.InspectWhatsAppAudioDuration(shortOgg, "audio/ogg"); !ok || dur != 30*time.Second {
 		t.Fatalf("expected 30s OGG/Opus, got dur=%v ok=%v", dur, ok)
 	}
@@ -1457,5 +1464,23 @@ func TestInspectWhatsAppAudioADTSAndHardening(t *testing.T) {
 	}
 	if err := services.ValidateWhatsAppAudioForTranscription(badCRCOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
 		t.Fatalf("expected ErrWhatsAppAudioTooLong for bad-CRC OGG/Opus, got %v", err)
+	}
+
+	// 9. Exact 3m0s with RFC 7845 §4.4 EOS end-trimming (9,001 x 20ms, pre-skip=312, finalTrim=648 < 960) passes.
+	exact3MinTrimmed := makeTestOggOpusTrimmed(1, 312, 9001, 648, 0)
+	if dur, ok := services.InspectWhatsAppAudioDuration(exact3MinTrimmed, "audio/ogg"); !ok || dur != 3*time.Minute {
+		t.Fatalf("expected exact 3m0s trimmed OGG/Opus, got dur=%v ok=%v", dur, ok)
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(exact3MinTrimmed, "audio/ogg"); err != nil {
+		t.Fatalf("expected exact 3m0s trimmed OGG/Opus valid, got %v", err)
+	}
+
+	// 10. Over-trimmed EOS page (trim >= lastPacketSamples) on >32 KiB stream must be rejected.
+	overTrimmedOgg := makeTestOggOpusTrimmed(1, 312, 9250, 2000, 0)
+	if _, ok := services.InspectWhatsAppAudioDuration(overTrimmedOgg, "audio/ogg"); ok {
+		t.Fatalf("expected over-trimmed EOS OGG/Opus rejected as unparseable")
+	}
+	if err := services.ValidateWhatsAppAudioForTranscription(overTrimmedOgg, "audio/ogg"); !errors.Is(err, services.ErrWhatsAppAudioTooLong) {
+		t.Fatalf("expected ErrWhatsAppAudioTooLong for over-trimmed EOS OGG/Opus, got %v", err)
 	}
 }
