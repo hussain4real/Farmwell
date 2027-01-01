@@ -2809,4 +2809,17 @@ func TestWhatsappVoiceClarificationPreservesOriginalVoiceContext(t *testing.T) {
 			}
 		}
 	}
+
+	// Only ev1's standalone clarification STT should be tagged as WhatsappStandaloneVoiceUsageClass;
+	// ev4 clarified a text prompt and ran the agent turn, so its STT event must not be double-counted.
+	standaloneSTTCount, err := db.Table("ai_usage_events").
+		WhereEq("feature", enums.AiUsageFeatureWhatsappTranscription.String()).
+		WhereEq("agent_class", enums.WhatsappStandaloneVoiceUsageClass).
+		Count(client.Context())
+	if err != nil {
+		t.Fatalf("count standalone STT usage events: %v", err)
+	}
+	if standaloneSTTCount != 1 {
+		t.Fatalf("expected exactly 1 standalone STT event (from ambiguous ev1, not agent-backed ev4), got %d", standaloneSTTCount)
+	}
 }

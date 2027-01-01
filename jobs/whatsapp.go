@@ -771,7 +771,8 @@ func (j ProcessWhatsappAssistantMessage) handleClarificationReply(
 	}
 
 	if cached != nil && cached.Token == token && containsInt64(cached.CandidateTeamIDs, targetTeam.ID) {
-		return j.executeConversationTurn(ctx, session, targetTeam, user, targetMembership, cached.Prompt, cached.Media, cached.Wamid, client, switched, reminder, voiceContextFromMedia(cached.Media))
+		_, err := j.executeConversationTurn(ctx, session, targetTeam, user, targetMembership, cached.Prompt, cached.Media, cached.Wamid, client, switched, reminder, voiceContextFromMedia(cached.Media))
+		return err
 	}
 
 	return client.SendText(ctx, session.WaID, fmt.Sprintf("Switched to *%s*. Please resend your message.", targetTeam.Name))
@@ -1089,8 +1090,8 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 			if clarifyMedia != nil && clarifyMedia.IsVoiceNote {
 				clarifyVoiceCtx.Transcript = clarifyMedia.Transcript
 			}
-			turnErr := j.executeConversationTurn(ctx, session, chosen, user, targetMembership, pendingClarify.Prompt, clarifyMedia, pendingClarify.Wamid, client, switched, reminder, clarifyVoiceCtx)
-			if media != nil && clarifyMedia != nil && clarifyMedia.QuotaCharged {
+			charged, turnErr := j.executeConversationTurn(ctx, session, chosen, user, targetMembership, pendingClarify.Prompt, clarifyMedia, pendingClarify.Wamid, client, switched, reminder, clarifyVoiceCtx)
+			if media != nil && charged {
 				media.QuotaCharged = true
 			}
 			return turnErr
@@ -1169,7 +1170,11 @@ func (j ProcessWhatsappAssistantMessage) handleConversationTurn(
 			"Please approve or decline the pending action before sending a new message:")
 	}
 
-	return j.executeConversationTurn(ctx, session, team, user, membership, text, media, wamid, client, switched, reminder, voiceCtx)
+	charged, err := j.executeConversationTurn(ctx, session, team, user, membership, text, media, wamid, client, switched, reminder, voiceCtx)
+	if media != nil && charged {
+		media.QuotaCharged = true
+	}
+	return err
 }
 
 func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
@@ -1185,7 +1190,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	switched bool,
 	pendingReminder string,
 	voiceCtx waTurnVoiceContext,
-) error {
+) (bool, error) {
 
 	if switched && session.ConversationID != nil && *session.ConversationID != "" {
 		pendingOnTarget := j.pendingForSession(ctx, session, team, user)
@@ -1194,7 +1199,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 			if pendingReminder != "" {
 				heading += "\n> ⏳ " + pendingReminder
 			}
-			return j.sendPendingApprovalButtons(ctx, session.WaID, *session.ConversationID, team, user, pendingOnTarget, client, heading)
+			return false, j.sendPendingApprovalButtons(ctx, session.WaID, *session.ConversationID, team, user, pendingOnTarget, client, heading)
 		}
 	}
 
@@ -1205,13 +1210,13 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		if media.StoredPath == "" {
 			if media.Downloaded != nil {
 				if err := j.persistDownloadedMedia(ctx, media, team.ID, membership.ID); err != nil {
-					return err
+					return false, err
 				}
 				kind = media.Downloaded.Kind
 			} else {
 				stored, err := client.DownloadMedia(ctx, media.ID, team.ID, membership.ID, media.Name)
 				if err != nil || stored == nil {
-					return client.SendText(ctx, session.WaID,
+					return false, client.SendText(ctx, session.WaID,
 						"Sorry, that file type or size is not supported. Send JPG/PNG/WebP photos, PDF/CSV/TXT documents, or voice notes under 10 MB.")
 				}
 				media.StoredPath = stored.Path
@@ -1224,7 +1229,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 			if rawBytes, err := disk.Get(ctx, media.StoredPath); err == nil {
 				newPath := fmt.Sprintf("assistant-attachments/%d/%d/%s", team.ID, membership.ID, path.Base(media.StoredPath))
 				if err := disk.Put(ctx, newPath, rawBytes); err != nil {
-					return fmt.Errorf("failed to relocate WhatsApp media for workspace: %w", err)
+					return false, fmt.Errorf("failed to relocate WhatsApp media for workspace: %w", err)
 				}
 				_ = disk.Delete(ctx, media.StoredPath)
 				media.StoredPath = newPath
@@ -1262,7 +1267,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		Routing:               &routing,
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	selectedModel := assistant.AssistantModel(turnCtx)
@@ -1281,12 +1286,9 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		pending = pending.Attach(attachments...)
 	}
 
-	if media != nil {
-		media.QuotaCharged = true
-	}
 	resp, err := pending.Run(turnCtx)
 	if err != nil {
-		return err
+		return true, err
 	}
 
 	if resp.ConversationID != "" {
@@ -1298,13 +1300,13 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 			"conversation_id":         cid,
 			"workspace_conversations": &jMap,
 		}); err != nil {
-			return err
+			return true, err
 		}
 		session.ConversationID = &cid
 		session.WorkspaceConversations = &jMap
 	}
 
-	return j.deliverAgentResponse(ctx, session, team, user, text, resp, client, switched, pendingReminder, voiceCtx)
+	return true, j.deliverAgentResponse(ctx, session, team, user, text, resp, client, switched, pendingReminder, voiceCtx)
 }
 
 func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(
