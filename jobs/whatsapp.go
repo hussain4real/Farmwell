@@ -1239,6 +1239,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	var (
 		attachments           []ai.Attachment
 		storedAudioAttachment *ai.Attachment
+		audioTurnToken        string
 	)
 	if media != nil {
 		expectedPrefix := fmt.Sprintf("assistant-attachments/%d/", team.ID)
@@ -1279,6 +1280,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 			// without attaching raw audio/ogg as an LLM input_file (which OpenAI rejects
 			// and replays on every subsequent turn in the conversation).
 			storedAudioAttachment = &att
+			audioTurnToken = uuid.NewString()
 		} else {
 			attachments = append(attachments, att)
 		}
@@ -1345,6 +1347,9 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		if len(attachments) > 0 {
 			pending = pending.Attach(attachments...)
 		}
+		if audioTurnToken != "" {
+			pending = pending.Meta("wa_turn_token", audioTurnToken)
+		}
 
 		resp, runErr := pending.Run(turnCtx)
 		return resp, true, runErr
@@ -1371,7 +1376,7 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	if resp.ConversationID != "" {
 		cid := string(resp.ConversationID)
 		if storedAudioAttachment != nil {
-			j.persistWhatsappUserAudioAttachment(ctx, cid, *storedAudioAttachment)
+			j.persistWhatsappUserAudioAttachment(ctx, cid, audioTurnToken, *storedAudioAttachment)
 		}
 		convMap := session.WorkspaceConversationMap()
 		convMap[strconv.FormatInt(team.ID, 10)] = cid
@@ -1417,18 +1422,44 @@ func (j ProcessWhatsappAssistantMessage) clearWorkspaceConversation(
 func (j ProcessWhatsappAssistantMessage) persistWhatsappUserAudioAttachment(
 	ctx context.Context,
 	conversationID string,
+	turnToken string,
 	att ai.Attachment,
 ) {
-	msg, err := db.Table("agent_conversation_messages").
+	if strings.TrimSpace(turnToken) == "" {
+		return
+	}
+	rows, err := db.Table("agent_conversation_messages").
 		WhereEq("conversation_id", conversationID).
 		WhereEq("role", string(ai.RoleUser)).
+		WhereContains("meta", turnToken).
 		OrderByDesc("created_at").
 		OrderByDesc("id").
-		First[ai.ConversationMessage](ctx)
+		Get[ai.ConversationMessage](ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "failed to load user message for WhatsApp audio attachment metadata",
 			"conversation_id", conversationID,
 			"error", err,
+		)
+		return
+	}
+	var msg *ai.ConversationMessage
+	for i := range rows {
+		if rows[i].Meta == nil || strings.TrimSpace(*rows[i].Meta) == "" {
+			continue
+		}
+		var meta map[string]any
+		if json.Unmarshal([]byte(*rows[i].Meta), &meta) != nil {
+			continue
+		}
+		if tok, ok := meta["wa_turn_token"].(string); ok && tok == turnToken {
+			msg = &rows[i]
+			break
+		}
+	}
+	if msg == nil {
+		slog.WarnContext(ctx, "user message for WhatsApp audio attachment metadata not found",
+			"conversation_id", conversationID,
+			"turn_token", turnToken,
 		)
 		return
 	}

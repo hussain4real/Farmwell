@@ -3643,3 +3643,102 @@ func TestWhatsappTranscribedVoiceNoteOmitsAudioFromLLMPromptButKeepsWebAudioAtta
 		t.Fatalf("expected streamed audio bytes %q, got %q", string(inboundOgg), audioRes.Body)
 	}
 }
+
+func TestWhatsappAudioAttachmentTargetsOriginatingUserMessageDuringConcurrentTurn(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	team, membership := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	const waID = "2348011119093"
+	session := assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	// Seed an existing conversation so both the WhatsApp turn and a simulated concurrent
+	// Web Assistant turn write user messages to the same conversation_id.
+	convID := string(ai.NewConversationID())
+	ownerStr := assistant.OwnerForMembership(membership).UserID
+	seedTime := date.Now(client.Context()).UTC().Add(-time.Minute)
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         convID,
+		"user_id":    ownerStr,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Shared conversation",
+		"created_at": seedTime,
+		"updated_at": seedTime,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+	teamKey := strconv.FormatInt(team.ID, 10)
+	convMap := db.NewJSON(map[string]string{teamKey: convID})
+	if err := model.Update(client.Context(), &session, db.Values{
+		"conversation_id":         convID,
+		"workspace_conversations": &convMap,
+	}); err != nil {
+		t.Fatalf("update session conversation: %v", err)
+	}
+
+	_, _ = assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.FakeTranscriptions(client).PreventStray().Respond("Check pond oxygen levels")
+	aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("OggS-concurrent-reply"), "audio/ogg")
+
+	concurrentMsgID := string(ai.NewConversationID())
+	injected := false
+	fakeAI.RespondFunc(func(req aitest.RecordedRequest) (aitest.Reply, error) {
+		if req.Agent == agents.SuggestAssistantFollowUpsName {
+			return aitest.Structured(agents.FollowUpSuggestions{}), nil
+		}
+		if req.Agent == agents.FarmwellAssistantName && !injected {
+			injected = true
+			// Simulate a concurrent Web Assistant user message arriving later in the same conversation.
+			later := date.Now(client.Context()).UTC().Add(5 * time.Second)
+			if err := db.Table("agent_conversation_messages").Insert(client.Context(), db.Values{
+				"id":              concurrentMsgID,
+				"conversation_id": convID,
+				"user_id":         ownerStr,
+				"agent":           agents.FarmwellAssistantName,
+				"role":            string(ai.RoleUser),
+				"status":          "completed",
+				"content":         "Unrelated concurrent web question",
+				"parts":           `[{"kind":"text","text":"Unrelated concurrent web question"}]`,
+				"created_at":      later,
+				"updated_at":      later,
+			}); err != nil {
+				return aitest.Reply{}, err
+			}
+			return aitest.Text("Oxygen levels are normal."), nil
+		}
+		return aitest.Reply{}, fmt.Errorf("unexpected prompt for agent %s", req.Agent)
+	})
+
+	ev := assistantWADispatchInbound(t, client, "wamid.voice.concurrent.1", waID, "audio", map[string]any{
+		"id": "wamid.voice.concurrent.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-concurrent-1", "voice": true},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected processed status, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+	if !injected {
+		t.Fatalf("expected concurrent web message to be injected during FarmwellAssistant execution")
+	}
+
+	rows, err := db.Table("agent_conversation_messages").
+		WhereEq("conversation_id", convID).
+		WhereEq("role", string(ai.RoleUser)).
+		Get[ai.ConversationMessage](client.Context())
+	if err != nil {
+		t.Fatalf("query user messages: %v", err)
+	}
+	var sawOnVoiceMsg, sawOnConcurrentMsg bool
+	for _, row := range rows {
+		hasAudio := row.Attachments != nil && strings.Contains(*row.Attachments, "audio/ogg")
+		if row.ID == concurrentMsgID && hasAudio {
+			sawOnConcurrentMsg = true
+		}
+		if row.Content == "Check pond oxygen levels" && hasAudio {
+			sawOnVoiceMsg = true
+		}
+	}
+	if !sawOnVoiceMsg || sawOnConcurrentMsg {
+		t.Fatalf("expected audio/ogg attached ONLY to originating voice message (sawOnVoiceMsg=%v sawOnConcurrentMsg=%v)", sawOnVoiceMsg, sawOnConcurrentMsg)
+	}
+}
