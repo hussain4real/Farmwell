@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -604,23 +605,9 @@ func (j ProcessWhatsappAssistantMessage) handleSlashCommand(
 			fmt.Sprintf("*Farmwell Assistant on WhatsApp*\nActive workspace: *%s*\n\n• Ask about any of your farms or workspaces directly by name\n• Ask across *all my farms* for a combined check\n• Send receipt photos, PDFs, or voice notes\n• */menu* — open quick actions\n• */voice* — change voice reply mode or voice preference\n• */switch* or */switch <name>* — change workspace (keeps each chat)\n• */new* — start a fresh conversation in this workspace", team.Name))
 
 	case "/new":
-		convMap := session.WorkspaceConversationMap()
-		delete(convMap, strconv.FormatInt(team.ID, 10))
-		var mapVal any
-		var mapPtr *db.JSON[map[string]string]
-		if len(convMap) > 0 {
-			jMap := db.NewJSON(convMap)
-			mapVal = &jMap
-			mapPtr = &jMap
-		}
-		if err := model.Update(ctx, session, db.Values{
-			"conversation_id":         nil,
-			"workspace_conversations": mapVal,
-		}); err != nil {
+		if err := j.clearWorkspaceConversation(ctx, session, team.ID); err != nil {
 			return err
 		}
-		session.ConversationID = nil
-		session.WorkspaceConversations = mapPtr
 		return client.SendText(ctx, session.WaID, fmt.Sprintf("Started a fresh conversation in *%s*.", team.Name))
 	}
 
@@ -1249,7 +1236,10 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		}
 	}
 
-	var attachments []ai.Attachment
+	var (
+		attachments           []ai.Attachment
+		storedAudioAttachment *ai.Attachment
+	)
 	if media != nil {
 		expectedPrefix := fmt.Sprintf("assistant-attachments/%d/", team.ID)
 		kind := media.Type
@@ -1281,9 +1271,17 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 				media.StoredPath = newPath
 			}
 		}
-		attachments = append(attachments, ai.FromDisk(assistant.AttachmentDisk, media.StoredPath).
+		att := ai.FromDisk(assistant.AttachmentDisk, media.StoredPath).
 			Name(media.StoredName).
-			ContentType(media.StoredMime))
+			ContentType(media.StoredMime)
+		if kind == "audio" && strings.TrimSpace(media.Transcript) != "" {
+			// STT already succeeded: persist the audio file for Web Assistant playback
+			// without attaching raw audio/ogg as an LLM input_file (which OpenAI rejects
+			// and replays on every subsequent turn in the conversation).
+			storedAudioAttachment = &att
+		} else {
+			attachments = append(attachments, att)
+		}
 		if text == "" {
 			switch kind {
 			case "image":
@@ -1301,44 +1299,80 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 		_ = client.SendReaction(ctx, session.WaID, wamid, *routing.Reaction)
 	}
 
+	owner := assistant.OwnerForMembership(membership)
 	var convIDStr string
 	if session.ConversationID != nil {
-		convIDStr = *session.ConversationID
+		convIDStr = strings.TrimSpace(*session.ConversationID)
 	}
-	turnCtx := waBuildTurnContext(ctx, team, user, &routing, convIDStr)
-	def, err := agents.FarmwellAssistant(turnCtx, *team, *user, agents.FarmwellAssistantOptions{
-		Channel:               "whatsapp",
-		WhatsappRecipientWaID: session.WaID,
-		ConversationID:        convIDStr,
-		Routing:               &routing,
-	})
+	if convIDStr != "" {
+		if _, findErr := ai.Conversations().Find(ctx, ai.ConversationID(convIDStr), owner); findErr != nil {
+			if _, notFound := errors.AsType[*ai.ConversationNotFoundError](findErr); notFound {
+				slog.WarnContext(ctx, "clearing stale WhatsApp assistant conversation before turn",
+					"session_id", session.ID,
+					"team_id", team.ID,
+					"conversation_id", convIDStr,
+				)
+				if clearErr := j.clearWorkspaceConversation(ctx, session, team.ID); clearErr != nil {
+					return false, clearErr
+				}
+				convIDStr = ""
+			}
+		}
+	}
+
+	runTurn := func(activeConvID string) (*ai.Response[string], bool, error) {
+		turnCtx := waBuildTurnContext(ctx, team, user, &routing, activeConvID)
+		def, err := agents.FarmwellAssistant(turnCtx, *team, *user, agents.FarmwellAssistantOptions{
+			Channel:               "whatsapp",
+			WhatsappRecipientWaID: session.WaID,
+			ConversationID:        activeConvID,
+			Routing:               &routing,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+
+		selectedModel := assistant.AssistantModel(turnCtx)
+		if routing.Model != nil && strings.TrimSpace(*routing.Model) != "" {
+			selectedModel = ai.ModelID(strings.TrimSpace(*routing.Model))
+		}
+
+		pending := def.Prompt(text).
+			Provider(assistant.AssistantProvider(turnCtx)).
+			Model(selectedModel).
+			Timeout(65*time.Second).
+			Conversation(ai.ConversationID(activeConvID), owner)
+		if len(attachments) > 0 {
+			pending = pending.Attach(attachments...)
+		}
+
+		resp, runErr := pending.Run(turnCtx)
+		return resp, true, runErr
+	}
+
+	resp, attempted, err := runTurn(convIDStr)
+	if err != nil && convIDStr != "" {
+		if _, notFound := errors.AsType[*ai.ConversationNotFoundError](err); notFound {
+			slog.WarnContext(ctx, "clearing stale WhatsApp assistant conversation and retrying fresh",
+				"session_id", session.ID,
+				"team_id", team.ID,
+				"conversation_id", convIDStr,
+			)
+			if clearErr := j.clearWorkspaceConversation(ctx, session, team.ID); clearErr != nil {
+				return false, clearErr
+			}
+			resp, attempted, err = runTurn("")
+		}
+	}
 	if err != nil {
-		return false, err
-	}
-
-	selectedModel := assistant.AssistantModel(turnCtx)
-	if routing.Model != nil && strings.TrimSpace(*routing.Model) != "" {
-		selectedModel = ai.ModelID(strings.TrimSpace(*routing.Model))
-	}
-
-	convID := ai.ConversationID(convIDStr)
-
-	pending := def.Prompt(text).
-		Provider(assistant.AssistantProvider(turnCtx)).
-		Model(selectedModel).
-		Timeout(65*time.Second).
-		Conversation(convID, assistant.OwnerForMembership(membership))
-	if len(attachments) > 0 {
-		pending = pending.Attach(attachments...)
-	}
-
-	resp, err := pending.Run(turnCtx)
-	if err != nil {
-		return true, err
+		return attempted, err
 	}
 
 	if resp.ConversationID != "" {
 		cid := string(resp.ConversationID)
+		if storedAudioAttachment != nil {
+			j.persistWhatsappUserAudioAttachment(ctx, cid, *storedAudioAttachment)
+		}
 		convMap := session.WorkspaceConversationMap()
 		convMap[strconv.FormatInt(team.ID, 10)] = cid
 		jMap := db.NewJSON(convMap)
@@ -1353,6 +1387,75 @@ func (j ProcessWhatsappAssistantMessage) executeConversationTurn(
 	}
 
 	return true, j.deliverAgentResponse(ctx, session, team, user, text, resp, client, switched, pendingReminder, voiceCtx)
+}
+
+func (j ProcessWhatsappAssistantMessage) clearWorkspaceConversation(
+	ctx context.Context,
+	session *models.WhatsappAssistantSession,
+	teamID int64,
+) error {
+	convMap := session.WorkspaceConversationMap()
+	delete(convMap, strconv.FormatInt(teamID, 10))
+	var mapVal any
+	var mapPtr *db.JSON[map[string]string]
+	if len(convMap) > 0 {
+		jMap := db.NewJSON(convMap)
+		mapVal = &jMap
+		mapPtr = &jMap
+	}
+	if err := model.Update(ctx, session, db.Values{
+		"conversation_id":         nil,
+		"workspace_conversations": mapVal,
+	}); err != nil {
+		return err
+	}
+	session.ConversationID = nil
+	session.WorkspaceConversations = mapPtr
+	return nil
+}
+
+func (j ProcessWhatsappAssistantMessage) persistWhatsappUserAudioAttachment(
+	ctx context.Context,
+	conversationID string,
+	att ai.Attachment,
+) {
+	msg, err := db.Table("agent_conversation_messages").
+		WhereEq("conversation_id", conversationID).
+		WhereEq("role", string(ai.RoleUser)).
+		OrderByDesc("created_at").
+		OrderByDesc("id").
+		First[ai.ConversationMessage](ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to load user message for WhatsApp audio attachment metadata",
+			"conversation_id", conversationID,
+			"error", err,
+		)
+		return
+	}
+	if msg.Attachments != nil && strings.TrimSpace(*msg.Attachments) != "" {
+		return
+	}
+	encoded, err := json.Marshal([]ai.Attachment{att})
+	if err != nil {
+		slog.WarnContext(ctx, "failed to encode WhatsApp audio attachment metadata",
+			"conversation_id", conversationID,
+			"message_id", msg.ID,
+			"error", err,
+		)
+		return
+	}
+	if _, err := db.Table("agent_conversation_messages").
+		WhereEq("id", msg.ID).
+		Update(ctx, db.Values{
+			"attachments": string(encoded),
+			"updated_at":  date.Now(ctx).UTC(),
+		}); err != nil {
+		slog.WarnContext(ctx, "failed to persist WhatsApp audio attachment metadata",
+			"conversation_id", conversationID,
+			"message_id", msg.ID,
+			"error", err,
+		)
+	}
 }
 
 func (j ProcessWhatsappAssistantMessage) deliverAgentResponse(

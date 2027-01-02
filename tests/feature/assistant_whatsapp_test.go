@@ -3437,3 +3437,209 @@ func TestWhatsappVoiceClarificationPreservesOriginalVoiceContext(t *testing.T) {
 		t.Fatalf("expected 0 standalone STT events after both clarifications ran agent turns, got %d", standaloneSTTCount)
 	}
 }
+
+func TestWhatsappVoiceNoteRecoversFromDeletedStaleConversationID(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	team, membership := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	const waID = "2348011119091"
+	session := assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	// Seed a real conversation, point both session columns to it, then delete it
+	// via ai.Conversations().Delete to reproduce Web Assistant deletion/pruning.
+	deletedConvID := string(ai.NewConversationID())
+	now := date.Now(client.Context()).UTC()
+	if err := db.Table("agent_conversations").Insert(client.Context(), db.Values{
+		"id":         deletedConvID,
+		"user_id":    assistant.OwnerForMembership(membership).UserID,
+		"agent":      agents.FarmwellAssistantName,
+		"title":      "Old deleted chat",
+		"created_at": now,
+		"updated_at": now,
+	}); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+	teamKey := strconv.FormatInt(team.ID, 10)
+	staleMap := db.NewJSON(map[string]string{teamKey: deletedConvID})
+	if err := model.Update(client.Context(), &session, db.Values{
+		"conversation_id":         deletedConvID,
+		"workspace_conversations": &staleMap,
+	}); err != nil {
+		t.Fatalf("update session with stale conversation_id: %v", err)
+	}
+	if err := ai.Conversations().Delete(client.Context(), ai.ConversationID(deletedConvID), assistant.OwnerForMembership(membership)); err != nil {
+		t.Fatalf("delete conversation: %v", err)
+	}
+
+	_, rec := assistantWARegisterMockCloud(client, assistantWAMakeTestOggOpus(), "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	assistantWAFakeClassification(client)
+	aitest.FakeTranscriptions(client).PreventStray().Respond("What is my balance?")
+	fakeAudio := aitest.FakeAudio(client).PreventStray().
+		RespondWithMime([]byte("OggS-recovered-reply"), "audio/ogg")
+
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Your balance is **₦244,000**."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	ev := assistantWADispatchInbound(t, client, "wamid.voice.stale.1", waID, "audio", map[string]any{
+		"id": "wamid.voice.stale.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-stale-1", "voice": true},
+	})
+	if ev.Status != "processed" {
+		t.Fatalf("expected processed status after recovering stale conversation, got %q (err=%v)", ev.Status, ev.ErrorMessage)
+	}
+
+	client.Refresh(&session)
+	if session.ConversationID == nil || *session.ConversationID == "" || *session.ConversationID == deletedConvID {
+		t.Fatalf("expected session.ConversationID to be replaced with a new conversation ID, got %v (deleted=%q)", session.ConversationID, deletedConvID)
+	}
+	if got := session.WorkspaceConversationMap()[teamKey]; got != *session.ConversationID {
+		t.Fatalf("expected workspace_conversations[%s] == %q, got %q", teamKey, *session.ConversationID, got)
+	}
+
+	fakeAudio.AssertGeneratedTimes(1)
+	msgs, _ := rec.snapshot()
+	var sawVoice, sawText bool
+	for _, m := range msgs {
+		if m["type"] == "audio" {
+			if audioObj, _ := m["audio"].(map[string]any); audioObj["voice"] == true {
+				sawVoice = true
+			}
+		}
+		if m["type"] == "text" {
+			if txt, _ := m["text"].(map[string]any); strings.Contains(fmt.Sprint(txt["body"]), "What is my balance?") &&
+				strings.Contains(fmt.Sprint(txt["body"]), "*₦244,000*") {
+				sawText = true
+			}
+		}
+	}
+	if !sawVoice || !sawText {
+		t.Fatalf("expected both voice and text replies with transcript quote, got sawVoice=%v sawText=%v msgs=%+v", sawVoice, sawText, msgs)
+	}
+}
+
+func TestWhatsappTranscribedVoiceNoteOmitsAudioFromLLMPromptButKeepsWebAudioAttachment(t *testing.T) {
+	client := assistantWANewClient(t, true)
+	owner := client.Create(factories.User)
+	team, _ := assistantWASeedWorkspace(t, client, "Savanna Farm", "savanna-farm", enums.WorkspacePlanInvestor, owner)
+	const waID = "2348011119092"
+	session := assistantWACreateLinkedSession(t, client, owner, team, waID)
+
+	inboundOgg := assistantWAMakeTestOggOpus()
+	_, _ = assistantWARegisterMockCloud(client, inboundOgg, "audio/ogg")
+	fakeAI := aitest.New(client).PreventStrayPrompts()
+	fakeClassify := assistantWAFakeClassification(client)
+	aitest.FakeTranscriptions(client).PreventStray().Respond("Check my pond balance")
+	aitest.FakeAudio(client).PreventStray().RespondWithMime([]byte("OggS-balance-reply"), "audio/ogg")
+
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Balance is **₦244,000**."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	ev1 := assistantWADispatchInbound(t, client, "wamid.voice.noattach.1", waID, "audio", map[string]any{
+		"id": "wamid.voice.noattach.1", "from": waID, "type": "audio",
+		"audio": map[string]any{"id": "media-noattach-1", "voice": true},
+	})
+	if ev1.Status != "processed" {
+		t.Fatalf("expected processed status for voice note, got %q (err=%v)", ev1.Status, ev1.ErrorMessage)
+	}
+
+	// Follow-up plain text message on the same conversation must not replay audio/ogg either.
+	fakeClassify.Respond(
+		aitest.NewClassificationReply().
+			Choice("primary_domain", "general", 0.90).
+			Boolean("is_write_request", 0.10).
+			Choice("complexity", "simple", 0.85).
+			Boolean("is_prompt_injection", 0.01).
+			Boolean("is_out_of_scope", 0.01).
+			Choice("reaction", "looking", 0.92),
+	)
+	aitest.ForAgent(fakeAI, ai.Agent(agents.FarmwellAssistantName), aitest.Text("Recent expenses total **₦248,500**."))
+	aitest.ForAgent(fakeAI, ai.Agent(agents.SuggestAssistantFollowUpsName), aitest.Structured(agents.FollowUpSuggestions{}))
+
+	ev2 := assistantWADispatchInbound(t, client, "wamid.text.noattach.2", waID, "text", map[string]any{
+		"id": "wamid.text.noattach.2", "from": waID, "type": "text",
+		"text": map[string]any{"body": "And recent expenses?"},
+	})
+	if ev2.Status != "processed" {
+		t.Fatalf("expected processed status for follow-up text, got %q (err=%v)", ev2.Status, ev2.ErrorMessage)
+	}
+
+	var assistantReqs int
+	for _, req := range fakeAI.Requests() {
+		if req.Agent != agents.FarmwellAssistantName {
+			continue
+		}
+		assistantReqs++
+		for _, msg := range req.Request.Messages {
+			for _, part := range msg.Parts {
+				if part.Kind == ai.PartAttachment {
+					t.Fatalf("expected NO PartAttachment in LLM request %d for transcribed voice conversation, got %+v", assistantReqs, part.Attachment)
+				}
+			}
+		}
+	}
+	if assistantReqs < 2 {
+		t.Fatalf("expected at least 2 FarmwellAssistant requests, got %d", assistantReqs)
+	}
+
+	client.Refresh(&session)
+	if session.ConversationID == nil || *session.ConversationID == "" {
+		t.Fatalf("expected conversation ID on session")
+	}
+
+	// DB parts must NOT hold audio attachments (prevents LLM replay), while attachments column MUST hold audio/ogg for Web playback.
+	rows, err := db.Table("agent_conversation_messages").
+		WhereEq("conversation_id", *session.ConversationID).
+		OrderBy("created_at").
+		OrderBy("id").
+		Get[ai.ConversationMessage](client.Context())
+	if err != nil {
+		t.Fatalf("query conversation messages: %v", err)
+	}
+	var sawUserAudioMeta bool
+	for _, row := range rows {
+		if row.Role != ai.RoleUser {
+			continue
+		}
+		if strings.Contains(row.Parts, `"kind":"attachment"`) || strings.Contains(row.Parts, "audio/ogg") {
+			t.Fatalf("expected user message parts to exclude audio attachment, got %s", row.Parts)
+		}
+		if row.Attachments != nil && strings.Contains(*row.Attachments, "audio/ogg") {
+			sawUserAudioMeta = true
+		}
+	}
+	if !sawUserAudioMeta {
+		t.Fatalf("expected audio/ogg metadata persisted in agent_conversation_messages.attachments for Web Assistant playback")
+	}
+
+	// Verify Web Assistant history lists kind: "audio" and streams back exact uploaded bytes.
+	histRes := client.ActingAs(&owner).
+		GetJSON(middleware.TeamPath(team.Slug, "assistant?conversation_id="+*session.ConversationID)).
+		AssertOK()
+	var hist struct {
+		Messages []struct {
+			Attachments []struct {
+				Kind string `json:"kind"`
+				URL  string `json:"url"`
+			} `json:"attachments"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(histRes.Body), &hist); err != nil {
+		t.Fatalf("decode assistant history: %v", err)
+	}
+	var audioURL string
+	for _, m := range hist.Messages {
+		for _, a := range m.Attachments {
+			if a.Kind == "audio" {
+				audioURL = a.URL
+			}
+		}
+	}
+	if audioURL == "" {
+		t.Fatalf("expected audio attachment in Web Assistant history, got: %s", histRes.Body)
+	}
+	audioRes := client.ActingAs(&owner).Get(audioURL).AssertOK()
+	if audioRes.Body != string(inboundOgg) {
+		t.Fatalf("expected streamed audio bytes %q, got %q", string(inboundOgg), audioRes.Body)
+	}
+}
